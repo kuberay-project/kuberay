@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -43,6 +44,188 @@ func TestAddMetadataToChildResourceSetsDefaultSchedulerName(t *testing.T) {
 func TestName(t *testing.T) {
 	scheduler := &KubernetesWASV1Alpha3Scheduler{}
 	require.Equal(t, "kubernetes-was-v1alpha3", scheduler.Name())
+}
+
+func TestDoBatchSchedulingOnSubmissionRecordsCreationFailures(t *testing.T) {
+	createErr := fmt.Errorf("create denied")
+	tests := []struct {
+		name           string
+		failedName     string
+		createErr      error
+		expectedEvents []string
+	}{
+		{
+			name:           "Workload creation fails",
+			failedName:     "test-cluster",
+			createErr:      createErr,
+			expectedEvents: []string{"Warning FailedToCreateWorkload"},
+		},
+		{
+			name:           "PodGroup creation fails",
+			failedName:     "test-cluster-cluster",
+			createErr:      createErr,
+			expectedEvents: []string{"Normal CreatedWorkload", "Warning FailedToCreatePodGroup"},
+		},
+		{
+			name:       "stale cache AlreadyExists is silent",
+			failedName: "test-cluster",
+			createErr:  apierrors.NewAlreadyExists(schedulingv1alpha3.Resource("workloads"), "test-cluster"),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, cli client.WithWatch, object client.Object, options ...client.CreateOption) error {
+						if object.GetName() == test.failedName {
+							return test.createErr
+						}
+						return cli.Create(ctx, object, options...)
+					},
+				}).Build()
+			recorder := events.NewFakeRecorder(10)
+			scheduler := &KubernetesWASV1Alpha3Scheduler{cli: fakeClient, recorder: recorder}
+
+			err := scheduler.DoBatchSchedulingOnSubmission(context.Background(), newTestRayCluster(newWorkerGroup()))
+
+			require.ErrorIs(t, err, test.createErr)
+			assertRecordedEvents(t, recorder, test.expectedEvents...)
+		})
+	}
+}
+
+func TestDeleteSchedulingResourcesRecordsDeletionEvents(t *testing.T) {
+	deleteErr := fmt.Errorf("delete denied")
+	tests := []struct {
+		name           string
+		deleteErr      error
+		expectedEvents []string
+		podGroup       bool
+	}{
+		{name: "Workload deleted", expectedEvents: []string{"Normal DeletedWorkload"}},
+		{name: "PodGroup deleted", podGroup: true, expectedEvents: []string{"Normal UpdatedPodGroup", "Normal DeletedPodGroup"}},
+		{name: "Workload deletion fails", deleteErr: deleteErr, expectedEvents: []string{"Warning FailedToDeleteWorkload"}},
+		{name: "PodGroup deletion fails", podGroup: true, deleteErr: deleteErr, expectedEvents: []string{"Normal UpdatedPodGroup", "Warning FailedToDeletePodGroup"}},
+		{name: "Workload already deleted", deleteErr: apierrors.NewNotFound(schedulingv1alpha3.Resource("workloads"), "test-cluster")},
+		{name: "PodGroup already deleted", podGroup: true, deleteErr: apierrors.NewNotFound(schedulingv1alpha3.Resource("podgroups"), "test-cluster-cluster"), expectedEvents: []string{"Normal UpdatedPodGroup"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rayCluster := newTestRayCluster(newWorkerGroup())
+			var object client.Object = &schedulingv1alpha3.Workload{ObjectMeta: metav1.ObjectMeta{
+				Name: rayCluster.Name, Namespace: rayCluster.Namespace,
+			}}
+			if test.podGroup {
+				object = &schedulingv1alpha3.PodGroup{ObjectMeta: metav1.ObjectMeta{
+					Name: clusterPodGroupName(rayCluster.Name), Namespace: rayCluster.Namespace,
+					Finalizers: []string{podGroupProtectionFinalizer},
+				}}
+			}
+			setRayClusterControllerReference(rayCluster, object)
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(object).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, cli client.WithWatch, object client.Object, options ...client.DeleteOption) error {
+						if test.deleteErr != nil {
+							return test.deleteErr
+						}
+						return cli.Delete(ctx, object, options...)
+					},
+				}).Build()
+			recorder := events.NewFakeRecorder(10)
+			scheduler := &KubernetesWASV1Alpha3Scheduler{cli: fakeClient, recorder: recorder}
+
+			_, err := scheduler.deleteSchedulingResources(context.Background(), rayCluster)
+
+			switch {
+			case test.deleteErr != nil && !apierrors.IsNotFound(test.deleteErr):
+				require.ErrorIs(t, err, deleteErr)
+			case test.podGroup:
+				require.ErrorContains(t, err, "waiting for PodGroup")
+			default:
+				require.NoError(t, err)
+			}
+			assertRecordedEvents(t, recorder, test.expectedEvents...)
+		})
+	}
+}
+
+func TestDeletePodGroupRecordsFinalizerUpdateEvents(t *testing.T) {
+	updateErr := fmt.Errorf("update denied")
+	conflictErr := apierrors.NewConflict(schedulingv1alpha3.Resource("podgroups"), "test-cluster-cluster", fmt.Errorf("stale resource version"))
+	deletionTime := metav1.NewTime(time.Now())
+	tests := []struct {
+		name           string
+		updateErr      error
+		deletionTime   *metav1.Time
+		expectedEvents []string
+		wantErr        error
+	}{
+		{
+			name:           "update failure records warning",
+			updateErr:      updateErr,
+			expectedEvents: []string{"Warning FailedToUpdatePodGroup Failed to remove protection finalizer"},
+			wantErr:        updateErr,
+		},
+		{
+			name:      "conflict does not record warning",
+			updateErr: conflictErr,
+			wantErr:   conflictErr,
+		},
+		{
+			name:      "not found does not record warning",
+			updateErr: apierrors.NewNotFound(schedulingv1alpha3.Resource("podgroups"), "test-cluster-cluster"),
+		},
+		{
+			name:           "terminating pod group records finalizer update",
+			deletionTime:   &deletionTime,
+			expectedEvents: []string{"Normal UpdatedPodGroup Removed protection finalizer"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rayCluster := newTestRayCluster(newWorkerGroup())
+			podGroup := &schedulingv1alpha3.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              clusterPodGroupName(rayCluster.Name),
+					Namespace:         rayCluster.Namespace,
+					Finalizers:        []string{podGroupProtectionFinalizer},
+					DeletionTimestamp: test.deletionTime,
+				},
+			}
+			recorder := events.NewFakeRecorder(10)
+			scheduler := &KubernetesWASV1Alpha3Scheduler{
+				cli: clientFake.NewClientBuilder().
+					WithScheme(newTestScheme(t)).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+							if test.updateErr != nil {
+								return test.updateErr
+							}
+							return nil
+						},
+						Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+							t.Fatal("terminating PodGroup should not be deleted directly")
+							return nil
+						},
+					}).Build(),
+				recorder: recorder,
+			}
+
+			didDelete, err := scheduler.deletePodGroup(context.Background(), rayCluster, podGroup)
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
+				assert.False(t, didDelete)
+			} else {
+				require.NoError(t, err)
+				assert.True(t, didDelete)
+			}
+			assertRecordedEvents(t, recorder, test.expectedEvents...)
+			if test.wantErr == nil {
+				assert.NotContains(t, podGroup.Finalizers, podGroupProtectionFinalizer)
+			}
+		})
+	}
 }
 
 func TestDoBatchSchedulingOnSubmissionCreatesWorkloadAndPodGroups(t *testing.T) {
@@ -344,6 +527,7 @@ func TestSyncSchedulingResourcesRejectsForeignSameNameWorkload(t *testing.T) {
 	err := scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Workload default/test-cluster already exists and is not owned by this RayCluster")
+	assertRecordedEvents(t, scheduler.recorder, "Warning FailedToCreateWorkload")
 
 	// We do not adopt a same-named foreign Workload, and synchronization must not
 	// proceed to create the PodGroup.
@@ -380,6 +564,7 @@ func TestSyncSchedulingResourcesRejectsForeignSameNamePodGroup(t *testing.T) {
 	err := scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "PodGroup default/test-cluster-cluster already exists and is not owned by this RayCluster")
+	assertRecordedEvents(t, scheduler.recorder, "Warning FailedToCreatePodGroup")
 	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: foreignPodGroup.Name, Namespace: foreignPodGroup.Namespace}, &schedulingv1alpha3.PodGroup{}))
 }
 
@@ -465,6 +650,9 @@ func TestSyncSchedulingResourcesPatchesStaleResourcesInPlace(t *testing.T) {
 	scheduler, fakeClient := newTestScheduler(t, existingWorkload, existingPodGroup)
 
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+	assertRecordedEvents(t, scheduler.recorder,
+		"Normal UpdatedWorkload Updated Workload default/test-cluster minCount from 4 to 6",
+		"Normal UpdatedPodGroup Updated PodGroup default/test-cluster-cluster minCount from 4 to 6")
 
 	workload := &schedulingv1alpha3.Workload{}
 	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayCluster.Name, Namespace: rayCluster.Namespace}, workload))
@@ -524,14 +712,55 @@ func TestSyncSchedulingResourcesRejectsConcurrentUpdates(t *testing.T) {
 				}).Build()
 			scheduler.cli = fakeClient
 
+			// A conflict only means the cache is stale, so no Warning event is recorded.
 			require.True(t, apierrors.IsConflict(syncResource()))
+			assertRecordedEvents(t, scheduler.recorder)
 			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(existing), existing))
 			assert.Equal(t, int32(3), minCount())
 
 			require.NoError(t, syncResource())
+			assertRecordedEvents(t, scheduler.recorder, "Normal Updated"+kind)
 			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(existing), existing))
 			assert.Equal(t, "true", existing.GetAnnotations()["concurrent-update"])
 			assert.Equal(t, int32(4), minCount())
+		})
+	}
+}
+
+func TestSyncSchedulingResourcesRecordsUpdateFailures(t *testing.T) {
+	patchErr := fmt.Errorf("patch denied")
+	for _, kind := range []string{"Workload", "PodGroup"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			rayCluster := newTestRayCluster(newWorkerGroup())
+			scheduler, _ := newTestScheduler(t)
+			workload, podGroup, err := scheduler.buildSchedulingResources(rayCluster)
+			require.NoError(t, err)
+
+			var existing client.Object
+			var syncResource func() error
+			if kind == "Workload" {
+				live := workload.DeepCopy()
+				live.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = 3
+				existing = live
+				syncResource = func() error { return scheduler.syncWorkload(ctx, rayCluster, workload) }
+			} else {
+				live := podGroup.DeepCopy()
+				live.Spec.SchedulingPolicy.Gang.MinCount = 3
+				existing = live
+				syncResource = func() error { return scheduler.syncPodGroup(ctx, rayCluster, podGroup) }
+			}
+			scheduler.cli = clientFake.NewClientBuilder().
+				WithScheme(newTestScheme(t)).
+				WithObjects(existing).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+						return patchErr
+					},
+				}).Build()
+
+			require.ErrorIs(t, syncResource(), patchErr)
+			assertRecordedEvents(t, scheduler.recorder, "Warning FailedToUpdate"+kind)
 		})
 	}
 }
@@ -568,6 +797,7 @@ func TestSyncSchedulingResourcesPatchesStalePodGroupInPlace(t *testing.T) {
 	// A rescale mutates gang.minCount in place. The PodGroup must not be deleted, and
 	// its UID and protection finalizer must survive.
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+	assertRecordedEvents(t, scheduler.recorder, "Normal UpdatedPodGroup Updated PodGroup default/test-cluster-cluster minCount from 3 to 4")
 
 	podGroup := &schedulingv1alpha3.PodGroup{}
 	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "test-cluster-cluster", Namespace: rayCluster.Namespace}, podGroup))
@@ -585,6 +815,7 @@ func TestDoBatchSchedulingOnSubmissionIsIdempotentWhenUnchanged(t *testing.T) {
 	scheduler, fakeClient := newTestScheduler(t)
 
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+	assertRecordedEvents(t, scheduler.recorder, "Normal CreatedWorkload", "Normal CreatedPodGroup")
 
 	workloadAfterFirst := &schedulingv1alpha3.Workload{}
 	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayCluster.Name, Namespace: rayCluster.Namespace}, workloadAfterFirst))
@@ -595,6 +826,7 @@ func TestDoBatchSchedulingOnSubmissionIsIdempotentWhenUnchanged(t *testing.T) {
 	// Workload is not stale and the existing PodGroup already exists, so neither
 	// resource is deleted or recreated.
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+	assertRecordedEvents(t, scheduler.recorder)
 
 	workloadAfterSecond := &schedulingv1alpha3.Workload{}
 	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayCluster.Name, Namespace: rayCluster.Namespace}, workloadAfterSecond))
@@ -776,6 +1008,16 @@ func TestSchedulingV1alpha3AvailableUnreachableServer(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "scheduling.k8s.io/v1alpha3 API is not available") || strings.Contains(err.Error(), "connection refused"))
 }
 
+func assertRecordedEvents(t *testing.T, eventRecorder events.EventRecorder, expected ...string) {
+	t.Helper()
+	recorder, ok := eventRecorder.(*events.FakeRecorder)
+	require.True(t, ok, "expected a *events.FakeRecorder")
+	require.Len(t, recorder.Events, len(expected))
+	for _, event := range expected {
+		assert.Contains(t, <-recorder.Events, event)
+	}
+}
+
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -790,7 +1032,7 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 func newTestScheduler(t *testing.T, objects ...client.Object) (*KubernetesWASV1Alpha3Scheduler, client.Client) {
 	t.Helper()
 	fakeClient := clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objects...).Build()
-	return &KubernetesWASV1Alpha3Scheduler{cli: fakeClient}, fakeClient
+	return &KubernetesWASV1Alpha3Scheduler{cli: fakeClient, recorder: events.NewFakeRecorder(100)}, fakeClient
 }
 
 // assertPodGroupMembership asserts that a pod or pod template carries the whole-cluster
