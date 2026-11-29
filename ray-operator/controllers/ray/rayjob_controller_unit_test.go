@@ -1278,6 +1278,7 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 	tests := []struct {
 		name               string
 		clusterSelector    map[string]string
+		clusterLabels      map[string]string
 		clusterSuspend     *bool
 		clusterIdleSuspend *bool
 		expectShouldFail   bool
@@ -1307,8 +1308,15 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 			clusterSelector:   map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
 			clusterSuspend:    new(true),
 			expectShouldFail:  true,
-			expectMsgContains: []string{"default/test-raycluster", "spec.suspend"},
-			expectMsgMissing:  []string{"spec.idleSuspend"},
+			expectMsgContains: []string{"default/test-raycluster", "spec.suspend", utils.KueueQueueNameLabelKey},
+			expectMsgMissing:  []string{"spec.idleSuspend", "Resume the RayCluster"},
+		},
+		{
+			name:             "clusterSelector and Kueue-queued cluster with spec.suspend waits for admission",
+			clusterSelector:  map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+			clusterLabels:    map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
+			clusterSuspend:   new(true),
+			expectShouldFail: false,
 		},
 		{
 			name:               "clusterSelector and cluster with spec.idleSuspend",
@@ -1316,7 +1324,7 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 			clusterIdleSuspend: new(true),
 			expectShouldFail:   true,
 			expectMsgContains:  []string{"default/test-raycluster", "spec.idleSuspend"},
-			expectMsgMissing:   []string{"spec.suspend"},
+			expectMsgMissing:   []string{"spec.suspend", "Resume the RayCluster", utils.KueueQueueNameLabelKey},
 		},
 		{
 			name:               "clusterSelector and cluster with both spec.suspend and spec.idleSuspend",
@@ -1339,7 +1347,7 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 				},
 			}
 			rayCluster := &rayv1.RayCluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster", Namespace: "default"},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster", Namespace: "default", Labels: tc.clusterLabels},
 				Spec: rayv1.RayClusterSpec{
 					Suspend:     tc.clusterSuspend,
 					IdleSuspend: tc.clusterIdleSuspend,
@@ -1459,6 +1467,85 @@ func TestRayJobFailsWhenSelectedRayClusterIsSuspended(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRayJobWaitsForKueueAdmissionOfSelectedRayCluster verifies that a RayJob in clusterSelector mode
+// waits, instead of failing, while Kueue holds the selected RayCluster suspended, and runs after admission.
+func TestRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	_ = rayv1.AddToScheme(newScheme)
+	_ = batchv1.AddToScheme(newScheme)
+	_ = corev1.AddToScheme(newScheme)
+
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-rayjob",
+			Namespace:  "default",
+			Finalizers: []string{utils.RayJobStopJobFinalizer},
+		},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint:      "echo hello",
+			SubmissionMode:  rayv1.InteractiveMode,
+			ClusterSelector: map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+		},
+		Status: rayv1.RayJobStatus{
+			JobDeploymentStatus: rayv1.JobDeploymentStatusInitializing,
+			JobStatus:           rayv1.JobStatusNew,
+			JobId:               "test-job-id",
+			RayClusterName:      "test-raycluster",
+			StartTime:           &metav1.Time{Time: time.Now()},
+		},
+	}
+	// Kueue keeps a queued RayCluster at spec.suspend=true and sets it to false when it admits the RayCluster.
+	rayCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-raycluster",
+			Namespace: "default",
+			Labels:    map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
+		},
+		Spec:   rayv1.RayClusterSpec{Suspend: new(true)},
+		Status: rayv1.RayClusterStatus{State: rayv1.Suspended},
+	}
+	headSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster-head-svc", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}}},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithRuntimeObjects(rayJob, rayCluster, headSvc).
+		WithStatusSubresource(rayJob, rayCluster).
+		Build()
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Recorder: events.NewFakeRecorder(100),
+		Scheme:   newScheme,
+	}
+
+	ctx := context.Background()
+	jobKey := types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace}
+	reconcileAndGet := func() *rayv1.RayJob {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: jobKey})
+		require.NoError(t, err)
+		updated := &rayv1.RayJob{}
+		require.NoError(t, fakeClient.Get(ctx, jobKey, updated))
+		return updated
+	}
+
+	updated := reconcileAndGet()
+	assert.Equal(t, rayv1.JobDeploymentStatusInitializing, updated.Status.JobDeploymentStatus)
+	assert.Empty(t, updated.Status.Reason)
+
+	// Kueue admits the RayCluster, and the RayCluster becomes ready.
+	admitted := &rayv1.RayCluster{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayCluster.Name, Namespace: rayCluster.Namespace}, admitted))
+	admitted.Spec.Suspend = new(false)
+	require.NoError(t, fakeClient.Update(ctx, admitted))
+	admitted.Status.State = rayv1.Ready
+	require.NoError(t, fakeClient.Status().Update(ctx, admitted))
+
+	updated = reconcileAndGet()
+	assert.Equal(t, rayv1.JobDeploymentStatusWaiting, updated.Status.JobDeploymentStatus)
 }
 
 // Deleting a completed RayJob should preserve its shared RayCluster.

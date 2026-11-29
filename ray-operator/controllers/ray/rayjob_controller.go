@@ -1278,19 +1278,41 @@ func checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(ctx context.Context, r
 		return false
 	}
 
+	// Kueue holds a queued RayCluster with spec.suspend=true until it admits the RayCluster.
+	// Fall through to the readiness wait instead of failing the RayJob.
+	if selectedClusterPendingKueueAdmission(rayCluster) {
+		logger.Info("The RayCluster selected by clusterSelector is waiting for Kueue admission.", "RayCluster", rayCluster.Namespace+"/"+rayCluster.Name)
+		return false
+	}
+
+	suspended := ptr.Deref(rayCluster.Spec.Suspend, false)
 	var suspendFields []string
-	if ptr.Deref(rayCluster.Spec.Suspend, false) {
+	if suspended {
 		suspendFields = append(suspendFields, "spec.suspend=true")
 	}
 	if ptr.Deref(rayCluster.Spec.IdleSuspend, false) {
 		suspendFields = append(suspendFields, "spec.idleSuspend=true")
 	}
 
+	message := fmt.Sprintf("The RayCluster %s/%s selected by clusterSelector is suspended because %s, so it cannot run the RayJob. Resubmit the RayJob after the RayCluster is resumed.", rayCluster.Namespace, rayCluster.Name, strings.Join(suspendFields, " and "))
+	if suspended {
+		// Kueue can also hold a RayCluster without the queue label, for example with manageJobsWithoutQueueName.
+		// Setting spec.suspend=false on such a RayCluster does not help, because Kueue suspends it again.
+		message += fmt.Sprintf(" If Kueue manages this RayCluster, set the %s label on it so that RayJobs wait for admission instead of failing.", utils.KueueQueueNameLabelKey)
+	}
+
 	logger.Info("The RayCluster selected by clusterSelector is suspended. Transition the status to `Failed`.", "RayCluster", rayCluster.Namespace+"/"+rayCluster.Name, "suspendFields", suspendFields)
 	rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusFailed
 	rayJob.Status.Reason = rayv1.SelectedRayClusterSuspended
-	rayJob.Status.Message = fmt.Sprintf("The RayCluster %s/%s selected by clusterSelector is suspended (%s), so it cannot run the RayJob. Resume the RayCluster and resubmit the RayJob.", rayCluster.Namespace, rayCluster.Name, strings.Join(suspendFields, ", "))
+	rayJob.Status.Message = message
 	return true
+}
+
+// selectedClusterPendingKueueAdmission reports whether the RayCluster has the Kueue queue-name label and spec.suspend=true.
+// Kueue keeps such a RayCluster suspended until it admits the RayCluster.
+func selectedClusterPendingKueueAdmission(rayCluster *rayv1.RayCluster) bool {
+	_, queued := rayCluster.Labels[utils.KueueQueueNameLabelKey]
+	return queued && ptr.Deref(rayCluster.Spec.Suspend, false)
 }
 
 func checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx context.Context, rayJob *rayv1.RayJob, finishedAt *time.Time) bool {
