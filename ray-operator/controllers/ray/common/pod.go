@@ -979,7 +979,7 @@ func BuildAutoscalerContainer(autoscalerImage string) corev1.Container {
 	// autoscalerStartCmd is the command KubeRay generates to start the autoscaler process.
 	// It is stored in the KUBERAY_GEN_AUTOSCALER_START_CMD environment variable so that users
 	// who override Args via AutoscalerOptions can still reference the generated command, e.g.:
-	//   args: ["ulimit -n 65536; $KUBERAY_GEN_AUTOSCALER_START_CMD"]
+	//   args: ["ulimit -Sn 65536 2>/dev/null || ulimit -Sn $(ulimit -Hn); $KUBERAY_GEN_AUTOSCALER_START_CMD"]
 	// This mirrors the KUBERAY_GEN_RAY_START_CMD pattern for Ray head/worker containers.
 	autoscalerStartCmd := "ray kuberay-autoscaler --cluster-name $(RAY_CLUSTER_NAME) --cluster-namespace $(RAY_CLUSTER_NAMESPACE)"
 
