@@ -1,8 +1,12 @@
 import os
 import sys
+import json
 from pathlib import Path
 
+import pytest
 import yaml
+
+from kuberay_client.models import RayCluster, RayCronJob, RayJob, RayService
 
 CLIENT_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = CLIENT_DIR.parent.parent
@@ -358,6 +362,40 @@ def test_quantity_pattern_on_string_only():
     str_branch = next(b for b in resource["oneOf"] if b.get("type") == "string")
     assert "pattern" not in int_branch
     assert "pattern" in str_branch
+
+
+@pytest.mark.parametrize(
+    "model_type,cluster_path",
+    [
+        (RayCluster, ["spec"]),
+        (RayJob, ["spec", "rayClusterSpec"]),
+        (RayService, ["spec", "rayClusterConfig"]),
+        (RayCronJob, ["spec", "jobTemplate", "spec", "rayClusterSpec"]),
+    ],
+)
+def test_required_worker_fields_with_crd_defaults_can_be_omitted(model_type, cluster_path):
+    cluster_spec = {
+        "headGroupSpec": {
+            "template": {"spec": {"containers": [{"name": "head"}]}},
+        },
+        "workerGroupSpecs": [{
+            "groupName": "workers",
+            "template": {"spec": {"containers": [{"name": "worker"}]}},
+        }],
+    }
+    manifest = cluster_spec
+    for key in reversed(cluster_path):
+        manifest = {key: manifest}
+    if model_type is RayCronJob:
+        manifest["spec"]["schedule"] = "*/5 * * * *"
+
+    model = model_type.model_validate_json(json.dumps(manifest), strict=True)
+    spec = model
+    for key in cluster_path:
+        spec = getattr(spec, key)
+    worker = spec.workerGroupSpecs[0]
+    assert worker.minReplicas == 0
+    assert worker.maxReplicas == 2147483647
 
 
 def test_generation_idempotent(tmp_path):

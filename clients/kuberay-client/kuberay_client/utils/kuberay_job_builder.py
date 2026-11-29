@@ -27,6 +27,7 @@ Usage:
 """
 
 from typing import Any, Optional
+import copy
 import json
 
 from kuberay_client.models import RayJob
@@ -127,13 +128,22 @@ class RayJobBuilder:
         self._ray_cluster_spec = cluster_spec
         return self
 
+    def with_ray_cluster_spec(self, ray_cluster_spec: dict[str, Any]) -> "RayJobBuilder":
+        """Use a caller-provided RayCluster spec, including container resources.
+
+        Pass the spec dictionary, e.g. ClusterBuilder.get_cluster()["spec"].
+        The builder copies it and validates it as part of the RayJob in build().
+        """
+        self._ray_cluster_spec = copy.deepcopy(ray_cluster_spec)
+        return self
+
     def with_shutdown_after_finish(self, shutdown: bool = True) -> "RayJobBuilder":
         """Delete the cluster after job completes."""
         self.shutdown_after_finish = shutdown
         return self
 
     def with_ttl_seconds(self, seconds: int) -> "RayJobBuilder":
-        """TTL for cleanup after job finishes."""
+        """TTL for cleanup after job finishes; a positive TTL requires shutdown."""
         self.ttl_seconds = seconds
         return self
 
@@ -206,9 +216,14 @@ class RayJobBuilder:
         }
 
         # Validate against the CRD-generated Pydantic model
-        RayJob.model_validate(manifest)
+        RayJob.model_validate_json(json.dumps(manifest), strict=True)
 
-        return manifest
+        if self.ttl_seconds is not None and self.ttl_seconds > 0 and not self.shutdown_after_finish:
+            raise ValueError(
+                "A positive ttlSecondsAfterFinished requires shutdownAfterJobFinishes=true"
+            )
+
+        return copy.deepcopy(manifest)
 
     def to_dict(self) -> dict:
         """Build and convert to dict for K8s API (alias for build)."""

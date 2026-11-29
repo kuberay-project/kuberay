@@ -1211,8 +1211,8 @@ class RayClusterConfigWorkerGroupSpec(BaseModel):
     idleTimeoutSeconds: int | None = None
     labelRefs: list[RayClusterConfigWorkerGroupSpecLabelRef] | None = None
     labels: dict[str, str] | None = None
-    maxReplicas: int
-    minReplicas: int
+    maxReplicas: int = 2147483647
+    minReplicas: int = 0
     numOfHosts: int | None = 1
     priority: int | None = 0
     rayStartParams: dict[str, str] | None = None

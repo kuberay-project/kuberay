@@ -105,8 +105,10 @@ kuberay_job_api.submit_job(
 ### RayJobBuilder
 
 Use `RayJobBuilder` to construct a RayJob manifest. `build()` returns a plain dictionary
-after validating it against models generated from the KubeRay CRD schemas. Invalid field
-types raise a Pydantic `ValidationError`; missing required builder inputs raise `ValueError`.
+after validating its JSON representation with strict type checking against models generated
+from the KubeRay CRD schemas. Invalid field types raise a Pydantic `ValidationError`;
+missing required builder inputs or invalid TTL/shutdown combinations raise `ValueError`.
+Each call to `build()` returns an independent copy of the manifest.
 The generated models are internal implementation details.
 
 To submit a job to an existing cluster:
@@ -144,7 +146,40 @@ job = (
 Explicit bounds must satisfy `0 <= worker_min_replicas <= worker_replicas <= worker_max_replicas`;
 inconsistent values raise `ValueError`. Set `worker_replicas=0` for a head-only cluster.
 Use `with_resources(num_cpus=..., num_gpus=...)` to reserve resources for the job entrypoint.
+These are separate from the pod container resources. A positive `ttlSecondsAfterFinished`
+requires `with_shutdown_after_finish(True)`; a zero or omitted TTL does not require shutdown.
 `to_dict()` is an alias for `build()`, and `to_json()` returns the validated manifest as JSON.
+
+To configure pod CPU and memory requests/limits or other RayCluster options, pass a spec
+dictionary to `with_ray_cluster_spec()`. For example, reuse the existing `ClusterBuilder`:
+
+```python
+from kuberay_client.utils.kuberay_cluster_builder import ClusterBuilder
+from kuberay_client.utils.kuberay_job_builder import RayJobBuilder
+
+cluster = (
+    ClusterBuilder()
+    .build_meta(name="training-cluster")
+    .build_head(cpu_requests="1", memory_requests="2Gi", cpu_limits="2", memory_limits="4Gi")
+    .build_worker(
+        group_name="workers", replicas=2,
+        cpu_requests="2", memory_requests="4Gi", cpu_limits="4", memory_limits="8Gi",
+    )
+    .get_cluster()
+)
+
+job = (
+    RayJobBuilder("training-with-resources")
+    .with_entrypoint("python -c 'print(1 + 1)'")
+    .with_ray_cluster_spec(cluster["spec"])
+    .with_shutdown_after_finish()
+    .build()
+)
+```
+
+`with_ray_cluster_spec()` copies the supplied spec and validates it when `build()` is called.
+Worker `minReplicas` and `maxReplicas` can be omitted in a supplied spec; the generated models
+preserve their CRD defaults, and the Kubernetes API server applies them to the submitted manifest.
 
 ## Code Organization
 

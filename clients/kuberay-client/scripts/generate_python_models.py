@@ -289,6 +289,7 @@ def generate_model_for_crd(crd_path: str, output_path: str) -> None:
                 "--target-python-version", "3.11",
                 "--collapse-root-models",
                 "--field-constraints",
+                "--use-default",
                 "--use-default-kwarg",
                 "--formatters", "builtin",
                 "--class-name", kind,  # Use CRD kind as root class name

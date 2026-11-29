@@ -1,9 +1,11 @@
+import copy
 import json
 
 import pytest
 from pydantic import ValidationError
 
 from kuberay_client.models import RayJob
+from kuberay_client.utils.kuberay_cluster_builder import ClusterBuilder
 from kuberay_client.utils.kuberay_job_builder import RayJobBuilder
 
 
@@ -169,3 +171,161 @@ def test_generated_model_rejects_invalid_resource_quantity():
 
     with pytest.raises(ValidationError):
         RayJob.model_validate(job)
+
+
+@pytest.mark.parametrize("cluster_mode", ["existing", "embedded"])
+def test_builds_are_independent(cluster_mode):
+    builder = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_labels({"team": "ml"})
+    )
+    if cluster_mode == "existing":
+        builder.with_cluster_selector("my-cluster")
+    else:
+        builder.with_cluster_spec()
+
+    first = builder.build()
+    second = builder.build()
+    expected = copy.deepcopy(second)
+
+    first["metadata"]["labels"]["team"] = "changed"
+    if cluster_mode == "existing":
+        first["spec"]["clusterSelector"]["ray.io/cluster"] = "other-cluster"
+    else:
+        container = first["spec"]["rayClusterSpec"]["headGroupSpec"]["template"]["spec"]["containers"][0]
+        container["image"] = "other-image"
+
+    assert second == expected
+    assert builder.build() == expected
+
+    builder.with_labels({"team": "new-team"})
+    assert second == expected
+
+
+@pytest.mark.parametrize(
+    "options,field",
+    [
+        ({"num_cpus": "2"}, "entrypointNumCpus"),
+        ({"num_gpus": True}, "entrypointNumGpus"),
+    ],
+)
+def test_builder_rejects_coercible_resource_types(options, field):
+    builder = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_cluster_selector("my-cluster")
+        .with_resources(**options)
+    )
+
+    with pytest.raises(ValidationError, match=field):
+        builder.build()
+
+
+def test_builder_rejects_coercible_ttl():
+    builder = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_cluster_selector("my-cluster")
+        .with_shutdown_after_finish()
+        .with_ttl_seconds("300")
+    )
+
+    with pytest.raises(ValidationError, match="ttlSecondsAfterFinished"):
+        builder.build()
+
+
+@pytest.mark.parametrize("shutdown", [True, False])
+@pytest.mark.parametrize("ttl", [None, 0, 300])
+def test_ttl_requires_shutdown(shutdown, ttl):
+    builder = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_cluster_spec()
+        .with_ttl_seconds(ttl)
+        .with_shutdown_after_finish(shutdown)
+    )
+
+    if ttl and not shutdown:
+        with pytest.raises(ValueError, match="requires shutdownAfterJobFinishes=true"):
+            builder.build()
+    else:
+        job = builder.build()
+        assert job["spec"].get("ttlSecondsAfterFinished") == ttl
+
+
+def test_caller_provided_cluster_spec():
+    cluster = (
+        ClusterBuilder()
+        .build_meta("my-cluster")
+        .build_head(cpu_requests="1", memory_requests="2Gi", cpu_limits="2", memory_limits="4Gi")
+        .build_worker("workers", cpu_requests="2", memory_requests="4Gi", cpu_limits="4", memory_limits="8Gi")
+        .get_cluster()
+    )
+    spec = cluster["spec"]
+    builder = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_ray_cluster_spec(spec)
+    )
+    job = builder.build()
+
+    assert job["spec"]["rayClusterSpec"] == spec
+    head = job["spec"]["rayClusterSpec"]["headGroupSpec"]["template"]["spec"]["containers"][0]
+    assert head["resources"] == {
+        "requests": {"cpu": "1", "memory": "2Gi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
+    worker = job["spec"]["rayClusterSpec"]["workerGroupSpecs"][0]["template"]["spec"]["containers"][0]
+    assert worker["resources"] == {
+        "requests": {"cpu": "2", "memory": "4Gi"},
+        "limits": {"cpu": "4", "memory": "8Gi"},
+    }
+
+    expected = copy.deepcopy(job)
+    spec["headGroupSpec"]["template"]["spec"]["containers"][0]["image"] = "other-image"
+    assert builder.build() == job == expected
+
+
+def test_caller_provided_cluster_spec_is_validated_strictly():
+    spec = (
+        ClusterBuilder()
+        .build_meta("my-cluster")
+        .build_head()
+        .build_worker("workers")
+        .get_cluster()["spec"]
+    )
+    spec["workerGroupSpecs"][0]["replicas"] = "2"
+    builder = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_ray_cluster_spec(spec)
+    )
+
+    with pytest.raises(ValidationError, match="replicas"):
+        builder.build()
+
+
+def test_caller_provided_cluster_spec_preserves_omitted_defaults_and_json_enums():
+    spec = {
+        "authOptions": {"mode": "token"},
+        "headGroupSpec": {
+            "template": {"spec": {"containers": [{"name": "head"}]}},
+        },
+        "workerGroupSpecs": [{
+            "groupName": "workers",
+            "template": {"spec": {"containers": [{"name": "worker"}]}},
+        }],
+    }
+
+    job = (
+        RayJobBuilder("test-job")
+        .with_entrypoint("python train.py")
+        .with_ray_cluster_spec(spec)
+        .build()
+    )
+
+    assert job["spec"]["rayClusterSpec"] == spec
+    worker = job["spec"]["rayClusterSpec"]["workerGroupSpecs"][0]
+    assert "minReplicas" not in worker
+    assert "maxReplicas" not in worker
