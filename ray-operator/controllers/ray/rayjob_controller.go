@@ -312,11 +312,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 					}
 					return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
 				}
-				// finishedAt will only be set if submitter finished
-				if finishedAt != nil {
-					rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusFailed
-					rayJobInstance.Status.Reason = rayv1.AppFailed
-					rayJobInstance.Status.Message = "Submitter completed but Ray job not found in RayCluster."
+				if r.reconcileJobNotFound(ctx, rayJobInstance, rayDashboardClient, finishedAt) {
 					break
 				}
 				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
@@ -1384,6 +1380,21 @@ func reconcileHTTPModeJobNotFound(
 	}
 
 	return clearJobStatusCheckFailureTimer(rayJob)
+}
+
+// reconcileJobNotFound handles GetJobInfo BadRequest for K8sJobMode and SidecarMode, where there is
+// no jobInfo to poll for driver aliveness. It defers to the same submitter-finished grace period
+// and terminal marking used when the dashboard is reachable, so a job that disappears from the
+// dashboard (e.g. the head Pod was recreated) still transitions to Failed and keeps backoffLimit
+// retries, consistent with HTTPMode's handling in reconcileHTTPModeJobNotFound above.
+// Returns whether status should be persisted.
+func (r *RayJobReconciler) reconcileJobNotFound(
+	ctx context.Context,
+	rayJob *rayv1.RayJob,
+	rayDashboardClient dashboardclient.RayDashboardClientInterface,
+	finishedAt *time.Time,
+) bool {
+	return r.checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJob, rayDashboardClient, nil, finishedAt)
 }
 
 // Records the first job status check failure timestamp.

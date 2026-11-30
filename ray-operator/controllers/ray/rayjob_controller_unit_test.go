@@ -1185,6 +1185,18 @@ func TestCheckSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(t *testing.T) {
 			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
 		},
 		{
+			// Mirrors the job-not-found call site: GetJobInfo returned BadRequest, so there is no
+			// jobInfo to poll for aliveness. The CR's cached RUNNING status must still time out
+			// rather than being left stuck RUNNING forever.
+			name:       "job not found in the dashboard times out",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    nil,
+			wantUpdate: true,
+			wantDeploy: rayv1.JobDeploymentStatusFailed,
+			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+		{
 			name:       "job RUNNING but the driver node is gone times out",
 			jobStatus:  rayv1.JobStatusRunning,
 			finishedAt: &expired,
@@ -1323,6 +1335,64 @@ func TestReconcileHTTPModeJobNotFound(t *testing.T) {
 			reconcileHTTPModeJobNotFound(ctx, rayJob, fakeDashboardClient)
 
 			assert.Equal(t, tc.expectedSubmitCalls, submitCalls)
+			assert.Equal(t, tc.expectedJobDeploymentStatus, rayJob.Status.JobDeploymentStatus)
+			assert.Equal(t, tc.expectedReason, rayJob.Status.Reason)
+		})
+	}
+}
+
+// TestReconcileJobNotFound covers the K8sJobMode/SidecarMode counterpart to
+// TestReconcileHTTPModeJobNotFound above: GetJobInfo returned BadRequest, so there is no jobInfo to
+// poll for driver aliveness. The job must still respect the submitter-finished grace period and,
+// once it elapses, transition to a terminal state that keeps backoffLimit retries rather than
+// getting stuck reporting JobStatus Running forever.
+func TestReconcileJobNotFound(t *testing.T) {
+	expired := time.Now().Add(-DefaultSubmitterFinishedTimeout - time.Second)
+	justFinished := time.Now()
+
+	tests := []struct {
+		finishedAt                  *time.Time
+		name                        string
+		expectedJobStatus           rayv1.JobStatus
+		expectedJobDeploymentStatus rayv1.JobDeploymentStatus
+		expectedReason              rayv1.JobFailedReason
+		expectedUpdate              bool
+	}{
+		{
+			name:           "submitter not finished yet, left alone",
+			finishedAt:     nil,
+			expectedUpdate: false,
+		},
+		{
+			name:           "submitter finished but grace period not yet elapsed, left alone",
+			finishedAt:     &justFinished,
+			expectedUpdate: false,
+		},
+		{
+			name:                        "submitter finished and grace period elapsed, marked Failed",
+			finishedAt:                  &expired,
+			expectedUpdate:              true,
+			expectedJobStatus:           rayv1.JobStatusFailed,
+			expectedJobDeploymentStatus: rayv1.JobDeploymentStatusFailed,
+			expectedReason:              rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rayJob := &rayv1.RayJob{Status: rayv1.RayJobStatus{JobStatus: rayv1.JobStatusRunning}}
+			r := &RayJobReconciler{}
+
+			got := r.reconcileJobNotFound(ctx, rayJob, nil, tc.finishedAt)
+
+			assert.Equal(t, tc.expectedUpdate, got)
+			if !tc.expectedUpdate {
+				assert.Equal(t, rayv1.JobStatusRunning, rayJob.Status.JobStatus, "job status must not be overwritten")
+				assert.Empty(t, rayJob.Status.Reason)
+				return
+			}
+			assert.Equal(t, tc.expectedJobStatus, rayJob.Status.JobStatus)
 			assert.Equal(t, tc.expectedJobDeploymentStatus, rayJob.Status.JobDeploymentStatus)
 			assert.Equal(t, tc.expectedReason, rayJob.Status.Reason)
 		})
