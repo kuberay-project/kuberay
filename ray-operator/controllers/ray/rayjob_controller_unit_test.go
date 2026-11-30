@@ -1281,7 +1281,9 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 		clusterLabels      map[string]string
 		clusterSuspend     *bool
 		clusterIdleSuspend *bool
+		clusterState       rayv1.ClusterState
 		expectShouldFail   bool
+		expectWait         bool
 		expectMsgContains  []string
 		expectMsgMissing   []string
 	}{
@@ -1312,11 +1314,21 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 			expectMsgMissing:  []string{"spec.idleSuspend"},
 		},
 		{
-			name:             "clusterSelector and Kueue-queued cluster with spec.suspend waits for admission",
-			clusterSelector:  map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
-			clusterLabels:    map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
-			clusterSuspend:   new(true),
-			expectShouldFail: false,
+			name:            "clusterSelector and Kueue-queued cluster with spec.suspend waits for admission",
+			clusterSelector: map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+			clusterLabels:   map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
+			clusterSuspend:  new(true),
+			clusterState:    rayv1.Suspended,
+			expectWait:      true,
+		},
+		{
+			// After a Kueue preemption, status.state stays Ready until all Pods are deleted.
+			name:            "clusterSelector and Kueue-preempted cluster that still shows Ready waits for admission",
+			clusterSelector: map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+			clusterLabels:   map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
+			clusterSuspend:  new(true),
+			clusterState:    rayv1.Ready,
+			expectWait:      true,
 		},
 		{
 			name:               "clusterSelector and cluster with spec.idleSuspend",
@@ -1370,11 +1382,19 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 					Suspend:     tc.clusterSuspend,
 					IdleSuspend: tc.clusterIdleSuspend,
 				},
+				Status: rayv1.RayClusterStatus{State: tc.clusterState},
 			}
 			originalStatus := *rayJob.Status.DeepCopy()
 
 			shouldUpdate := checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(context.Background(), rayJob, rayCluster)
-			assert.Equal(t, tc.expectShouldFail, shouldUpdate)
+			assert.Equal(t, tc.expectShouldFail || tc.expectWait, shouldUpdate)
+
+			if tc.expectWait {
+				expectedStatus := originalStatus
+				expectedStatus.RayClusterStatus = rayCluster.Status
+				assert.Equal(t, expectedStatus, rayJob.Status, "a waiting RayJob must stay Initializing and only reflect the RayCluster status")
+				return
+			}
 
 			if !tc.expectShouldFail {
 				assert.Equal(t, originalStatus, rayJob.Status, "status must not change when the RayJob should not fail")
@@ -1490,6 +1510,23 @@ func TestRayJobFailsWhenSelectedRayClusterIsSuspended(t *testing.T) {
 // TestRayJobWaitsForKueueAdmissionOfSelectedRayCluster verifies that a RayJob in clusterSelector mode
 // waits, instead of failing, while Kueue holds the selected RayCluster suspended, and runs after admission.
 func TestRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t *testing.T) {
+	tests := []struct {
+		name         string
+		clusterState rayv1.ClusterState
+	}{
+		{name: "queued RayCluster is suspended", clusterState: rayv1.Suspended},
+		// After a Kueue preemption, status.state stays Ready until all Pods are deleted.
+		{name: "preempted RayCluster still shows Ready", clusterState: rayv1.Ready},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t, tc.clusterState)
+		})
+	}
+}
+
+func testRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t *testing.T, initialClusterState rayv1.ClusterState) {
 	newScheme := runtime.NewScheme()
 	_ = rayv1.AddToScheme(newScheme)
 	_ = batchv1.AddToScheme(newScheme)
@@ -1522,7 +1559,7 @@ func TestRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t *testing.T) {
 			Labels:    map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
 		},
 		Spec:   rayv1.RayClusterSpec{Suspend: new(true)},
-		Status: rayv1.RayClusterStatus{State: rayv1.Suspended},
+		Status: rayv1.RayClusterStatus{State: initialClusterState},
 	}
 	headSvc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster-head-svc", Namespace: "default"},
@@ -1553,6 +1590,8 @@ func TestRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t *testing.T) {
 	updated := reconcileAndGet()
 	assert.Equal(t, rayv1.JobDeploymentStatusInitializing, updated.Status.JobDeploymentStatus)
 	assert.Empty(t, updated.Status.Reason)
+	assert.Empty(t, updated.Status.DashboardURL)
+	assert.Equal(t, initialClusterState, updated.Status.RayClusterStatus.State)
 
 	// Kueue admits the RayCluster, and the RayCluster becomes ready.
 	admitted := &rayv1.RayCluster{}

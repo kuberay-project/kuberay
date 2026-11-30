@@ -212,7 +212,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		}
 
 		// A suspended RayCluster selected via clusterSelector never becomes ready by itself, so fail the RayJob
-		// instead of waiting forever.
+		// instead of waiting forever. If Kueue holds the RayCluster, wait for admission instead.
 		if shouldUpdate := checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(ctx, rayJobInstance, rayClusterInstance); shouldUpdate {
 			break
 		}
@@ -1281,12 +1281,12 @@ func checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(ctx context.Context, r
 	suspended := ptr.Deref(rayCluster.Spec.Suspend, false)
 	idleSuspended := ptr.Deref(rayCluster.Spec.IdleSuspend, false)
 
-	// Kueue holds a queued RayCluster with spec.suspend=true until it admits the RayCluster.
-	// Fall through to the readiness wait instead of failing the RayJob. Admission clears only
-	// spec.suspend, so an idle-suspended RayCluster stays suspended and the RayJob fails now.
+	// Kueue holds a queued RayCluster with spec.suspend=true until it admits the RayCluster, so the
+	// RayJob waits instead of failing.
 	if _, queued := rayCluster.Labels[utils.KueueQueueNameLabelKey]; queued && suspended && !idleSuspended {
 		logger.Info("The RayCluster selected by clusterSelector is waiting for Kueue admission.", "RayCluster", rayCluster.Namespace+"/"+rayCluster.Name)
-		return false
+		rayJob.Status.RayClusterStatus = rayCluster.Status
+		return true
 	}
 
 	var suspendFields []string
