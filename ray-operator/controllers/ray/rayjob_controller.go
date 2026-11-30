@@ -211,8 +211,8 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
 		}
 
-		// A suspended RayCluster selected via clusterSelector never becomes ready by itself, so fail the RayJob
-		// instead of waiting forever. If Kueue holds the RayCluster, wait for admission instead.
+		// A suspended RayCluster selected by clusterSelector never becomes ready by itself, so fail the RayJob.
+		// If Kueue holds the RayCluster until admission, wait.
 		if shouldUpdate := checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(ctx, rayJobInstance, rayClusterInstance); shouldUpdate {
 			break
 		}
