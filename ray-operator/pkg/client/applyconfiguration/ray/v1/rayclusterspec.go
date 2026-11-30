@@ -50,10 +50,10 @@ type RayClusterSpecApplyConfiguration struct {
 	// the operator enables mTLS using cert-manager to provision and manage certificates.
 	// Requires the RayClusterMTLS feature gate on the operator.
 	TLSOptions *TLSOptionsApplyConfiguration `json:"tlsOptions,omitempty"`
-	// EnablePodFQDN creates per-pod DNS records (pod hostname/subdomain plus the
-	// headless Service) for worker pods without changing how Ray nodes register.
-	// Ray keeps using pod IPs. Implied when mTLS is enabled, in which case Ray nodes
-	// register with their FQDN instead; it must not be set to false together with mTLS.
+	// EnablePodFQDN enables per-pod DNS records for worker pods (pod hostname/subdomain
+	// plus the headless Service). On its own, Ray nodes keep registering with pod IPs.
+	// When mTLS is enabled, this option is implied and Ray nodes register with DNS names
+	// instead; it must not be set to false together with mTLS.
 	EnablePodFQDN *bool `json:"enablePodFQDN,omitempty"`
 	// HeadGroupSpec is the spec for the head pod
 	HeadGroupSpec *HeadGroupSpecApplyConfiguration `json:"headGroupSpec,omitempty"`

@@ -4065,18 +4065,7 @@ func TestValidateTLSOptions(t *testing.T) {
 			errorMsg:    "requires a headless head Service",
 		},
 		{
-			name: "TLS with custom head service that is not headless - error",
-			modify: func(s *rayv1.RayClusterSpec) {
-				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
-				s.HeadGroupSpec.HeadService = &corev1.Service{
-					Spec: corev1.ServiceSpec{PublishNotReadyAddresses: true},
-				}
-			},
-			expectError: true,
-			errorMsg:    "clusterIP: None and publishNotReadyAddresses: true",
-		},
-		{
-			name: "TLS with custom head service that hides not-ready addresses - error",
+			name: "TLS with custom headless head service that hides not-ready addresses - error",
 			modify: func(s *rayv1.RayClusterSpec) {
 				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
 				s.HeadGroupSpec.HeadService = &corev1.Service{
@@ -4085,6 +4074,36 @@ func TestValidateTLSOptions(t *testing.T) {
 			},
 			expectError: true,
 			errorMsg:    "clusterIP: None and publishNotReadyAddresses: true",
+		},
+		{
+			name: "TLS with node-ip-address in head rayStartParams - error",
+			modify: func(s *rayv1.RayClusterSpec) {
+				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
+				s.HeadGroupSpec.RayStartParams = map[string]string{"node-ip-address": "$MY_POD_IP"}
+			},
+			expectError: true,
+			errorMsg:    "cannot set node-ip-address in headGroupSpec.rayStartParams",
+		},
+		{
+			name: "TLS with node-ip-address in worker rayStartParams - error",
+			modify: func(s *rayv1.RayClusterSpec) {
+				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
+				s.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{{
+					GroupName:      "small-group",
+					RayStartParams: map[string]string{"node-ip-address": "$MY_POD_IP"},
+				}}
+			},
+			expectError: true,
+			errorMsg:    "cannot set node-ip-address in rayStartParams of worker group \"small-group\"",
+		},
+		{
+			name: "TLS with multi-host worker group - error",
+			modify: func(s *rayv1.RayClusterSpec) {
+				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
+				s.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{{GroupName: "tpu-group", NumOfHosts: 2}}
+			},
+			expectError: true,
+			errorMsg:    "does not support multi-host worker groups",
 		},
 		{
 			name: "tlsOptions set but enabled is false - valid (disables TLS)",

@@ -538,6 +538,27 @@ func validateTLSOptions(spec *rayv1.RayClusterSpec) error {
 			"unset it or provide a headless headGroupSpec.headService", ENABLE_RAY_HEAD_CLUSTER_IP_SERVICE)
 	}
 
+	// The operator sets --node-ip-address to the DNS name the certificates are issued for, so a
+	// user-provided value would not match the certificate SANs.
+	if _, ok := head.RayStartParams["node-ip-address"]; ok {
+		return fmt.Errorf("cannot set node-ip-address in headGroupSpec.rayStartParams when tlsOptions is enabled. " +
+			"The operator manages it")
+	}
+	for i := range spec.WorkerGroupSpecs {
+		worker := &spec.WorkerGroupSpecs[i]
+		if _, ok := worker.RayStartParams["node-ip-address"]; ok {
+			return fmt.Errorf("cannot set node-ip-address in rayStartParams of worker group %q when tlsOptions is enabled. "+
+				"The operator manages it", worker.GroupName)
+		}
+		// The per-pod FQDN is built from the Pod name, but multi-host worker groups can get their
+		// hostname rewritten (e.g. by the GKE TPU webhook), so the FQDN would not resolve. Block
+		// mTLS with multi-host worker groups for now.
+		if worker.NumOfHosts > 1 {
+			return fmt.Errorf("tlsOptions does not support multi-host worker groups yet, but worker group %q sets numOfHosts to %d",
+				worker.GroupName, worker.NumOfHosts)
+		}
+	}
+
 	// Under mTLS the autoscaler sidecar dials GCS with --gcs-address, which older
 	// `ray kuberay-autoscaler` rejects (https://github.com/ray-project/ray/pull/65894), and
 	// autoscaler v1 matches pods to Ray nodes by IP, which never matches an FQDN.
