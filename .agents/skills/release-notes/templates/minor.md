@@ -19,6 +19,10 @@ Try it here: [{{Doc title}}]({{docs.ray.io URL}}).
 
 See [{{sample_file}}](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/{{sample_file}}) for a full example.
 
+### Breaking Changes
+
+* **{{Area}}**: {{what changed}}. {{What users must do}} (#{{PR}})
+
 ### Other Notable Features
 
 <!-- One `####` group per component that has entries; headings and order are listed in SKILL.md. -->
@@ -30,10 +34,6 @@ See [{{sample_file}}](https://github.com/kuberay-project/kuberay/blob/master/ray
 ### Notable Bug Fixes
 
 * **{{Component}}**: Fixed a bug where {{symptom}}. (#{{PR}})
-
-### Breaking Changes
-
-* **{{Area}}**: {{what changed}}. {{What users must do}} (#{{PR}})
 
 ### Deprecations
 

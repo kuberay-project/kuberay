@@ -8,9 +8,9 @@ argument-hint: [prev_tag] [new_tag]
 
 ## Overview
 
-Drafts the GitHub release notes for a KubeRay tag: Highlights, Other Notable Features, Notable Bug Fixes, Breaking
-Changes, and Deprecations. The draft is built from the `release-note` and `breaking-change` blocks of every PR merged
-between two tags, and written to `release-notes-<new_tag>.md` in the repo root.
+Drafts the GitHub release notes for a KubeRay tag: Highlights, Breaking Changes, Other Notable Features, Notable Bug
+Fixes, and Deprecations, in that order. The draft is built from the `release-note` and `breaking-change` blocks of
+every PR merged between two tags, and written to `release-notes-<new_tag>.md` in the repo root.
 
 Arguments: `$ARGUMENTS` (`<prev_tag> <new_tag>`, e.g. `v1.7.3 v1.8.0`). If empty, `new_tag` is the newest non-RC tag
 from `git tag --sort=-v:refname`. `prev_tag` is the newest non-RC tag of the previous minor for a minor release (`v1.7.3`
