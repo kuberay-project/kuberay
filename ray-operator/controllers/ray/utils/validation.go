@@ -721,7 +721,7 @@ func ValidateRayJobSpec(rayJob *rayv1.RayJob) error {
 		if rayJob.Spec.RayClusterSpec != nil {
 			restartPolicy := rayJob.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.RestartPolicy
 			if restartPolicy != "" && restartPolicy != corev1.RestartPolicyNever {
-				return fmt.Errorf("The RayJob spec is invalid: headFailurePolicy Fail requires head Pod restartPolicy to be Never")
+				return fmt.Errorf("The RayJob spec is invalid: restartPolicy for head Pod should be Never or unset when setting HeadFailurePolicy to Fail")
 			}
 		}
 	}
