@@ -1069,8 +1069,8 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 		logger.Info("reconcilePods", "head Pod", headPod.Name, "shouldDelete", shouldDelete, "reason", reason)
 		if shouldDelete {
 			if shouldFailOnHeadFailure(instance) {
-				logger.Info("Skipping head Pod deletion due to ray.io/head-failure-policy=Fail",
-					"pod", headPod.Name, "reason", reason)
+				logger.Info("Skipping head Pod deletion due to ray.io/head-failure-policy=Fail annotation",
+					"pod", headPod.Name)
 			} else {
 				if err := r.Delete(ctx, &headPod); err != nil {
 					r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteHeadPod), string(utils.DeleteAction),
