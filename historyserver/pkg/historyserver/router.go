@@ -863,7 +863,7 @@ func (s *ServerHandler) getGrafanaHealth(req *restful.Request, resp *restful.Res
 		return
 	}
 
-	resp.WriteErrorString(http.StatusNotImplemented, "Grafana health is not yet supported for historical sessions.")
+	s.archivedGrafanaHealth(req, resp)
 }
 
 func (s *ServerHandler) getJobs(req *restful.Request, resp *restful.Response) {

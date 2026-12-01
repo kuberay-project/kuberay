@@ -48,6 +48,9 @@ func (c *MetricsConfig) ParseJSON(dashboardUIDs, prometheusHeaders string) error
 		return fmt.Errorf("dashboard UIDs and Prometheus headers must be JSON objects")
 	}
 	for _, endpoint := range []string{c.GrafanaHost, c.PrometheusHost} {
+		if endpoint == "DISABLED" && endpoint == c.GrafanaHost {
+			continue
+		}
 		u, err := url.Parse(endpoint)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("invalid metrics endpoint %q", endpoint)
