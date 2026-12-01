@@ -1576,14 +1576,13 @@ func (r *RayClusterReconciler) setHeadPodFailedCondition(ctx context.Context, in
 	}
 
 	var message string
-	switch {
-	case headPod.Status.Phase == corev1.PodFailed || headPod.Status.Phase == corev1.PodSucceeded:
-		message = fmt.Sprintf("Head Pod %s is in %s phase", headPod.Name, headPod.Status.Phase)
-	case headPod.Status.Phase == corev1.PodRunning && getRayContainerStateTerminated(*headPod) != nil:
-		message = fmt.Sprintf("Head Pod %s Ray container has terminated", headPod.Name)
-	default:
+	if failed, _ := shouldDeletePod(*headPod, rayv1.HeadNode); !failed {
 		return
 	}
+	message = fmt.Sprintf(
+		"Head Pod %s is in %s phase; Ray container terminated status: %v",
+		headPod.Name, headPod.Status.Phase, getRayContainerStateTerminated(*headPod),
+	)
 
 	logger.Info("Setting HeadPodFailed condition to True", "message", message)
 	meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
