@@ -1030,8 +1030,8 @@ func (r *RayJobReconciler) constructRayClusterForRayJob(rayJobInstance *rayv1.Ra
 	if rayJobInstance.Spec.SubmissionMode == rayv1.SidecarMode {
 		annotations[utils.DisableProvisionedHeadRestartAnnotationKey] = "true"
 	}
-	if rayJobInstance.Spec.HeadFailurePolicy != nil {
-		annotations[utils.HeadFailurePolicyAnnotationKey] = string(*rayJobInstance.Spec.HeadFailurePolicy)
+	if rayJobInstance.Spec.HeadFailurePolicy != nil && *rayJobInstance.Spec.HeadFailurePolicy == rayv1.HeadFailurePolicyFail {
+		annotations[utils.HeadFailurePolicyAnnotationKey] = string(rayv1.HeadFailurePolicyFail)
 	}
 
 	rayCluster := &rayv1.RayCluster{
