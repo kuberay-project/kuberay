@@ -251,7 +251,6 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			break
 		}
 
-		// Waiting is only for InteractiveMode after the RayCluster already exists; get without create.
 		rayClusterInstance := &rayv1.RayCluster{}
 		if err := r.Get(ctx, common.RayJobRayClusterNamespacedName(rayJobInstance), rayClusterInstance); err != nil {
 			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
