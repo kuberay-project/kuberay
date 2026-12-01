@@ -1567,10 +1567,8 @@ func (r *RayClusterReconciler) shouldRecreatePodsForUpgrade(ctx context.Context,
 	return false
 }
 
-// setHeadPodFailedCondition updates the HeadPodFailed condition based on head pod state.
-// True when the head pod is in a terminal phase (Failed or Succeeded), or the ray container has
-// terminated, and the pod is not being deleted. Succeeded is included because Fail retains the
-// pod, so an exit-0 head would otherwise leave the RayJob waiting on a dead cluster.
+// setHeadPodFailedCondition sets the HeadPodFailed condition to True when headFailurePolicy is
+// Fail and the head Pod has failed.
 func (r *RayClusterReconciler) setHeadPodFailedCondition(ctx context.Context, instance *rayv1.RayCluster, headPod *corev1.Pod) {
 	logger := ctrl.LoggerFrom(ctx)
 	if !shouldFailOnHeadFailure(instance) || headPod == nil || !headPod.DeletionTimestamp.IsZero() {
