@@ -77,3 +77,45 @@ func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restfu
 		"grafanaClusterFilter": req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string),
 	})
 }
+
+func (s *ServerHandler) archivedPrometheusHealth(req *restful.Request, resp *restful.Response) {
+	endpoint, err := metricsURL(s.metricsConfig.PrometheusHost, "/api/v1/query")
+	if err != nil {
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		return
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		return
+	}
+	q := u.Query()
+	q.Set("query", "vector(1)")
+	u.RawQuery = q.Encode()
+	probe, err := http.NewRequestWithContext(req.Request.Context(), http.MethodGet, u.String(), nil)
+	if err != nil {
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		return
+	}
+	for name, value := range s.metricsConfig.PrometheusHeaders {
+		probe.Header.Set(name, value)
+	}
+	upstream, err := metricsHTTPClient.Do(probe)
+	if err != nil {
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		return
+	}
+	defer upstream.Body.Close()
+	if upstream.StatusCode != http.StatusOK {
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", map[string]any{"status": upstream.StatusCode})
+		return
+	}
+	var health struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(upstream.Body).Decode(&health); err != nil || health.Status != "success" {
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		return
+	}
+	writeMetricsHealth(resp, true, "prometheus running", nil)
+}

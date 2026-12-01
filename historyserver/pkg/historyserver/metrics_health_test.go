@@ -65,3 +65,42 @@ func TestArchivedGrafanaDisabled(t *testing.T) {
 		t.Fatalf("unexpected disabled response: %+v", got)
 	}
 }
+
+func TestArchivedPrometheusHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		result     bool
+	}{
+		{"healthy", `{"status":"success"}`, 200, true},
+		{"API failure", `{"status":"error"}`, 200, false},
+		{"bad JSON", `{`, 200, false},
+		{"bad status", `{}`, 503, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prometheus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/query" || r.URL.Query().Get("query") != "vector(1)" || r.Header.Get("X-Test-Token") != "secret" {
+					t.Errorf("unexpected probe: %s", r.URL)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer prometheus.Close()
+			cfg := DefaultMetricsConfig()
+			cfg.PrometheusHost = prometheus.URL
+			cfg.PrometheusHeaders = map[string]string{"X-Test-Token": "secret"}
+			handler := &ServerHandler{metricsConfig: cfg}
+			req := restful.NewRequest(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/prometheus_health", nil))
+			req.SetAttribute(COOKIE_SESSION_NAME_KEY, "archived-session")
+			recorder := httptest.NewRecorder()
+			handler.getPrometheusHealth(req, restful.NewResponse(recorder))
+			var got metricsHealthResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Result != tc.result {
+				t.Fatalf("unexpected response: %+v", got)
+			}
+		})
+	}
+}

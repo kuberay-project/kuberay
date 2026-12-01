@@ -853,7 +853,7 @@ func (s *ServerHandler) getPrometheusHealth(req *restful.Request, resp *restful.
 		return
 	}
 
-	resp.WriteErrorString(http.StatusNotImplemented, "Prometheus health is not yet supported for historical sessions.")
+	s.archivedPrometheusHealth(req, resp)
 }
 
 func (s *ServerHandler) getGrafanaHealth(req *restful.Request, resp *restful.Response) {
