@@ -68,7 +68,7 @@ scheduled normally, pod by pod.
 
 ## Behavior
 
-Once enabled and opted in, a RayCluster is scheduled as a single gang:
+Without a topology annotation, a RayCluster is scheduled as a single PodGroup:
 
 - **All-or-nothing.** Without autoscaling, the head pod and every worker-group pod are scheduled together. If the cluster
   cannot fit in full, none of its pods start — they stay `Pending` until there is room for the entire cluster. This avoids
@@ -94,6 +94,54 @@ kubectl get pods -n <namespace> -l ray.io/cluster=<raycluster-name> \
   -o custom-columns=NAME:.metadata.name,GROUP:.spec.schedulingGroup.podGroupName
 ```
 
+## Topology-aware worker groups
+
+To keep each worker group within its own topology domain, enable `TopologyAwareWorkloadScheduling=true` and
+`CompositePodGroup=true` on kube-apiserver and kube-scheduler, in addition to the prerequisites above.
+These Kubernetes 1.38 features are disabled by default. KubeRay's annotation interface remains alpha.
+
+Add the annotation when creating the RayCluster:
+
+```yaml
+metadata:
+  labels:
+    ray.io/gang-scheduling-enabled: "true"
+  annotations:
+    ray.io/worker-group-topology: '{"training":"topology.kubernetes.io/zone","data":"example.com/rack"}'
+```
+
+Each entry maps a worker group name to a **node label key**, not a label value. All pods in that group must
+share one value of that key; Kubernetes chooses the domain. This is a hard placement constraint, not a preference.
+Different worker groups can use different keys and different domains.
+
+KubeRay creates one Workload with this hierarchy:
+
+```text
+<raycluster>-cluster          CompositePodGroup: admits all participating groups together
+  <raycluster>-head           PodGroup: one head pod, no topology constraint
+  <raycluster>-wg-training    PodGroup: training workers, same zone
+  <raycluster>-wg-data        PodGroup: data workers, same rack
+```
+
+Every positive-floor worker group gets its own PodGroup, including groups not named in the annotation.
+Unnamed groups have no topology constraint. Pods reference their leaf PodGroup; neither the head nor the
+root constrains the whole RayCluster to one domain. Without the annotation, the existing single-PodGroup
+behavior is unchanged.
+
+### Topology limitations
+
+- At most seven participating worker groups are supported, plus the head (the API allows eight child templates).
+- A worker group's gang floor is `replicas × numOfHosts`, or `minReplicas × numOfHosts` with autoscaling.
+  Suspended and zero-floor groups are excluded and cannot request topology.
+- The participating groups, their order, and topology keys are fixed at creation. Recreate the RayCluster to
+  change them, switch between flat and composite layouts, or move a group to or from a zero floor.
+- Replica changes within that layout update each leaf's `minCount` in place. Additional pods remain constrained
+  to their group's domain and can stay `Pending` even if another domain has spare capacity.
+- Suspend/resume retains the hierarchy, as in flat mode. Deleting the RayCluster garbage collects it.
+- Missing APIs, invalid annotations, and detected dropped topology constraints stop reconciliation rather than
+  silently falling back to ordinary scheduling. KubeRay cannot discover kube-scheduler's feature gates;
+  administrators must enable both gates there.
+
 ## Preemption policy
 
 By default a scheduled gang can preempt lower-priority pods to make room (`PreemptLowerPriority`). You can also mark a
@@ -103,6 +151,7 @@ This is controlled through a Kubernetes `PriorityClass`: KubeRay copies the head
 Workload and PodGroup, along with an explicitly set `preemptionPolicy`. If the policy is omitted, Kubernetes admission
 resolves it on the PodGroup from the PriorityClass; the Workload template's policy remains unset. Kubernetes admission
 also resolves the PodGroup's numeric priority and validates any explicit policy against the class.
+In topology mode, the same settings apply to the root CompositePodGroup and every leaf PodGroup.
 To use it:
 
 1. Create a `PriorityClass` with the desired policy:
@@ -137,7 +186,7 @@ to have the PodGroup's priority and preemption policy.
 - **Alpha upgrade limitation.** Existing autoscaling RayClusters whose pods were created while WAS was skipped are
   not automatically migrated. Recreate these clusters after upgrading the operator to avoid mixed PodGroup membership
   that can leave new pods `Pending`.
-- Priority fields are fixed when a Workload or PodGroup is created. Recreate the RayCluster to change its PriorityClass.
+- Priority fields are fixed when scheduling resources are created. Recreate the RayCluster to change its PriorityClass.
 
 ## Troubleshooting
 
@@ -153,6 +202,8 @@ kubectl describe pod <pod-name> -n <namespace>
 
 If pods are gated even though there appears to be capacity, confirm the cluster meets the [prerequisites](#prerequisites)
 (the alpha API is served and `GenericWorkload` is enabled on the control plane).
+For topology mode, also check both topology feature gates and that each constrained group's gang floor fits
+within a single domain carrying the requested node label key.
 
 ### A running RayCluster did not start gang scheduling
 

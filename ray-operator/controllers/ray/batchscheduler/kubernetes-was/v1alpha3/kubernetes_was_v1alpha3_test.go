@@ -753,11 +753,31 @@ func TestSyncSchedulingResourcesPreservesPriorityFields(t *testing.T) {
 
 func TestSchedulingV1alpha3Available(t *testing.T) {
 	tests := []struct {
-		name        string
-		handler     http.HandlerFunc
-		wantErr     bool
-		errContains string
+		name          string
+		handler       http.HandlerFunc
+		wantErr       bool
+		errContains   string
+		wantComposite bool
 	}{
+		{
+			name: "composite API available",
+			handler: func(writer http.ResponseWriter, request *http.Request) {
+				if request.URL.Path == "/apis/scheduling.k8s.io/v1alpha3" {
+					writer.Header().Set("Content-Type", "application/json")
+					assert.NoError(t, json.NewEncoder(writer).Encode(metav1.APIResourceList{
+						GroupVersion: "scheduling.k8s.io/v1alpha3",
+						APIResources: []metav1.APIResource{
+							{Name: "workloads", Kind: "Workload", Namespaced: true},
+							{Name: "podgroups", Kind: "PodGroup", Namespaced: true},
+							{Name: "compositepodgroups", Kind: "CompositePodGroup", Namespaced: true},
+						},
+					}))
+					return
+				}
+				http.NotFound(writer, request)
+			},
+			wantComposite: true,
+		},
 		{
 			name: "API available returns resource list",
 			handler: func(writer http.ResponseWriter, request *http.Request) {
@@ -823,23 +843,27 @@ func TestSchedulingV1alpha3Available(t *testing.T) {
 			server := httptest.NewServer(tt.handler)
 			defer server.Close()
 
-			err := schedulingV1alpha3Available(&rest.Config{Host: server.URL})
+			provider := &Provider{}
+			err := provider.Available(&rest.Config{Host: server.URL})
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errContains)
 			} else {
 				require.NoError(t, err)
+				scheduler := provider.NewScheduler(clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).Build())
+				assert.Equal(t, tt.wantComposite, scheduler.(*KubernetesWASV1Alpha3Scheduler).compositeServed)
 			}
 		})
 	}
 }
 
 func TestSchedulingV1alpha3AvailableAllowsNilConfig(t *testing.T) {
-	require.NoError(t, schedulingV1alpha3Available(nil))
+	_, err := schedulingV1alpha3Available(nil)
+	require.NoError(t, err)
 }
 
 func TestSchedulingV1alpha3AvailableUnreachableServer(t *testing.T) {
-	err := schedulingV1alpha3Available(&rest.Config{Host: "http://127.0.0.1:1"})
+	_, err := schedulingV1alpha3Available(&rest.Config{Host: "http://127.0.0.1:1"})
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "scheduling.k8s.io/v1alpha3 API is not available") || strings.Contains(err.Error(), "connection refused"))
 }
