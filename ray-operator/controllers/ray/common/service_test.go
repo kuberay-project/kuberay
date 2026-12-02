@@ -595,7 +595,8 @@ func TestUserSpecifiedServeService(t *testing.T) {
 
 	validateServiceTypeForUserSpecifiedService(svc, userType, t)
 	validateLabelsForUserSpecifiedService(svc, userLabels, t)
-	validateNameAndNamespaceForUserSpecifiedService(svc, testRayServiceWithServeService.ObjectMeta.Namespace, userName, t)
+	expectedName := utils.GenerateServeServiceName(testRayServiceWithServeService.Name)
+	validateNameAndNamespaceForUserSpecifiedService(svc, testRayServiceWithServeService.ObjectMeta.Namespace, expectedName, t)
 }
 
 func TestBuildServeServiceWithGrpcPort(t *testing.T) {
@@ -840,7 +841,7 @@ func validateServiceTypeForUserSpecifiedService(svc *corev1.Service, userType co
 	}
 }
 
-func validateNameAndNamespaceForUserSpecifiedService(svc *corev1.Service, defaultNamespace string, userName string, t *testing.T) {
+func validateNameAndNamespaceForUserSpecifiedService(svc *corev1.Service, expectedNamespace string, expectedName string, t *testing.T) {
 	// Test name and namespace are generated if not specified
 	if svc.ObjectMeta.Name == "" {
 		t.Errorf("Generated service name is empty")
@@ -848,12 +849,11 @@ func validateNameAndNamespaceForUserSpecifiedService(svc *corev1.Service, defaul
 	if svc.ObjectMeta.Namespace == "" {
 		t.Errorf("Generated service namespace is empty")
 	}
-	// The user-provided namespace should be ignored, but the name should be respected
-	if svc.ObjectMeta.Namespace != defaultNamespace {
-		t.Errorf("User-provided namespace should be ignored: expected namespace=%s, actual namespace=%s", defaultNamespace, svc.ObjectMeta.Namespace)
+	if svc.ObjectMeta.Namespace != expectedNamespace {
+		t.Errorf("Unexpected service namespace: expected namespace=%s, actual namespace=%s", expectedNamespace, svc.ObjectMeta.Namespace)
 	}
-	if svc.ObjectMeta.Name != userName {
-		t.Errorf("User-provided name should be respected: expected name=%s, actual name=%s", userName, svc.ObjectMeta.Name)
+	if svc.ObjectMeta.Name != expectedName {
+		t.Errorf("Unexpected service name: expected name=%s, actual name=%s", expectedName, svc.ObjectMeta.Name)
 	}
 }
 

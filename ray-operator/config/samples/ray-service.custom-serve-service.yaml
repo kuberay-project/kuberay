@@ -7,7 +7,6 @@ metadata:
 spec:
   serveService:
     metadata:
-      name: custom-ray-serve-service-name
       labels:
         custom-label: custom-ray-serve-service-label
       annotations:
