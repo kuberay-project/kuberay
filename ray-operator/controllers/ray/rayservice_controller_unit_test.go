@@ -2,6 +2,7 @@ package ray
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
@@ -3542,108 +3543,206 @@ func TestHandleSuspendObservedGeneration(t *testing.T) {
 }
 
 func TestReconcile_IncrementalUpgradeWithoutActiveCluster(t *testing.T) {
-	// The active RayCluster is gone (e.g. deleted by a user) while an incremental upgrade
-	// is in progress, and the pending RayCluster is ready. Reconcile should point the
-	// RayService's Services at the pending RayCluster instead of panicking on the nil
-	// active RayCluster.
+	// The active RayCluster is gone (e.g. deleted by a user). Reconcile should reset the active status
+	// and recover through the initial startup path instead of panicking on the nil active RayCluster.
 	features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
 	features.SetFeatureGateDuringTest(t, features.RayServiceIncrementalUpgrade, true)
-	ctx := context.TODO()
-	namespace := "test-ns"
 
-	newScheme := runtime.NewScheme()
-	_ = rayv1.AddToScheme(newScheme)
-	_ = corev1.AddToScheme(newScheme)
-	_ = discoveryv1.AddToScheme(newScheme)
-	_ = gwv1.Install(newScheme)
+	tests := []struct {
+		name               string
+		pendingExists      bool
+		upgradeInProgress  bool
+		rollbackInProgress bool
+	}{
+		{name: "upgrade in progress", pendingExists: true, upgradeInProgress: true},
+		{name: "rollback in progress", pendingExists: true, upgradeInProgress: true, rollbackInProgress: true},
+		{name: "no upgrade in progress", pendingExists: false},
+	}
 
-	rayService := &rayv1.RayService{
-		ObjectMeta: metav1.ObjectMeta{Name: "rs", Namespace: namespace, Finalizers: []string{utils.RayServiceFinalizer}},
-		Spec: rayv1.RayServiceSpec{
-			ServeConfigV2: "applications: []",
-			UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
-				Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
-				ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
-					GatewayClassName: "istio",
-					MaxSurgePercent:  new(int32(50)),
-					StepSizePercent:  new(int32(10)),
-					IntervalSeconds:  new(int32(30)),
-				},
-			},
-			RayClusterSpec: rayv1.RayClusterSpec{
-				// Incremental upgrade requires the autoscaler.
-				EnableInTreeAutoscaling: new(true),
-				HeadGroupSpec: rayv1.HeadGroupSpec{
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{
-								Name:  "ray-head",
-								Image: "rayproject/ray:2.9.0",
-								Ports: []corev1.ContainerPort{
-									{Name: utils.ServingPortName, ContainerPort: 8000},
-									{Name: utils.DashboardPortName, ContainerPort: 8265},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.TODO()
+			namespace := "test-ns"
+
+			newScheme := runtime.NewScheme()
+			_ = rayv1.AddToScheme(newScheme)
+			_ = corev1.AddToScheme(newScheme)
+			_ = discoveryv1.AddToScheme(newScheme)
+			_ = gwv1.Install(newScheme)
+
+			rayService := &rayv1.RayService{
+				ObjectMeta: metav1.ObjectMeta{Name: "rs", Namespace: namespace, Finalizers: []string{utils.RayServiceFinalizer}},
+				Spec: rayv1.RayServiceSpec{
+					ServeConfigV2: "applications: []",
+					UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+						Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+						ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+							GatewayClassName: "istio",
+							MaxSurgePercent:  new(int32(50)),
+							StepSizePercent:  new(int32(10)),
+							IntervalSeconds:  new(int32(30)),
+						},
+					},
+					RayClusterSpec: rayv1.RayClusterSpec{
+						// Incremental upgrade requires the autoscaler.
+						EnableInTreeAutoscaling: new(true),
+						HeadGroupSpec: rayv1.HeadGroupSpec{
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									Containers: []corev1.Container{{
+										Name:  "ray-head",
+										Image: "rayproject/ray:2.9.0",
+										Ports: []corev1.ContainerPort{
+											{Name: utils.ServingPortName, ContainerPort: 8000},
+											{Name: utils.DashboardPortName, ContainerPort: 8265},
+										},
+									}},
 								},
-							}},
+							},
 						},
 					},
 				},
-			},
-		},
-		Status: rayv1.RayServiceStatuses{
-			ActiveServiceStatus:  rayv1.RayServiceStatus{RayClusterName: "rs-active"},
-			PendingServiceStatus: rayv1.RayServiceStatus{RayClusterName: "rs-pending"},
-		},
-	}
-	setCondition(rayService, rayv1.UpgradeInProgress, metav1.ConditionTrue, rayv1.BothActivePendingClustersExist, "Both active and pending Ray clusters exist")
-	setCondition(rayService, rayv1.RayServiceReady, metav1.ConditionTrue, rayv1.NonZeroServeEndpoints, "Number of serve endpoints is greater than 0")
+				Status: rayv1.RayServiceStatuses{
+					ActiveServiceStatus: rayv1.RayServiceStatus{
+						RayClusterName:       "rs-active",
+						TargetCapacity:       new(int32(100)),
+						TrafficRoutedPercent: new(int32(100)),
+					},
+				},
+			}
+			if tt.pendingExists {
+				rayService.Status.PendingServiceStatus = rayv1.RayServiceStatus{
+					RayClusterName:       "rs-pending",
+					TargetCapacity:       new(int32(50)),
+					TrafficRoutedPercent: new(int32(0)),
+				}
+			}
+			if tt.upgradeInProgress {
+				setCondition(rayService, rayv1.UpgradeInProgress, metav1.ConditionTrue, rayv1.BothActivePendingClustersExist, "Both active and pending Ray clusters exist")
+			}
+			if tt.rollbackInProgress {
+				setCondition(rayService, rayv1.RollbackInProgress, metav1.ConditionTrue, rayv1.DesiredClusterSpecChanged, "Rolling back to the active cluster")
+			}
+			setCondition(rayService, rayv1.RayServiceReady, metav1.ConditionTrue, rayv1.NonZeroServeEndpoints, "Number of serve endpoints is greater than 0")
 
-	// Only the pending RayCluster exists, and its head Pod is ready.
-	pendingCluster, err := constructRayClusterForRayService(rayService, "rs-pending", newScheme)
-	require.NoError(t, err)
-	pendingCluster.Status.Conditions = []metav1.Condition{{Type: string(rayv1.HeadPodReady), Status: metav1.ConditionTrue, Reason: "HeadPodRunningAndReady", LastTransitionTime: metav1.Now()}}
-	headSvcName, err := utils.GenerateHeadServiceName(utils.RayClusterCRD, rayv1.RayClusterSpec{}, pendingCluster.Name)
-	require.NoError(t, err)
-	headSvc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: headSvcName, Namespace: namespace},
-		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}}},
-	}
-	headPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "rs-pending-head",
-			Namespace: namespace,
-			Labels:    map[string]string{utils.RayClusterLabelKey: pendingCluster.Name, utils.RayNodeTypeLabelKey: string(rayv1.HeadNode)},
-		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head"}}},
-	}
+			// A ready Gateway, and an HTTPRoute that still sends all traffic to the deleted active RayCluster.
+			gatewayName := common.RayServiceGatewayNamespacedName(rayService)
+			gateway := makeGateway(gatewayName.Name, gatewayName.Namespace, true)
+			httpRouteName := common.RayServiceHTTPRouteNamespacedName(rayService)
+			httpRoute := makeHTTPRoute(httpRouteName.Name, httpRouteName.Namespace, true)
+			httpRoute.Status.Parents[0].ParentRef.Name = gwv1.ObjectName(gatewayName.Name)
+			httpRoute.Spec.Rules = []gwv1.HTTPRouteRule{{
+				BackendRefs: []gwv1.HTTPBackendRef{{
+					BackendRef: gwv1.BackendRef{
+						BackendObjectReference: gwv1.BackendObjectReference{Name: gwv1.ObjectName(utils.GenerateServeServiceName("rs-active"))},
+						Weight:                 new(int32(100)),
+					},
+				}},
+			}}
+			objects := []runtime.Object{rayService, gateway, httpRoute}
 
-	fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
-		WithRuntimeObjects(rayService, pendingCluster, headSvc, headPod).
-		WithStatusSubresource(rayService).Build()
-	fakeDashboardClient := &utils.FakeRayDashboardClient{}
-	fakeDashboardClient.SetMultiApplicationStatuses(map[string]*utiltypes.ServeApplicationStatus{
-		"app1": {Status: rayv1.ApplicationStatusEnum.RUNNING},
-	})
-	r := &RayServiceReconciler{
-		Client:                       fakeClient,
-		Recorder:                     &events.FakeRecorder{},
-		Scheme:                       newScheme,
-		ServeConfigs:                 lru.New(10),
-		RayClusterDeletionTimestamps: cmap.New[time.Time](),
-		dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
-			return fakeDashboardClient, nil
-		},
-		httpProxyClientFunc: func(_, _, _ string, _ int) utils.RayHttpProxyClientInterface {
-			return initFakeRayHttpProxyClient(true)
-		},
+			var pendingCluster *rayv1.RayCluster
+			if tt.pendingExists {
+				// Only the pending RayCluster exists, and its head Pod is ready.
+				var err error
+				pendingCluster, err = constructRayClusterForRayService(rayService, "rs-pending", newScheme)
+				require.NoError(t, err)
+				pendingCluster.Status.Conditions = []metav1.Condition{{Type: string(rayv1.HeadPodReady), Status: metav1.ConditionTrue, Reason: "HeadPodRunningAndReady", LastTransitionTime: metav1.Now()}}
+				headSvcName, err := utils.GenerateHeadServiceName(utils.RayClusterCRD, rayv1.RayClusterSpec{}, pendingCluster.Name)
+				require.NoError(t, err)
+				headSvc := &corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: headSvcName, Namespace: namespace},
+					Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}}},
+				}
+				headPod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rs-pending-head",
+						Namespace: namespace,
+						Labels:    map[string]string{utils.RayClusterLabelKey: pendingCluster.Name, utils.RayNodeTypeLabelKey: string(rayv1.HeadNode)},
+					},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head"}}},
+				}
+				objects = append(objects, pendingCluster, headSvc, headPod)
+			}
+
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+				WithRuntimeObjects(objects...).
+				WithStatusSubresource(rayService, gateway, httpRoute).Build()
+			fakeDashboardClient := &utils.FakeRayDashboardClient{}
+			fakeDashboardClient.SetMultiApplicationStatuses(map[string]*utiltypes.ServeApplicationStatus{
+				"app1": {Status: rayv1.ApplicationStatusEnum.RUNNING},
+			})
+			r := &RayServiceReconciler{
+				Client:                       fakeClient,
+				Recorder:                     &events.FakeRecorder{},
+				Scheme:                       newScheme,
+				ServeConfigs:                 lru.New(10),
+				RayClusterDeletionTimestamps: cmap.New[time.Time](),
+				dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+					return fakeDashboardClient, nil
+				},
+				httpProxyClientFunc: func(_, _, _ string, _ int) utils.RayHttpProxyClientInterface {
+					return initFakeRayHttpProxyClient(true)
+				},
+			}
+			if tt.pendingExists {
+				// The pending RayCluster already runs the Serve config at 50% target capacity.
+				r.cacheServeConfig(rayService, pendingCluster.Name)
+			}
+
+			// With a pending RayCluster, the first reconcile promotes it and the second updates the HTTPRoute.
+			// Without one, a single reconcile is enough to prepare the replacement RayCluster.
+			reconciles := 1
+			if tt.pendingExists {
+				reconciles = 2
+			}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rayService.Name, Namespace: namespace}}
+			for range reconciles {
+				var err error
+				require.NotPanics(t, func() { _, err = r.Reconcile(ctx, req) })
+				require.NoError(t, err)
+			}
+
+			got := &rayv1.RayService{}
+			require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, got))
+			assert.False(t, meta.IsStatusConditionTrue(got.Status.Conditions, string(rayv1.UpgradeInProgress)))
+			assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, string(rayv1.RollbackInProgress)))
+
+			if !tt.pendingExists {
+				// A new RayCluster is prepared at 100% target capacity to replace the deleted one.
+				assert.Empty(t, got.Status.ActiveServiceStatus.RayClusterName)
+				newClusterName := got.Status.PendingServiceStatus.RayClusterName
+				require.NotEmpty(t, newClusterName)
+				assert.NotEqual(t, "rs-active", newClusterName)
+				assert.Equal(t, int32(100), ptr.Deref(got.Status.PendingServiceStatus.TargetCapacity, -1))
+				return
+			}
+
+			// The pending RayCluster is promoted to active at 100% target capacity.
+			assert.Equal(t, pendingCluster.Name, got.Status.ActiveServiceStatus.RayClusterName)
+			assert.Equal(t, int32(100), ptr.Deref(got.Status.ActiveServiceStatus.TargetCapacity, -1))
+			assert.Empty(t, got.Status.PendingServiceStatus.RayClusterName)
+
+			// The Serve config is resubmitted to the RayCluster with target_capacity 100.
+			require.NotEmpty(t, fakeDashboardClient.LastUpdatedConfig)
+			var lastConfig map[string]any
+			require.NoError(t, json.Unmarshal(fakeDashboardClient.LastUpdatedConfig, &lastConfig))
+			assert.InDelta(t, 100, lastConfig["target_capacity"], 0)
+
+			// The HTTPRoute sends all traffic to the promoted RayCluster.
+			gotRoute := &gwv1.HTTPRoute{}
+			require.NoError(t, fakeClient.Get(ctx, httpRouteName, gotRoute))
+			require.Len(t, gotRoute.Spec.Rules, 1)
+			require.Len(t, gotRoute.Spec.Rules[0].BackendRefs, 1)
+			assert.Equal(t, gwv1.ObjectName(utils.GenerateServeServiceName(pendingCluster.Name)), gotRoute.Spec.Rules[0].BackendRefs[0].Name)
+			assert.Equal(t, int32(100), ptr.Deref(gotRoute.Spec.Rules[0].BackendRefs[0].Weight, -1))
+
+			// The RayService's Services point at the promoted RayCluster.
+			rayServiceHeadSvcName, err := utils.GenerateHeadServiceName(utils.RayServiceCRD, rayService.Spec.RayClusterSpec, rayService.Name)
+			require.NoError(t, err)
+			rayServiceHeadSvc := &corev1.Service{}
+			require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayServiceHeadSvcName, Namespace: namespace}, rayServiceHeadSvc))
+			assert.Equal(t, pendingCluster.Name, rayServiceHeadSvc.Spec.Selector[utils.RayClusterLabelKey])
+		})
 	}
-
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rayService.Name, Namespace: namespace}}
-	require.NotPanics(t, func() { _, err = r.Reconcile(ctx, req) })
-	require.NoError(t, err)
-
-	rayServiceHeadSvcName, err := utils.GenerateHeadServiceName(utils.RayServiceCRD, rayService.Spec.RayClusterSpec, rayService.Name)
-	require.NoError(t, err)
-	rayServiceHeadSvc := &corev1.Service{}
-	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayServiceHeadSvcName, Namespace: namespace}, rayServiceHeadSvc))
-	assert.Equal(t, pendingCluster.Name, rayServiceHeadSvc.Spec.Selector[utils.RayClusterLabelKey])
 }

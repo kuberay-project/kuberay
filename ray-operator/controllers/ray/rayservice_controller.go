@@ -202,16 +202,30 @@ func (r *RayServiceReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 
 	// Determine the rollback state immediately before making serving decisions.
 	if utils.IsIncrementalUpgradeEnabled(&rayServiceInstance.Spec) {
-		// If an upgrade is in progress, check if rollback is necessary.
 		isUpgradeInProgress := meta.IsStatusConditionTrue(rayServiceInstance.Status.Conditions, string(rayv1.UpgradeInProgress))
-		if isUpgradeInProgress {
-			if activeRayClusterInstance == nil {
+		if rayServiceInstance.Status.ActiveServiceStatus.RayClusterName != "" && activeRayClusterInstance == nil {
+			// The active RayCluster is gone (for example, deleted by a user). Reset the active status so that the
+			// rest of the reconciliation follows the initial startup path: the pending RayCluster, if any, is scaled
+			// to 100% and promoted, and otherwise a new RayCluster is created.
+			if isUpgradeInProgress {
 				logger.Info("Cannot initiate rollback: active cluster not found")
 				r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.RollbackImpossible), string(utils.ReconcileAction), "Active cluster not found, rollback cannot be initiated")
-			} else if pendingRayClusterInstance != nil {
-				if err := r.reconcileRollbackState(ctx, rayServiceInstance, activeRayClusterInstance, pendingRayClusterInstance); err != nil {
-					return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, err
+			}
+			rayServiceInstance.Status.ActiveServiceStatus = rayv1.RayServiceStatus{}
+			meta.RemoveStatusCondition(&rayServiceInstance.Status.Conditions, string(rayv1.RollbackInProgress))
+			setCondition(rayServiceInstance, rayv1.UpgradeInProgress, metav1.ConditionFalse, rayv1.RayServiceInitializing, "Active Ray cluster not found, re-initializing")
+			if pendingName := rayServiceInstance.Status.PendingServiceStatus.RayClusterName; pendingName != "" {
+				if ptr.Deref(rayServiceInstance.Status.PendingServiceStatus.TargetCapacity, -1) != 100 {
+					// Drop the cached Serve config so that the config is resubmitted with target_capacity 100.
+					r.removeServeConfigFromCache(rayServiceInstance, pendingName)
 				}
+				rayServiceInstance.Status.PendingServiceStatus.TargetCapacity = new(int32(100))
+				rayServiceInstance.Status.PendingServiceStatus.TrafficRoutedPercent = nil
+			}
+		} else if isUpgradeInProgress && activeRayClusterInstance != nil && pendingRayClusterInstance != nil {
+			// If an upgrade is in progress, check if rollback is necessary.
+			if err := r.reconcileRollbackState(ctx, rayServiceInstance, activeRayClusterInstance, pendingRayClusterInstance); err != nil {
+				return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, err
 			}
 		}
 	}
@@ -286,10 +300,9 @@ func (r *RayServiceReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		logMsg := "Reconciling K8s services to point to the active Ray cluster."
 
 		isIncrementalUpgradeInProgress := utils.IsIncrementalUpgradeEnabled(&rayServiceInstance.Spec) && meta.IsStatusConditionTrue(rayServiceInstance.Status.Conditions, string(rayv1.UpgradeInProgress))
-		// During an incremental upgrade the Services keep pointing at the active cluster, because the pending
-		// cluster gets its own per-cluster Serve service. If the active cluster is gone, though, the pending
-		// cluster is the only one left to point them at.
-		if isPendingClusterReady && (!isIncrementalUpgradeInProgress || activeRayClusterInstance == nil) {
+		if isPendingClusterReady && !isIncrementalUpgradeInProgress {
+			// This step is skipped for incremental upgrade, because the pending cluster is ready during the upgrade
+			// and creates its own per-cluster Serve service.
 			targetCluster = pendingRayClusterInstance
 			logMsg = "Reconciling K8s services to point to the pending Ray cluster to switch traffic because it is ready."
 		}
@@ -1935,6 +1948,17 @@ func (r *RayServiceReconciler) getServeConfigFromCache(rayServiceInstance *rayv1
 		return ""
 	}
 	return serveConfig
+}
+
+// removeServeConfigFromCache removes the cached Serve config of a RayCluster, so that the next reconciliation
+// submits the Serve config to that RayCluster again.
+func (r *RayServiceReconciler) removeServeConfigFromCache(rayServiceInstance *rayv1.RayService, clusterName string) {
+	cacheKey := rayServiceInstance.Namespace + "/" + rayServiceInstance.Name
+	cacheValue, exist := r.ServeConfigs.Get(cacheKey)
+	if !exist {
+		return
+	}
+	cacheValue.(cmap.ConcurrentMap[string, string]).Remove(clusterName)
 }
 
 func (r *RayServiceReconciler) cacheServeConfig(rayServiceInstance *rayv1.RayService, clusterName string) {
