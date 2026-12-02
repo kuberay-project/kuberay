@@ -484,6 +484,133 @@ func TestDownloadRayLogFiles(t *testing.T) {
 	}
 }
 
+type tarEntry struct {
+	name     string
+	body     string
+	typeflag byte
+	mode     int64
+}
+
+func createTarBuffer(t *testing.T, entries []tarEntry) *bytes.Buffer {
+	t.Helper()
+
+	tarbuff := new(bytes.Buffer)
+	tw := tar.NewWriter(tarbuff)
+
+	for _, entry := range entries {
+		hdr := &tar.Header{
+			Name:     entry.name,
+			Mode:     entry.mode,
+			ModTime:  time.Now(),
+			Size:     int64(len(entry.body)),
+			Typeflag: entry.typeflag,
+		}
+		require.NoError(t, tw.WriteHeader(hdr))
+		if entry.typeflag == tar.TypeReg {
+			_, err := tw.Write([]byte(entry.body))
+			require.NoError(t, err)
+		}
+	}
+
+	require.NoError(t, tw.Close())
+	return tarbuff
+}
+
+func TestDownloadRayLogFilesPathValidation(t *testing.T) {
+	rayHead := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster-kuberay-head-1",
+			Namespace: "test",
+		},
+	}
+
+	invalidTests := []struct {
+		name    string
+		entries []tarEntry
+	}{
+		{
+			name: "parent relative file path",
+			entries: []tarEntry{
+				{name: "../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
+			},
+		},
+		{
+			name: "nested parent relative file path",
+			entries: []tarEntry{
+				{name: "subdir/../../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
+			},
+		},
+		{
+			name: "sibling directory with shared prefix",
+			entries: []tarEntry{
+				{name: "../test-cluster-kuberay-head-1-other/outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
+			},
+		},
+		{
+			name: "parent directory entry",
+			entries: []tarEntry{
+				{name: "..", typeflag: tar.TypeDir, mode: 0o755},
+			},
+		},
+		{
+			name: "root path as regular file",
+			entries: []tarEntry{
+				{name: ".", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
+			},
+		},
+	}
+
+	for _, tc := range invalidTests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDir := t.TempDir()
+			testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+			cmdFactory := cmdutil.NewFactory(genericclioptions.NewConfigFlags(true))
+
+			opts := NewClusterLogOptions(cmdFactory, testStreams)
+			opts.ResourceName = "test-cluster"
+			opts.outputDir = fakeDir
+
+			fakeTar := createTarBuffer(t, tc.entries)
+			executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
+
+			err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid file path in tar archive")
+			assert.NoFileExists(t, filepath.Join(fakeDir, "outside.txt"))
+			assert.NoFileExists(t, filepath.Join(fakeDir, "test-cluster-kuberay-head-1-other", "outside.txt"))
+		})
+	}
+
+	t.Run("valid nested and dot-prefixed paths", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		cmdFactory := cmdutil.NewFactory(genericclioptions.NewConfigFlags(true))
+
+		opts := NewClusterLogOptions(cmdFactory, testStreams)
+		opts.ResourceName = "test-cluster"
+		opts.outputDir = fakeDir
+
+		fakeTar := createTarBuffer(t, []tarEntry{
+			{name: "./", typeflag: tar.TypeDir, mode: 0o755},
+			{name: "./subdir/", typeflag: tar.TypeDir, mode: 0o755},
+			{name: "./subdir/raylet.out", body: "raylet log\n", typeflag: tar.TypeReg, mode: 0o644},
+			{name: "..valid.log", body: "dot log\n", typeflag: tar.TypeReg, mode: 0o644},
+		})
+		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
+
+		err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
+		require.NoError(t, err)
+
+		rayletContent, err := os.ReadFile(filepath.Join(fakeDir, rayHead.Name, "subdir", "raylet.out"))
+		require.NoError(t, err)
+		assert.Equal(t, "raylet log\n", string(rayletContent))
+
+		dotContent, err := os.ReadFile(filepath.Join(fakeDir, rayHead.Name, "..valid.log"))
+		require.NoError(t, err)
+		assert.Equal(t, "dot log\n", string(dotContent))
+	})
+}
+
 // createTempKubeConfigFile creates a temporary kubeconfig file with the given current context.
 func createTempKubeConfigFile(t *testing.T, currentContext string) (string, error) {
 	tmpDir := t.TempDir()
