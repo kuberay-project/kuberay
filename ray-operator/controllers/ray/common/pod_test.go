@@ -2469,6 +2469,19 @@ func TestGenerateRayStartCommand(t *testing.T) {
 			expected: `ray start --head  --resources='{"custom_resource":2,"neuron_cores":4}' `,
 		},
 		{
+			name:     "HeadNode with existing resources in escaped JSON",
+			nodeType: rayv1.HeadNode,
+			rayStartParams: map[string]string{
+				"resources": `"{\"custom_resource\":2}"`,
+			},
+			resource: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"aws.amazon.com/neuroncore": resource.MustParse("4"),
+				},
+			},
+			expected: `ray start --head  --resources='{"custom_resource":2,"neuron_cores":4}' `,
+		},
+		{
 			name:     "HeadNode with existing neuron_cores resources",
 			nodeType: rayv1.HeadNode,
 			rayStartParams: map[string]string{
