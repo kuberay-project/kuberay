@@ -8,21 +8,19 @@ networking:
 # https://blog.scottlowe.org/2019/07/30/adding-a-name-to-kubernetes-api-server-certificate/
 nodes:
 - role: control-plane
-  image: kindest/node:v1.37.0
+  image: kindest/node:v1.38.0
   kubeadmConfigPatches:
   - |
     kind: ClusterConfiguration
     apiServer:
       extraArgs:
-        # GenericWorkload serves the Workload/PodGroup APIs; PodGroupPreemptionPolicy
-        # lets the apiserver persist the gated PodGroup/Workload preemptionPolicy field.
-        feature-gates: "GenericWorkload=true,PodGroupPreemptionPolicy=true"
+        feature-gates: "GenericWorkload=true"
         runtime-config: "scheduling.k8s.io/v1beta1=true,scheduling.k8s.io/v1alpha3=true"
       certSANs:
         - "docker"
     controllerManager:
       extraArgs:
-        feature-gates: "GenericWorkload=true,PodGroupPreemptionPolicy=true"
+        feature-gates: "GenericWorkload=true"
     scheduler:
       extraArgs:
-        feature-gates: "GenericWorkload=true,PodGroupPreemptionPolicy=true"
+        feature-gates: "GenericWorkload=true"

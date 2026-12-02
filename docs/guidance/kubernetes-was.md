@@ -4,7 +4,7 @@ This guide explains how to use KubeRay's Kubernetes Workload-Aware Scheduling (W
 RayCluster — the head and all worker groups — as a single atomic unit by integrating RayCluster pods with the in-tree
 Kubernetes `scheduling.k8s.io` Workload and PodGroup APIs and the default Kubernetes scheduler.
 
-> **Scope of this guide.** This release targets the `scheduling.k8s.io/v1alpha3` API served by Kubernetes 1.37.
+> **Scope of this guide.** This release targets the `scheduling.k8s.io/v1alpha3` API served by Kubernetes 1.38.
 
 ## Overview
 
@@ -18,12 +18,10 @@ Unlike Volcano, YuniKorn, or other external schedulers, it keeps pods on the Kub
 
 ## Prerequisites
 
-- Kubernetes 1.37, which serves `scheduling.k8s.io/v1alpha3`.
+- Kubernetes 1.38, which serves `scheduling.k8s.io/v1alpha3`.
 - `scheduling.k8s.io/v1beta1=true,scheduling.k8s.io/v1alpha3=true` in the kube-apiserver runtime config. KubeRay uses
   v1alpha3, while kube-scheduler's GenericWorkload integration requires v1beta1 to be served as well.
 - `GenericWorkload=true` on the kube-apiserver, kube-controller-manager, and kube-scheduler.
-- (Optional, only for the [gang preemption policy](#preemption-policy)) `PodGroupPreemptionPolicy=true` on the
-  kube-apiserver and kube-scheduler.
 
 ## Enable Kubernetes WAS
 
@@ -102,15 +100,12 @@ By default a scheduled gang can preempt lower-priority pods to make room (`Preem
 gang as non-preempting (`Never`) so it waits for capacity rather than evicting other workloads.
 
 This is controlled through a Kubernetes `PriorityClass`: KubeRay copies the head pod's `priorityClassName` onto the
-Workload and PodGroup. When creating either resource, if the head template omits `preemptionPolicy`, KubeRay looks up
-the class and copies its policy as well. This works around a Kubernetes 1.37.0 defaulting bug that rejects `Never`
-classes, which is fixed in Kubernetes 1.38.0 and later. Kubernetes admission resolves the PodGroup's numeric priority
-and validates that its policy matches the class.
+Workload and PodGroup, along with an explicitly set `preemptionPolicy`. If the policy is omitted, Kubernetes admission
+resolves it on the PodGroup from the PriorityClass; the Workload template's policy remains unset. Kubernetes admission
+also resolves the PodGroup's numeric priority and validates any explicit policy against the class.
 To use it:
 
-1. Enable the Kubernetes `PodGroupPreemptionPolicy` feature gate on the kube-apiserver and kube-scheduler
-   (Kubernetes 1.37+).
-2. Create a `PriorityClass` with the desired policy and assign it to **all** Ray pods (the head and every worker group):
+1. Create a `PriorityClass` with the desired policy:
 
    ```yaml
    apiVersion: scheduling.k8s.io/v1
@@ -121,6 +116,8 @@ To use it:
    preemptionPolicy: Never
    ```
 
+2. Assign it to **all** Ray pods (the head and every worker group):
+
    ```yaml
    # In each RayCluster pod template (head and workers):
    spec:
@@ -128,12 +125,11 @@ To use it:
    ```
 
 All pods in the gang must use the **same** `PriorityClass` — the Kubernetes scheduler requires every pod in a PodGroup
-to have the PodGroup's priority. If the Kubernetes `PodGroupPreemptionPolicy` gate is off, the scheduler determines
-the gang's preemption policy from its member pods instead.
+to have the PodGroup's priority and preemption policy.
 
 ## Limitations
 
-- This release is tied to the Kubernetes `scheduling.k8s.io/v1alpha3` alpha API served by Kubernetes 1.37.
+- This release is tied to the Kubernetes `scheduling.k8s.io/v1alpha3` alpha API served by Kubernetes 1.38.
 - The entire RayCluster is scheduled as one gang. Without autoscaling, partial scheduling of a subset of worker groups
   is not supported; if the cluster cannot be scheduled in full, none of its pods are scheduled.
 - `spec.schedulingGroup` on pods is immutable. If you add the opt-in label to an already-running RayCluster, existing
@@ -142,10 +138,6 @@ the gang's preemption policy from its member pods instead.
   not automatically migrated. Recreate these clusters after upgrading the operator to avoid mixed PodGroup membership
   that can leave new pods `Pending`.
 - Priority fields are fixed when a Workload or PodGroup is created. Recreate the RayCluster to change its PriorityClass.
-- The operator needs cluster-scoped `get`, `list`, and `watch` access to PriorityClasses. The WAS Helm configuration and
-  development overlay grant these permissions. The class lookup only runs when creating a missing Workload or PodGroup
-  and the head template names a class but omits `preemptionPolicy`. A failed lookup blocks creation; reconciling existing
-  resources does not re-read the class or change their stored priority fields. Recreating a resource requires a new lookup.
 
 ## Troubleshooting
 
@@ -173,6 +165,5 @@ If a gang still preempts when you expected `Never`, check that **every** Ray pod
 references the same `PriorityClass` with `preemptionPolicy: Never`. Pods in a gang must have matching priorities and
 preemption policies.
 
-If the PodGroup's `preemptionPolicy` is unset, check whether the Kubernetes `PodGroupPreemptionPolicy` gate is enabled
-on the kube-apiserver and kube-scheduler. With the gate off, the scheduler uses the member pods' policies, so an unset
-PodGroup policy does not by itself mean the gang can preempt.
+If the PodGroup's `preemptionPolicy` is unset, check that the cluster runs Kubernetes 1.38 and has the `Priority`
+admission controller enabled. An unset policy in the Workload template is expected when the head template omits it.

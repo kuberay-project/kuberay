@@ -4,8 +4,8 @@
   commands:
     - source .buildkite/setup-env.sh
 
-    # Install a kind version that supports the published Kubernetes 1.37 node image.
-    - echo "--- Installing kind v0.32.0 (required for K8s 1.37 support)"
+    # Pin kind for the WAS test cluster.
+    - echo "--- Installing kind v0.32.0"
     - curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.32.0/kind-linux-amd64
     - chmod +x ./kind
     - mv ./kind /usr/local/bin/kind

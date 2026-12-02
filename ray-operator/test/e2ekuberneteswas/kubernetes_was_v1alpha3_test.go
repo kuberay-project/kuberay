@@ -1038,9 +1038,8 @@ func TestKubernetesWAS_MultiHostWorkerGroup(t *testing.T) {
 	}, TestTimeoutShort).Should(Succeed())
 }
 
-// TestKubernetesWAS_PreemptionPolicyFromPriorityClass verifies that KubeRay sets the Workload template
-// and PodGroup's preemptionPolicy from an explicit policy or a PriorityClass lookup.
-// Requires the Kubernetes PodGroupPreemptionPolicy gate.
+// TestKubernetesWAS_PreemptionPolicyFromPriorityClass verifies explicit policy propagation and
+// Kubernetes admission defaulting from the PriorityClass when the policy is omitted.
 func TestKubernetesWAS_PreemptionPolicyFromPriorityClass(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -1105,8 +1104,13 @@ func TestKubernetesWAS_PreemptionPolicyFromPriorityClass(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(workload.Spec.PodGroupTemplates).To(HaveLen(1))
 			g.Expect(workload.Spec.PodGroupTemplates[0].PriorityClassName).To(Equal(priorityClassName))
-			g.Expect(workload.Spec.PodGroupTemplates[0].PreemptionPolicy).NotTo(BeNil(), "Workload template preemptionPolicy should be set")
-			g.Expect(*workload.Spec.PodGroupTemplates[0].PreemptionPolicy).To(Equal(schedulingv1alpha3.PreemptNever))
+			if tc.explicitPolicy {
+				g.Expect(workload.Spec.PodGroupTemplates[0].PreemptionPolicy).NotTo(BeNil(), "Workload template preemptionPolicy should be set")
+				g.Expect(*workload.Spec.PodGroupTemplates[0].PreemptionPolicy).To(Equal(schedulingv1alpha3.PreemptNever))
+			} else {
+				// Priority admission defaults PodGroups, not Workload templates.
+				g.Expect(workload.Spec.PodGroupTemplates[0].PreemptionPolicy).To(BeNil())
+			}
 
 			clusterPodGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-cluster")
 			g.Expect(err).NotTo(HaveOccurred())

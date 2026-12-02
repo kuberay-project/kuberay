@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1 "k8s.io/api/scheduling/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -691,7 +690,7 @@ func TestBuildSchedulingResourcesCopiesPriorityFields(t *testing.T) {
 	rayCluster := newTestRayCluster(newWorkerGroup())
 	rayCluster.Spec.HeadGroupSpec.Template.Spec.PriorityClassName = "never-pc"
 
-	// Class lookup is deferred until creation.
+	// An omitted policy is left for Kubernetes admission to resolve on the PodGroup.
 	workload, podGroup, err := scheduler.buildSchedulingResources(rayCluster)
 	require.NoError(t, err)
 	require.Len(t, workload.Spec.PodGroupTemplates, 1)
@@ -708,140 +707,47 @@ func TestBuildSchedulingResourcesCopiesPriorityFields(t *testing.T) {
 	assert.Equal(t, ptr.To(schedulingv1alpha3.PreemptLowerPriority), podGroup.Spec.PreemptionPolicy)
 }
 
-func TestResolvePreemptionPolicy(t *testing.T) {
+func TestSyncSchedulingResourcesPreservesPriorityFields(t *testing.T) {
+	ctx := context.Background()
 	for _, tt := range []struct {
 		name           string
-		className      string
-		explicitPolicy *schedulingv1alpha3.PreemptionPolicy
-		classPolicy    *corev1.PreemptionPolicy
-		wantPolicy     *schedulingv1alpha3.PreemptionPolicy
-		wantLookups    int
+		explicitPolicy *corev1.PreemptionPolicy
 	}{
-		{name: "no class"},
-		{name: "explicit policy skips lookup", className: "test-pc", explicitPolicy: ptr.To(schedulingv1alpha3.PreemptNever), wantPolicy: ptr.To(schedulingv1alpha3.PreemptNever)},
-		{name: "Never class", className: "test-pc", classPolicy: ptr.To(corev1.PreemptNever), wantPolicy: ptr.To(schedulingv1alpha3.PreemptNever), wantLookups: 1},
-		{name: "PreemptLowerPriority class", className: "test-pc", classPolicy: ptr.To(corev1.PreemptLowerPriority), wantPolicy: ptr.To(schedulingv1alpha3.PreemptLowerPriority), wantLookups: 1},
-		{name: "class policy defaults", className: "test-pc", wantPolicy: ptr.To(schedulingv1alpha3.PreemptLowerPriority), wantLookups: 1},
+		{name: "omitted policy"},
+		{name: "explicit policy", explicitPolicy: ptr.To(corev1.PreemptNever)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			lookups := 0
-			priorityClass := &schedulingv1.PriorityClass{
-				ObjectMeta:       metav1.ObjectMeta{Name: tt.className},
-				PreemptionPolicy: tt.classPolicy,
-			}
-			fakeClient := clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(priorityClass).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-						lookups++
-						return cli.Get(ctx, key, obj, opts...)
-					},
-				}).Build()
-			scheduler := &KubernetesWASV1Alpha3Scheduler{cli: fakeClient}
-
-			policy, err := scheduler.resolvePreemptionPolicy(context.Background(), tt.className, tt.explicitPolicy)
+			rayCluster := newTestRayCluster(newWorkerGroup())
+			rayCluster.Spec.HeadGroupSpec.Template.Spec.PriorityClassName = "never-pc"
+			rayCluster.Spec.HeadGroupSpec.Template.Spec.PreemptionPolicy = tt.explicitPolicy
+			// No PriorityClass is stored: KubeRay must not look it up.
+			scheduler, fakeClient := newTestScheduler(t)
+			workload, podGroup, err := scheduler.buildSchedulingResources(rayCluster)
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantPolicy, policy)
-			assert.Equal(t, tt.wantLookups, lookups)
+			require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+
+			gotWorkload := &schedulingv1alpha3.Workload{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWorkload))
+			assert.Equal(t, workload.Spec, gotWorkload.Spec)
+			gotPodGroup := &schedulingv1alpha3.PodGroup{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), gotPodGroup))
+			assert.Equal(t, podGroup.Spec, gotPodGroup.Spec)
+
+			// Simulate admission, which the fake client does not run.
+			gotPodGroup.Spec.Priority = new(int32(1000))
+			gotPodGroup.Spec.PreemptionPolicy = ptr.To(schedulingv1alpha3.PreemptNever)
+			require.NoError(t, fakeClient.Update(ctx, gotPodGroup))
+			podGroup.Spec = *gotPodGroup.Spec.DeepCopy()
+
+			*rayCluster.Spec.WorkerGroupSpecs[0].Replicas++
+			require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+			workload.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = clusterGangMinCount(rayCluster)
+			podGroup.Spec.SchedulingPolicy.Gang.MinCount = clusterGangMinCount(rayCluster)
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWorkload))
+			assert.Equal(t, workload.Spec, gotWorkload.Spec)
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), gotPodGroup))
+			assert.Equal(t, podGroup.Spec, gotPodGroup.Spec)
 		})
-	}
-}
-
-func TestSyncSchedulingResourcesLooksUpPriorityClassOnlyForCreation(t *testing.T) {
-	ctx := context.Background()
-	for _, lookupError := range []string{"", "missing", "forbidden"} {
-		for _, resources := range []struct {
-			name     string
-			workload bool
-			podGroup bool
-		}{
-			{name: "create both"},
-			{name: "create workload", podGroup: true},
-			{name: "create podgroup", workload: true},
-			{name: "both exist", workload: true, podGroup: true},
-		} {
-			t.Run(resources.name+"/"+lookupError, func(t *testing.T) {
-				rayCluster := newTestRayCluster(newWorkerGroup())
-				rayCluster.Spec.HeadGroupSpec.Template.Spec.PriorityClassName = "never-pc"
-				priorityClass := &schedulingv1.PriorityClass{
-					ObjectMeta:       metav1.ObjectMeta{Name: "never-pc"},
-					PreemptionPolicy: ptr.To(corev1.PreemptNever),
-				}
-				scheduler := &KubernetesWASV1Alpha3Scheduler{
-					cli: clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).Build(),
-				}
-				workload, podGroup, err := scheduler.buildSchedulingResources(rayCluster)
-				require.NoError(t, err)
-				workload.Spec.PodGroupTemplates[0].PreemptionPolicy = ptr.To(schedulingv1alpha3.PreemptNever)
-				podGroup.Spec.PreemptionPolicy = ptr.To(schedulingv1alpha3.PreemptNever)
-				objects := []client.Object{priorityClass}
-				if resources.workload {
-					objects = append(objects, workload)
-				}
-				if resources.podGroup {
-					objects = append(objects, podGroup)
-				}
-				lookups := 0
-				fakeClient := clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objects...).
-					WithInterceptorFuncs(interceptor.Funcs{
-						Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-							if _, ok := obj.(*schedulingv1.PriorityClass); ok {
-								lookups++
-								switch lookupError {
-								case "missing":
-									return apierrors.NewNotFound(schedulingv1.Resource("priorityclasses"), key.Name)
-								case "forbidden":
-									return apierrors.NewForbidden(schedulingv1.Resource("priorityclasses"), key.Name, fmt.Errorf("access denied"))
-								}
-							}
-							return cli.Get(ctx, key, obj, opts...)
-						},
-					}).Build()
-				scheduler.cli = fakeClient
-
-				err = scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster)
-				wantLookups := 0
-				if !resources.workload {
-					wantLookups++
-				}
-				if !resources.podGroup {
-					wantLookups++
-				}
-				if lookupError != "" && wantLookups > 0 {
-					require.Error(t, err)
-					assert.Contains(t, err.Error(), "failed to get PriorityClass never-pc")
-					assert.Equal(t, 1, lookups)
-					if lookupError == "missing" {
-						assert.True(t, apierrors.IsNotFound(err))
-					} else {
-						assert.True(t, apierrors.IsForbidden(err))
-					}
-					getErr := fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), &schedulingv1alpha3.Workload{})
-					assert.Equal(t, !resources.workload, apierrors.IsNotFound(getErr))
-					getErr = fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), &schedulingv1alpha3.PodGroup{})
-					assert.Equal(t, !resources.podGroup, apierrors.IsNotFound(getErr))
-					return
-				}
-				require.NoError(t, err)
-				assert.Equal(t, wantLookups, lookups)
-				gotWorkload := &schedulingv1alpha3.Workload{}
-				require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWorkload))
-				assert.Equal(t, workload.Spec, gotWorkload.Spec)
-				gotPodGroup := &schedulingv1alpha3.PodGroup{}
-				require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), gotPodGroup))
-				assert.Equal(t, podGroup.Spec, gotPodGroup.Spec)
-
-				// Resizing patches only minCount, without re-reading the PriorityClass.
-				*rayCluster.Spec.WorkerGroupSpecs[0].Replicas++
-				require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
-				assert.Equal(t, wantLookups, lookups)
-				workload.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = clusterGangMinCount(rayCluster)
-				podGroup.Spec.SchedulingPolicy.Gang.MinCount = clusterGangMinCount(rayCluster)
-				require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWorkload))
-				assert.Equal(t, workload.Spec, gotWorkload.Spec)
-				require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), gotPodGroup))
-				assert.Equal(t, podGroup.Spec, gotPodGroup.Spec)
-			})
-		}
 	}
 }
 
@@ -943,7 +849,6 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, rayv1.AddToScheme(scheme))
-	require.NoError(t, schedulingv1.AddToScheme(scheme))
 	require.NoError(t, schedulingv1alpha3.AddToScheme(scheme))
 	return scheme
 }
