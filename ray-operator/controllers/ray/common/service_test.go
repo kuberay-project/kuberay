@@ -929,7 +929,7 @@ func validateLabelsForUserSpecifiedService(svc *corev1.Service, userLabels map[s
 	}
 }
 
-func TestGetGrpcPort(t *testing.T) {
+func TestGetServePorts(t *testing.T) {
 	makeCluster := func(ports []corev1.ContainerPort) *rayv1.RayCluster {
 		return &rayv1.RayCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test-ns"},
@@ -945,27 +945,42 @@ func TestGetGrpcPort(t *testing.T) {
 		}
 	}
 
-	t.Run("returns the declared serve-grpc port, including custom values", func(t *testing.T) {
+	t.Run("returns declared serve and serve-grpc ports, including custom values", func(t *testing.T) {
 		cluster := makeCluster([]corev1.ContainerPort{
-			{Name: "serve", ContainerPort: 8000},
+			{Name: utils.ServingPortName, ContainerPort: 8000},
 			{Name: utils.ServingGrpcPortName, ContainerPort: 9090},
 		})
-		port, err := GetGrpcPort(cluster)
-		require.NoError(t, err)
-		assert.Equal(t, gwv1.PortNumber(9090), port)
+		httpPort, httpDeclared, grpcPort, grpcDeclared := GetServePorts(cluster)
+		assert.Equal(t, gwv1.PortNumber(8000), httpPort)
+		assert.True(t, httpDeclared)
+		assert.Equal(t, gwv1.PortNumber(9090), grpcPort)
+		assert.True(t, grpcDeclared)
 	})
 
-	t.Run("errors when serve-grpc is not declared", func(t *testing.T) {
-		cluster := makeCluster([]corev1.ContainerPort{{Name: "serve", ContainerPort: 8000}})
-		_, err := GetGrpcPort(cluster)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), utils.ServingGrpcPortName)
+	t.Run("defaults the HTTP port to 8000 when only serve-grpc is declared", func(t *testing.T) {
+		cluster := makeCluster([]corev1.ContainerPort{{Name: utils.ServingGrpcPortName, ContainerPort: 9000}})
+		httpPort, httpDeclared, grpcPort, grpcDeclared := GetServePorts(cluster)
+		assert.Equal(t, gwv1.PortNumber(utils.DefaultServingPort), httpPort)
+		assert.False(t, httpDeclared)
+		assert.Equal(t, gwv1.PortNumber(9000), grpcPort)
+		assert.True(t, grpcDeclared)
 	})
 
-	t.Run("errors when the cluster has no head container", func(t *testing.T) {
-		_, err := GetGrpcPort(&rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "empty"}})
-		require.Error(t, err)
-		_, err = GetGrpcPort(nil)
-		require.Error(t, err)
+	t.Run("no declared ports falls back to the default HTTP port only", func(t *testing.T) {
+		cluster := makeCluster(nil)
+		httpPort, httpDeclared, grpcPort, grpcDeclared := GetServePorts(cluster)
+		assert.Equal(t, gwv1.PortNumber(utils.DefaultServingPort), httpPort)
+		assert.False(t, httpDeclared)
+		assert.Equal(t, gwv1.PortNumber(0), grpcPort)
+		assert.False(t, grpcDeclared)
+	})
+
+	t.Run("nil cluster and empty head container are safe", func(t *testing.T) {
+		for _, cluster := range []*rayv1.RayCluster{nil, {ObjectMeta: metav1.ObjectMeta{Name: "empty"}}} {
+			httpPort, httpDeclared, _, grpcDeclared := GetServePorts(cluster)
+			assert.Equal(t, gwv1.PortNumber(utils.DefaultServingPort), httpPort)
+			assert.False(t, httpDeclared)
+			assert.False(t, grpcDeclared)
+		}
 	})
 }

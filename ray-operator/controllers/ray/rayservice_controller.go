@@ -97,7 +97,6 @@ func NewRayServiceReconciler(ctx context.Context, mgr manager.Manager, provider 
 // +kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="gateway.networking.k8s.io",resources=gateways,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="gateway.networking.k8s.io",resources=httproutes,verbs=get;list;watch;create;update;delete
-// +kubebuilder:rbac:groups="gateway.networking.k8s.io",resources=grpcroutes,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="rbac.authorization.k8s.io",resources=roles,verbs=get;list;watch;create;delete;update
 // +kubebuilder:rbac:groups="rbac.authorization.k8s.io",resources=rolebindings,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
@@ -258,7 +257,6 @@ func (r *RayServiceReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 
 	// Check if NewClusterWithIncrementalUpgrade is enabled, if so reconcile Gateway objects.
 	var httpRouteInstance *gwv1.HTTPRoute
-	var grpcRouteInstance *gwv1.GRPCRoute
 	if utils.IsIncrementalUpgradeEnabled(&rayServiceInstance.Spec) {
 		// Ensure per-cluster Serve service exists for the active and pending RayClusters.
 		if err = r.reconcilePerClusterServeService(ctx, rayServiceInstance, activeRayClusterInstance); err != nil {
@@ -274,23 +272,8 @@ func (r *RayServiceReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		if err != nil {
 			return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, client.IgnoreNotFound(err)
 		}
-		// Create or update the route kind(s) declared in routeTypes (HTTPRoute and/or GRPCRoute),
-		// passing in the pending cluster readiness status, and delete any route kind the user
-		// removed from routeTypes.
-		routeTypes := utils.GetRayServiceRouteTypes(&rayServiceInstance.Spec)
-		if utils.RouteTypesContain(routeTypes, rayv1.RouteTypeHTTP) {
-			httpRouteInstance, err = r.reconcileHTTPRoute(ctx, rayServiceInstance, isPendingClusterReady)
-		} else {
-			err = r.deleteHTTPRouteIfExists(ctx, rayServiceInstance)
-		}
-		if err != nil {
-			return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, client.IgnoreNotFound(err)
-		}
-		if utils.RouteTypesContain(routeTypes, rayv1.RouteTypeGRPC) {
-			grpcRouteInstance, err = r.reconcileGRPCRoute(ctx, rayServiceInstance, isPendingClusterReady)
-		} else {
-			err = r.deleteGRPCRouteIfExists(ctx, rayServiceInstance)
-		}
+		// Create or update the HTTPRoute for the Gateway, passing in the pending cluster readiness status.
+		httpRouteInstance, err = r.reconcileHTTPRoute(ctx, rayServiceInstance, isPendingClusterReady)
 		if err != nil {
 			return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, client.IgnoreNotFound(err)
 		}
@@ -333,7 +316,6 @@ func (r *RayServiceReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		activeClusterServeApplications,
 		pendingClusterServeApplications,
 		httpRouteInstance,
-		grpcRouteInstance,
 	); err != nil {
 		return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, err
 	}
@@ -570,25 +552,6 @@ func (r *RayServiceReconciler) deleteRayServiceOwnedResources(ctx context.Contex
 		} else if !errors.IsNotFound(err) {
 			return false, err
 		}
-
-		// Delete the GRPCRoute as well, regardless of the current routeTypes, so a route
-		// created under an earlier routeTypes value never leaks on suspend.
-		grpcRoute := &gwv1.GRPCRoute{}
-		if err := r.Get(ctx, common.RayServiceGRPCRouteNamespacedName(rayServiceInstance), grpcRoute); err == nil {
-			allDeleted = false
-			if grpcRoute.DeletionTimestamp.IsZero() {
-				logger.Info("Deleting GRPCRoute for suspend", "name", grpcRoute.Name)
-				if err := r.Delete(ctx, grpcRoute, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
-					r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteGRPCRoute), string(utils.DeleteAction),
-						"Failed to delete the GRPCRoute %s/%s during suspend: %v", grpcRoute.Namespace, grpcRoute.Name, err)
-					return false, err
-				}
-				r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.DeletedGRPCRoute), string(utils.DeleteAction),
-					"Deleted the GRPCRoute %s/%s during suspend", grpcRoute.Namespace, grpcRoute.Name)
-			}
-		} else if !errors.IsNotFound(err) {
-			return false, err
-		}
 	}
 
 	return allDeleted, nil
@@ -687,7 +650,6 @@ func (r *RayServiceReconciler) calculateStatus(
 	activeCluster, pendingCluster *rayv1.RayCluster,
 	activeClusterServeApplications, pendingClusterServeApplications map[string]rayv1.AppStatus,
 	httpRoute *gwv1.HTTPRoute,
-	grpcRoute *gwv1.GRPCRoute,
 ) error {
 	logger := ctrl.LoggerFrom(ctx)
 
@@ -715,17 +677,8 @@ func (r *RayServiceReconciler) calculateStatus(
 			oldActivePercent := ptr.Deref(rayServiceInstance.Status.ActiveServiceStatus.TrafficRoutedPercent, -1)
 			oldPendingPercent := ptr.Deref(rayServiceInstance.Status.PendingServiceStatus.TrafficRoutedPercent, -1)
 
-			// Update TrafficRoutedPercent to each RayService based on current weights from the
-			// route(s). Weights are identical across route kinds by construction (a single
-			// calculateTrafficRoutedPercent state machine), so read from whichever kind is
-			// configured, preferring the HTTPRoute (status quo).
-			routeTypes := utils.GetRayServiceRouteTypes(&rayServiceInstance.Spec)
-			var activeWeight, pendingWeight int32
-			if utils.RouteTypesContain(routeTypes, rayv1.RouteTypeHTTP) {
-				activeWeight, pendingWeight = utils.GetWeightsFromHTTPRoute(httpRoute, rayServiceInstance)
-			} else {
-				activeWeight, pendingWeight = utils.GetWeightsFromGRPCRoute(grpcRoute, rayServiceInstance)
-			}
+			// Update TrafficRoutedPercent to each RayService based on current weights from HTTPRoute.
+			activeWeight, pendingWeight := utils.GetWeightsFromHTTPRoute(httpRoute, rayServiceInstance)
 			now := metav1.Time{Time: time.Now()}
 			if activeWeight >= 0 {
 				rayServiceInstance.Status.ActiveServiceStatus.TrafficRoutedPercent = new(activeWeight)
@@ -954,24 +907,6 @@ func (r *RayServiceReconciler) createGateway(rayServiceInstance *rayv1.RayServic
 
 	gatewayName := rayServiceInstance.Name + "-gateway"
 
-	listeners := []gwv1.Listener{
-		{
-			Name:     gwv1.SectionName(utils.GatewayListenerPortName),
-			Protocol: gwv1.HTTPProtocolType,
-			Port:     utils.DefaultGatewayListenerPort,
-		},
-	}
-	// GRPCRoute attaches to an HTTP/2-capable HTTP listener (the Gateway API has no GRPC
-	// protocol for listeners). The listener port is client-facing, like the HTTP listener
-	// on port 80; it is unrelated to the serve-grpc backend port.
-	if utils.RouteTypesContain(utils.GetRayServiceRouteTypes(&rayServiceInstance.Spec), rayv1.RouteTypeGRPC) {
-		listeners = append(listeners, gwv1.Listener{
-			Name:     gwv1.SectionName(utils.GatewayGrpcListenerPortName),
-			Protocol: gwv1.HTTPProtocolType,
-			Port:     utils.DefaultGatewayGrpcListenerPort,
-		})
-	}
-
 	// Define the desired Gateway object
 	rayServiceGateway := &gwv1.Gateway{
 		ObjectMeta: metav1.ObjectMeta{
@@ -980,7 +915,13 @@ func (r *RayServiceReconciler) createGateway(rayServiceInstance *rayv1.RayServic
 		},
 		Spec: gwv1.GatewaySpec{
 			GatewayClassName: gwv1.ObjectName(options.GatewayClassName),
-			Listeners:        listeners,
+			Listeners: []gwv1.Listener{
+				{
+					Name:     gwv1.SectionName(utils.GatewayListenerPortName),
+					Protocol: gwv1.HTTPProtocolType,
+					Port:     utils.DefaultGatewayListenerPort,
+				},
+			},
 		},
 	}
 
@@ -1119,19 +1060,17 @@ func (r *RayServiceReconciler) calculateTrafficRoutedPercent(ctx context.Context
 	return activeClusterWeight, pendingClusterWeight, nil
 }
 
-// buildWeightedBackendRefs computes the traffic weights for the active and pending
-// RayClusters and returns one weighted backend reference per cluster, resolving the
-// backend port via resolvePort. Serve services are in the RayService's namespace,
-// which may differ from the Gateway's namespace when using a shared Gateway.
-//
-// Returns nil refs (with nil error) when the active RayCluster does not exist yet, so
-// route creation can be skipped.
-func (r *RayServiceReconciler) buildWeightedBackendRefs(
-	ctx context.Context,
-	rayServiceInstance *rayv1.RayService,
-	isPendingClusterReady bool,
-	resolvePort func(*rayv1.RayCluster) (gwv1.PortNumber, error),
-) ([]gwv1.BackendRef, error) {
+// trafficTarget pairs a RayCluster with the traffic weight assigned to it for this
+// reconcile pass.
+type trafficTarget struct {
+	cluster *rayv1.RayCluster
+	weight  int32
+}
+
+// getTrafficTargets returns the active and pending (if any) RayClusters with their
+// computed traffic weights. Returns nil (with nil error) when the active RayCluster
+// does not exist yet, so route creation can be skipped.
+func (r *RayServiceReconciler) getTrafficTargets(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) ([]trafficTarget, error) {
 	logger := ctrl.LoggerFrom(ctx)
 
 	// Retrieve the active RayCluster
@@ -1141,7 +1080,7 @@ func (r *RayServiceReconciler) buildWeightedBackendRefs(
 		return nil, err
 	}
 	if activeRayCluster == nil {
-		logger.Info("Active RayCluster not found, skipping route creation.")
+		logger.Info("Active RayCluster not found, skipping HTTPRoute creation.")
 		return nil, nil
 	}
 
@@ -1158,42 +1097,13 @@ func (r *RayServiceReconciler) buildWeightedBackendRefs(
 		return nil, err
 	}
 
-	activeServePort, err := resolvePort(activeRayCluster)
-	if err != nil {
-		return nil, err
-	}
-	activeClusterServeSvcName := utils.GenerateServeServiceName(activeRayCluster.Name)
-
-	backendRefs := []gwv1.BackendRef{
-		{
-			BackendObjectReference: gwv1.BackendObjectReference{
-				Name:      gwv1.ObjectName(activeClusterServeSvcName),
-				Namespace: new(gwv1.Namespace(rayServiceInstance.Namespace)),
-				Port:      new(activeServePort),
-			},
-			Weight: new(activeClusterWeight),
-		},
-	}
-
+	targets := []trafficTarget{{cluster: activeRayCluster, weight: activeClusterWeight}}
 	if pendingRayCluster != nil {
-		logger.Info("Pending RayCluster exists. Including it in the route.", "RayCluster", pendingRayCluster.Name)
-		pendingServePort, err := resolvePort(pendingRayCluster)
-		if err != nil {
-			return nil, err
-		}
-		pendingClusterServeSvcName := utils.GenerateServeServiceName(pendingRayCluster.Name)
-
-		backendRefs = append(backendRefs, gwv1.BackendRef{
-			BackendObjectReference: gwv1.BackendObjectReference{
-				Name:      gwv1.ObjectName(pendingClusterServeSvcName),
-				Namespace: new(gwv1.Namespace(rayServiceInstance.Namespace)),
-				Port:      new(pendingServePort),
-			},
-			Weight: new(pendingClusterWeight),
-		})
+		logger.Info("Pending RayCluster exists. Including it in HTTPRoute.", "RayCluster", pendingRayCluster.Name)
+		targets = append(targets, trafficTarget{cluster: pendingRayCluster, weight: pendingClusterWeight})
 	}
 
-	return backendRefs, nil
+	return targets, nil
 }
 
 // buildRouteParentRef builds the route's parentRef from the Gateway the route attaches
@@ -1216,13 +1126,96 @@ func buildRouteParentRef(gatewayInstance *gwv1.Gateway, rayServiceInstance *rayv
 	return parentRef
 }
 
+// grpcContentTypeValues are the Content-Type header values that identify gRPC traffic.
+var grpcContentTypeValues = []string{"application/grpc", "application/grpc+proto", "application/grpc+json"}
+
+// buildHTTPRouteRules builds one HTTPRoute rule per protocol the RayClusters serve:
+//
+//   - HTTP: matches path "/" and routes to each cluster's Serve Service on its "serve"
+//     port (default 8000). A cluster that declares "serve-grpc" without "serve" is
+//     gRPC-only and is excluded.
+//   - gRPC: matches path "/" with an exact Content-Type header match for each value in
+//     grpcContentTypeValues and routes to each cluster's Serve Service on its declared
+//     "serve-grpc" port.
+//
+// A rule is omitted when no cluster serves that protocol. Backend references are placed
+// in the RayService's namespace, which may differ from the Gateway's namespace when
+// using a shared Gateway.
+func buildHTTPRouteRules(targets []trafficTarget, rayServiceNamespace string) []gwv1.HTTPRouteRule {
+	pathMatch := func() *gwv1.HTTPPathMatch {
+		return &gwv1.HTTPPathMatch{Type: ptr.To(gwv1.PathMatchPathPrefix), Value: new("/")}
+	}
+	backendRef := func(target trafficTarget, port gwv1.PortNumber) gwv1.HTTPBackendRef {
+		return gwv1.HTTPBackendRef{
+			BackendRef: gwv1.BackendRef{
+				BackendObjectReference: gwv1.BackendObjectReference{
+					Name:      gwv1.ObjectName(utils.GenerateServeServiceName(target.cluster.Name)),
+					Namespace: new(gwv1.Namespace(rayServiceNamespace)),
+					Port:      new(port),
+				},
+				Weight: new(target.weight),
+			},
+		}
+	}
+
+	rules := make([]gwv1.HTTPRouteRule, 0, 2)
+
+	// HTTP rule: every cluster that is not gRPC-only.
+	httpBackendRefs := make([]gwv1.HTTPBackendRef, 0, len(targets))
+	for _, target := range targets {
+		httpPort, httpDeclared, _, grpcDeclared := common.GetServePorts(target.cluster)
+		if grpcDeclared && !httpDeclared {
+			continue
+		}
+		httpBackendRefs = append(httpBackendRefs, backendRef(target, httpPort))
+	}
+	if len(httpBackendRefs) > 0 {
+		rules = append(rules, gwv1.HTTPRouteRule{
+			Matches:     []gwv1.HTTPRouteMatch{{Path: pathMatch()}},
+			BackendRefs: httpBackendRefs,
+		})
+	}
+
+	// gRPC rule: every cluster that declares a "serve-grpc" port.
+	grpcBackendRefs := make([]gwv1.HTTPBackendRef, 0, len(targets))
+	for _, target := range targets {
+		_, _, grpcPort, grpcDeclared := common.GetServePorts(target.cluster)
+		if !grpcDeclared {
+			continue
+		}
+		grpcBackendRefs = append(grpcBackendRefs, backendRef(target, grpcPort))
+	}
+	if len(grpcBackendRefs) > 0 {
+		matches := make([]gwv1.HTTPRouteMatch, 0, len(grpcContentTypeValues))
+		for _, contentType := range grpcContentTypeValues {
+			matches = append(matches, gwv1.HTTPRouteMatch{
+				Path: pathMatch(),
+				Headers: []gwv1.HTTPHeaderMatch{
+					{
+						Type:  ptr.To(gwv1.HeaderMatchExact),
+						Name:  "content-type",
+						Value: contentType,
+					},
+				},
+			})
+		}
+		rules = append(rules, gwv1.HTTPRouteRule{
+			Matches:     matches,
+			BackendRefs: grpcBackendRefs,
+		})
+	}
+
+	return rules
+}
+
 // createHTTPRoute creates a desired HTTPRoute object for RayService incremental upgrade.
 //
 // The function performs the following operations:
-// 1. Retrieves Gateway instance to attach the HTTPRoute
-// 2. Gets active and pending RayCluster instances and their Serve services
-// 3. Calls `calculateTrafficRoutedPercent` to calculate the new traffic weights
-// 4. Configures HTTPRoute with appropriate backend references and weights
+//  1. Retrieves Gateway instance to attach the HTTPRoute
+//  2. Gets active and pending RayCluster instances and their Serve services
+//  3. Calls `calculateTrafficRoutedPercent` to calculate the new traffic weights
+//  4. Configures HTTPRoute with an HTTP rule and, when a cluster declares a "serve-grpc"
+//     port, a gRPC rule matching gRPC Content-Type headers with the same weights
 //
 // Returns the configured HTTPRoute object or error if any step fails.
 func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) (*gwv1.HTTPRoute, error) {
@@ -1232,20 +1225,18 @@ func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceIn
 		return nil, err
 	}
 
-	backendRefs, err := r.buildWeightedBackendRefs(ctx, rayServiceInstance, isPendingClusterReady,
-		func(cluster *rayv1.RayCluster) (gwv1.PortNumber, error) {
-			return common.GetServePort(cluster), nil
-		})
+	targets, err := r.getTrafficTargets(ctx, rayServiceInstance, isPendingClusterReady)
 	if err != nil {
 		return nil, err
 	}
-	if backendRefs == nil {
+	if targets == nil {
 		return nil, nil
 	}
 
-	httpBackendRefs := make([]gwv1.HTTPBackendRef, 0, len(backendRefs))
-	for _, ref := range backendRefs {
-		httpBackendRefs = append(httpBackendRefs, gwv1.HTTPBackendRef{BackendRef: ref})
+	rules := buildHTTPRouteRules(targets, rayServiceInstance.Namespace)
+	if len(rules) == 0 {
+		ctrl.LoggerFrom(ctx).Info("No HTTP or gRPC rules to configure for the RayClusters.")
+		return nil, nil
 	}
 
 	httpRouteName := rayServiceInstance.Name + "-httproute"
@@ -1257,150 +1248,11 @@ func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceIn
 			CommonRouteSpec: gwv1.CommonRouteSpec{
 				ParentRefs: []gwv1.ParentReference{parentRef},
 			},
-			Rules: []gwv1.HTTPRouteRule{
-				{
-					Matches: []gwv1.HTTPRouteMatch{
-						{
-							Path: &gwv1.HTTPPathMatch{
-								Type:  ptr.To(gwv1.PathMatchPathPrefix),
-								Value: new("/"),
-							},
-						},
-					},
-					BackendRefs: httpBackendRefs,
-				},
-			},
+			Rules: rules,
 		},
 	}
 
 	return desiredHTTPRoute, nil
-}
-
-// createGRPCRoute creates a desired GRPCRoute object for RayService incremental upgrade.
-// It mirrors createHTTPRoute, except the backend port comes from the head container's
-// "serve-grpc" port and the rule carries no Matches (match all gRPC services and methods).
-func (r *RayServiceReconciler) createGRPCRoute(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) (*gwv1.GRPCRoute, error) {
-	// Retrieve Gateway instance to attach this GRPCRoute to.
-	gatewayInstance := &gwv1.Gateway{}
-	if err := r.Get(ctx, common.RayServiceGatewayNamespacedName(rayServiceInstance), gatewayInstance); err != nil {
-		return nil, err
-	}
-
-	backendRefs, err := r.buildWeightedBackendRefs(ctx, rayServiceInstance, isPendingClusterReady, common.GetGrpcPort)
-	if err != nil {
-		return nil, err
-	}
-	if backendRefs == nil {
-		return nil, nil
-	}
-
-	grpcBackendRefs := make([]gwv1.GRPCBackendRef, 0, len(backendRefs))
-	for _, ref := range backendRefs {
-		grpcBackendRefs = append(grpcBackendRefs, gwv1.GRPCBackendRef{BackendRef: ref})
-	}
-
-	grpcRouteName := rayServiceInstance.Name + "-grpcroute"
-	parentRef := buildRouteParentRef(gatewayInstance, rayServiceInstance)
-
-	desiredGRPCRoute := &gwv1.GRPCRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: grpcRouteName, Namespace: rayServiceInstance.Namespace},
-		Spec: gwv1.GRPCRouteSpec{
-			CommonRouteSpec: gwv1.CommonRouteSpec{
-				ParentRefs: []gwv1.ParentReference{parentRef},
-			},
-			Rules: []gwv1.GRPCRouteRule{
-				{
-					BackendRefs: grpcBackendRefs,
-				},
-			},
-		},
-	}
-
-	return desiredGRPCRoute, nil
-}
-
-// reconcileGRPCRoute reconciles a GRPCRoute resource for a RayService to route traffic during a NewClusterWithIncrementalUpgrade.
-func (r *RayServiceReconciler) reconcileGRPCRoute(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) (*gwv1.GRPCRoute, error) {
-	logger := ctrl.LoggerFrom(ctx)
-	var err error
-
-	desiredGRPCRoute, err := r.createGRPCRoute(ctx, rayServiceInstance, isPendingClusterReady)
-	if err != nil {
-		logger.Error(err, "Failed to build GRPCRoute for RayService upgrade")
-		return nil, err
-	}
-	if desiredGRPCRoute == nil {
-		logger.Info("Skipping GRPCRoute reconciliation: desired GRPCRoute is nil")
-		return nil, nil
-	}
-
-	// Check for existing GRPCRoute for RayService
-	existingGRPCRoute := &gwv1.GRPCRoute{}
-	if err := r.Get(ctx, common.RayServiceGRPCRouteNamespacedName(rayServiceInstance), existingGRPCRoute); err != nil {
-		if errors.IsNotFound(err) {
-			// Set the ownership in order to do the garbage collection by k8s.
-			if err := ctrl.SetControllerReference(rayServiceInstance, desiredGRPCRoute, r.Scheme); err != nil {
-				return nil, err
-			}
-			if err = r.Create(ctx, desiredGRPCRoute); err != nil {
-				r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateGRPCRoute), string(utils.CreateAction), "Failed to create the GRPCRoute for RayService %s/%s: %v", desiredGRPCRoute.Namespace, desiredGRPCRoute.Name, err)
-				return nil, err
-			}
-			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.CreatedGRPCRoute), string(utils.CreateAction), "Created GRPCRoute for RayService %s/%s", desiredGRPCRoute.Namespace, desiredGRPCRoute.Name)
-			return desiredGRPCRoute, nil
-		}
-		return nil, err
-	}
-
-	// If GRPCRoute already exists, check if update is needed
-	if !utils.IsGRPCRouteEqual(existingGRPCRoute, desiredGRPCRoute) {
-		logger.Info("Updating existing GRPCRoute", "name", desiredGRPCRoute.Name)
-		existingGRPCRoute.Spec = desiredGRPCRoute.Spec
-		if err := r.Update(ctx, existingGRPCRoute); err != nil {
-			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToUpdateGRPCRoute), string(utils.UpdateAction), "Failed to update the GRPCRoute %s/%s: %v", existingGRPCRoute.Namespace, existingGRPCRoute.Name, err)
-			return nil, err
-		}
-		r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.UpdatedGRPCRoute), string(utils.UpdateAction), "Updated the GRPCRoute %s/%s", existingGRPCRoute.Namespace, existingGRPCRoute.Name)
-	}
-
-	return existingGRPCRoute, nil
-}
-
-// deleteRouteIfExists deletes the route with the given namespaced name if it exists.
-// A missing route is not an error.
-func (r *RayServiceReconciler) deleteRouteIfExists(ctx context.Context, rayServiceInstance *rayv1.RayService, route client.Object, namespacedName types.NamespacedName, deletedEvent, failedEvent utils.K8sEventType) error {
-	logger := ctrl.LoggerFrom(ctx)
-	if err := r.Get(ctx, namespacedName, route); err != nil {
-		if errors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-	kind := route.GetObjectKind().GroupVersionKind().Kind
-	if !route.GetDeletionTimestamp().IsZero() {
-		return nil
-	}
-	logger.Info("Deleting route not in routeTypes", "kind", kind, "name", route.GetName())
-	if err := r.Delete(ctx, route, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
-		r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(failedEvent), string(utils.DeleteAction),
-			"Failed to delete the %s %s/%s: %v", kind, route.GetNamespace(), route.GetName(), err)
-		return err
-	}
-	r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(deletedEvent), string(utils.DeleteAction),
-		"Deleted the %s %s/%s", kind, route.GetNamespace(), route.GetName())
-	return nil
-}
-
-// deleteHTTPRouteIfExists deletes the RayService's HTTPRoute when the "http" route type
-// was removed from ClusterUpgradeOptions.RouteTypes.
-func (r *RayServiceReconciler) deleteHTTPRouteIfExists(ctx context.Context, rayServiceInstance *rayv1.RayService) error {
-	return r.deleteRouteIfExists(ctx, rayServiceInstance, &gwv1.HTTPRoute{}, common.RayServiceHTTPRouteNamespacedName(rayServiceInstance), utils.DeletedHTTPRoute, utils.FailedToDeleteHTTPRoute)
-}
-
-// deleteGRPCRouteIfExists deletes the RayService's GRPCRoute when the "grpc" route type
-// was removed from ClusterUpgradeOptions.RouteTypes.
-func (r *RayServiceReconciler) deleteGRPCRouteIfExists(ctx context.Context, rayServiceInstance *rayv1.RayService) error {
-	return r.deleteRouteIfExists(ctx, rayServiceInstance, &gwv1.GRPCRoute{}, common.RayServiceGRPCRouteNamespacedName(rayServiceInstance), utils.DeletedGRPCRoute, utils.FailedToDeleteGRPCRoute)
 }
 
 // reconcileHTTPRoute reconciles a HTTPRoute resource for a RayService to route traffic during a NewClusterWithIncrementalUpgrade.
@@ -1913,24 +1765,12 @@ func (r *RayServiceReconciler) checkIfNeedTargetCapacityUpdate(ctx context.Conte
 		return false, "Gateway for RayService NewClusterWithIncrementalUpgrade is not ready."
 	}
 
-	routeTypes := utils.GetRayServiceRouteTypes(&rayServiceInstance.Spec)
-	if utils.RouteTypesContain(routeTypes, rayv1.RouteTypeHTTP) {
-		httpRouteInstance := &gwv1.HTTPRoute{}
-		if err := r.Get(ctx, common.RayServiceHTTPRouteNamespacedName(rayServiceInstance), httpRouteInstance); err != nil {
-			return false, fmt.Sprintf("Failed to retrieve HTTPRoute for RayService: %v", err)
-		}
-		if !utils.IsHTTPRouteReady(gatewayInstance, httpRouteInstance) {
-			return false, "HTTPRoute for RayService NewClusterWithIncrementalUpgrade is not ready."
-		}
+	httpRouteInstance := &gwv1.HTTPRoute{}
+	if err := r.Get(ctx, common.RayServiceHTTPRouteNamespacedName(rayServiceInstance), httpRouteInstance); err != nil {
+		return false, fmt.Sprintf("Failed to retrieve HTTPRoute for RayService: %v", err)
 	}
-	if utils.RouteTypesContain(routeTypes, rayv1.RouteTypeGRPC) {
-		grpcRouteInstance := &gwv1.GRPCRoute{}
-		if err := r.Get(ctx, common.RayServiceGRPCRouteNamespacedName(rayServiceInstance), grpcRouteInstance); err != nil {
-			return false, fmt.Sprintf("Failed to retrieve GRPCRoute for RayService: %v", err)
-		}
-		if !utils.IsGRPCRouteReady(gatewayInstance, grpcRouteInstance) {
-			return false, "GRPCRoute for RayService NewClusterWithIncrementalUpgrade is not ready."
-		}
+	if !utils.IsHTTPRouteReady(gatewayInstance, httpRouteInstance) {
+		return false, "HTTPRoute for RayService NewClusterWithIncrementalUpgrade is not ready."
 	}
 
 	// Retrieve the current observed NewClusterWithIncrementalUpgrade Status fields for each RayService.

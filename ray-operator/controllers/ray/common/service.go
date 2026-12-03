@@ -364,23 +364,29 @@ func GetServePort(cluster *rayv1.RayCluster) gwv1.PortNumber {
 	return port
 }
 
-// GetGrpcPort finds the container port named "serve-grpc" in the RayCluster's head
-// group spec. Unlike GetServePort, it returns an error when the port is undeclared:
-// gRPC routing is opt-in via ClusterUpgradeOptions.RouteTypes, so there is no safe
-// default to fall back to. Custom port numbers flow through unchanged.
-func GetGrpcPort(cluster *rayv1.RayCluster) (gwv1.PortNumber, error) {
+// GetServePorts returns the Ray Serve HTTP and gRPC proxy ports declared on the
+// RayCluster's head container, matching BuildServeService's port selection.
+// httpPort falls back to DefaultServingPort when no "serve" port is declared; the
+// httpDeclared and grpcDeclared flags report whether the respective port names are
+// declared, so callers can tell a gRPC-only cluster (declares "serve-grpc" without
+// "serve") from an HTTP-only one.
+func GetServePorts(cluster *rayv1.RayCluster) (httpPort gwv1.PortNumber, httpDeclared bool, grpcPort gwv1.PortNumber, grpcDeclared bool) {
+	httpPort = gwv1.PortNumber(utils.DefaultServingPort)
 	if cluster == nil || len(cluster.Spec.HeadGroupSpec.Template.Spec.Containers) == 0 {
-		return 0, fmt.Errorf("RayCluster has no head container; declare a port named %q to enable gRPC routing", utils.ServingGrpcPortName)
+		return httpPort, false, 0, false
 	}
 
 	headContainer := &cluster.Spec.HeadGroupSpec.Template.Spec.Containers[utils.RayContainerIndex]
 	for _, port := range headContainer.Ports {
-		if port.Name == utils.ServingGrpcPortName {
-			return port.ContainerPort, nil
+		switch port.Name {
+		case utils.ServingPortName:
+			httpPort, httpDeclared = port.ContainerPort, true
+		case utils.ServingGrpcPortName:
+			grpcPort, grpcDeclared = port.ContainerPort, true
 		}
 	}
 
-	return 0, fmt.Errorf("no port named %q declared in the head container of RayCluster %s; declare one to enable gRPC routing", utils.ServingGrpcPortName, cluster.Name)
+	return httpPort, httpDeclared, grpcPort, grpcDeclared
 }
 
 func setServiceTypeForUserProvidedService(ctx context.Context, service *corev1.Service, defaultType corev1.ServiceType) {
