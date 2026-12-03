@@ -14,6 +14,9 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 )
 
+// DefaultLiveProxyTimeout is the default timeout for HTTP requests proxied to a live RayCluster dashboard.
+const DefaultLiveProxyTimeout = 30 * time.Second
+
 type ServerHandler struct {
 	maxClusters  int
 	rootDir      string
@@ -38,7 +41,12 @@ func NewServerHandler(
 	useKubernetesProxy bool,
 	useAuthTokenMode bool,
 	enableLiveClusters bool,
+	liveProxyTimeout time.Duration,
 ) (*ServerHandler, error) {
+	if liveProxyTimeout <= 0 {
+		return nil, fmt.Errorf("live proxy timeout must be > 0, got %s", liveProxyTimeout)
+	}
+
 	handler := &ServerHandler{
 		reader:        reader,
 		clientManager: clientManager,
@@ -68,14 +76,14 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
+				Timeout:   liveProxyTimeout,
 				Transport: rt,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout: liveProxyTimeout,
 			}
 			handler.useKubernetesProxy = false
 		}
