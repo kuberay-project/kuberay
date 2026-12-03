@@ -14,6 +14,9 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 )
 
+// DefaultLiveProxyTimeout is the default timeout for HTTP requests proxied to a live RayCluster dashboard.
+const DefaultLiveProxyTimeout = 30 * time.Second
+
 type ServerHandler struct {
 	maxClusters  int
 	rootDir      string
@@ -27,6 +30,7 @@ type ServerHandler struct {
 	useKubernetesProxy bool
 	useAuthTokenMode   bool
 	enableLiveClusters bool
+	liveProxyTimeout   time.Duration
 }
 
 func NewServerHandler(
@@ -38,7 +42,12 @@ func NewServerHandler(
 	useKubernetesProxy bool,
 	useAuthTokenMode bool,
 	enableLiveClusters bool,
+	liveProxyTimeout time.Duration,
 ) (*ServerHandler, error) {
+	if liveProxyTimeout <= 0 {
+		return nil, fmt.Errorf("live proxy timeout must be > 0, got %s", liveProxyTimeout)
+	}
+
 	handler := &ServerHandler{
 		reader:        reader,
 		clientManager: clientManager,
@@ -51,6 +60,7 @@ func NewServerHandler(
 
 		useAuthTokenMode:   useAuthTokenMode,
 		enableLiveClusters: enableLiveClusters,
+		liveProxyTimeout:   liveProxyTimeout,
 	}
 
 	if len(clientManager.configs) > 0 {
@@ -68,14 +78,14 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
+				Timeout:   liveProxyTimeout,
 				Transport: rt,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout: liveProxyTimeout,
 			}
 			handler.useKubernetesProxy = false
 		}
@@ -87,10 +97,10 @@ func (s *ServerHandler) Run(stop <-chan struct{}) error {
 	s.RegisterRouter()
 	port := ":8080"
 	server := &http.Server{
-		Addr:         port,             // Listen address
-		ReadTimeout:  5 * time.Second,  // Read timeout
-		WriteTimeout: 35 * time.Second, // Write response timeout (must be >= httpClient.Timeout for proxy requests)
-		IdleTimeout:  60 * time.Second, // Idle timeout
+		Addr:         port,                                                  // Listen address
+		ReadTimeout:  5 * time.Second,                                       // Read timeout
+		WriteTimeout: max(35*time.Second, s.liveProxyTimeout+5*time.Second), // Write response timeout (must be >= httpClient.Timeout for proxy requests)
+		IdleTimeout:  60 * time.Second,                                      // Idle timeout
 	}
 	go func() {
 		logrus.Infof("Starting server on %s", port)
