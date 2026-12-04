@@ -506,6 +506,10 @@ func validatePodFQDN(spec *rayv1.RayClusterSpec) error {
 			return fmt.Errorf("cannot set spec.hostname or spec.subdomain in worker group %q when enablePodFQDN or tlsOptions is set "+
 				"- the operator manages per-pod DNS names", worker.GroupName)
 		}
+		// A hostname must be a DNS label (e.g. no dots).
+		if errs := validation.IsDNS1123Label(strings.ToLower(worker.GroupName)); len(errs) > 0 {
+			return fmt.Errorf("worker group name %q must be a valid DNS1123 label when enablePodFQDN or tlsOptions is set: %v", worker.GroupName, errs)
+		}
 	}
 	return nil
 }

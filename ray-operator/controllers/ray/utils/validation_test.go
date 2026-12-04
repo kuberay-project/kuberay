@@ -4267,9 +4267,9 @@ func TestValidateTLSOptions(t *testing.T) {
 }
 
 func TestValidatePodFQDN(t *testing.T) {
-	workerWith := func(hostname, subdomain string) []rayv1.WorkerGroupSpec {
+	workerWith := func(groupName, hostname, subdomain string) []rayv1.WorkerGroupSpec {
 		return []rayv1.WorkerGroupSpec{{
-			GroupName: "wg",
+			GroupName: groupName,
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					Hostname:   hostname,
@@ -4281,28 +4281,28 @@ func TestValidatePodFQDN(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		spec        rayv1.RayClusterSpec
-		expectError bool
+		errorMsg string
+		spec     rayv1.RayClusterSpec
 	}{
-		"preset subdomain - error": {
-			spec:        rayv1.RayClusterSpec{EnablePodFQDN: new(true), WorkerGroupSpecs: workerWith("", "my-svc")},
-			expectError: true,
+		"user-set hostname and subdomain with enablePodFQDN - error": {
+			spec:     rayv1.RayClusterSpec{EnablePodFQDN: new(true), WorkerGroupSpecs: workerWith("wg", "fixed", "my-svc")},
+			errorMsg: "cannot set spec.hostname or spec.subdomain",
 		},
-		"preset hostname - error": {
-			spec:        rayv1.RayClusterSpec{EnablePodFQDN: new(true), WorkerGroupSpecs: workerWith("fixed", "")},
-			expectError: true,
+		"user-set hostname and subdomain without enablePodFQDN - valid": {
+			spec: rayv1.RayClusterSpec{WorkerGroupSpecs: workerWith("wg", "fixed", "my-svc")},
 		},
-		"preset subdomain with per-pod DNS disabled - valid": {
-			spec: rayv1.RayClusterSpec{WorkerGroupSpecs: workerWith("", "my-svc")},
+		"worker group name with dots and enablePodFQDN - error": {
+			// The group name ends up in the Pod hostname, which must be a DNS label.
+			spec:     rayv1.RayClusterSpec{EnablePodFQDN: new(true), WorkerGroupSpecs: workerWith("group.1", "", "")},
+			errorMsg: "must be a valid DNS1123 label",
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			err := validatePodFQDN(&tt.spec)
-			if tt.expectError {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "cannot set spec.hostname or spec.subdomain")
+			if tt.errorMsg != "" {
+				require.ErrorContains(t, err, tt.errorMsg)
 			} else {
 				require.NoError(t, err)
 			}
