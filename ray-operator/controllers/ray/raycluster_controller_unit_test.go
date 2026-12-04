@@ -3128,6 +3128,267 @@ func Test_RedisCleanup(t *testing.T) {
 	}
 }
 
+func newNamespaceTerminatingJobError(namespace, name string) error {
+	statusErr := k8serrors.NewForbidden(
+		batchv1.Resource("jobs"),
+		name,
+		errors.New("unable to create new content in namespace "+namespace+" because it is being terminated"),
+	)
+	statusErr.ErrStatus.Details.Causes = append(statusErr.ErrStatus.Details.Causes, metav1.StatusCause{
+		Type:    corev1.NamespaceTerminatingCause,
+		Message: "namespace " + namespace + " is being terminated",
+		Field:   "metadata.namespace",
+	})
+	return statusErr
+}
+
+func Test_RedisCleanup_NamespaceTerminating(t *testing.T) {
+	setupTest(t)
+	newScheme := runtime.NewScheme()
+	_ = rayv1.AddToScheme(newScheme)
+	_ = corev1.AddToScheme(newScheme)
+	_ = batchv1.AddToScheme(newScheme)
+
+	newDeletingGCSFTCluster := func(extraFinalizers ...string) *rayv1.RayCluster {
+		cluster := testRayCluster.DeepCopy()
+		if cluster.Annotations == nil {
+			cluster.Annotations = make(map[string]string)
+		}
+		cluster.Annotations[utils.RayFTEnabledAnnotationKey] = "true"
+		cluster.Annotations[utils.RayExternalStorageNSAnnotationKey] = "test-storage-ns"
+		cluster.Spec.EnableInTreeAutoscaling = nil
+		controllerutil.AddFinalizer(cluster, utils.GCSFaultToleranceRedisCleanupFinalizer)
+		for _, f := range extraFinalizers {
+			controllerutil.AddFinalizer(cluster, f)
+		}
+		now := metav1.Now()
+		cluster.DeletionTimestamp = &now
+		return cluster
+	}
+
+	t.Run("Removes finalizer immediately when namespace is terminating", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := newDeletingGCSFTCluster()
+		createCalls := 0
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster).
+			WithStatusSubresource(cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						createCalls++
+						return newNamespaceTerminatingJobError(obj.GetNamespace(), obj.GetName())
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		recorder := events.NewFakeRecorder(10)
+		r := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: recorder,
+			Scheme:   newScheme,
+		}
+
+		res, err := r.rayClusterReconcile(ctx, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assert.Equal(t, 1, createCalls)
+		assert.Empty(t, recorder.Events, "should not emit warning events into a terminating namespace")
+
+		rayClusterList := rayv1.RayClusterList{}
+		require.NoError(t, fakeClient.List(ctx, &rayClusterList, client.InNamespace(cluster.Namespace)))
+		assert.Empty(t, rayClusterList.Items, "RayCluster should be garbage-collected once the GCS FT finalizer is removed")
+	})
+
+	t.Run("Does not re-attempt Job creation on subsequent reconcile when another finalizer remains", func(t *testing.T) {
+		ctx := context.Background()
+		const otherFinalizer = "example.com/hold"
+		cluster := newDeletingGCSFTCluster(otherFinalizer)
+		createCalls := 0
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster).
+			WithStatusSubresource(cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						createCalls++
+						return newNamespaceTerminatingJobError(obj.GetNamespace(), obj.GetName())
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		r := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: events.NewFakeRecorder(10),
+			Scheme:   newScheme,
+		}
+
+		res, err := r.rayClusterReconcile(ctx, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assert.Equal(t, 1, createCalls)
+
+		persisted := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), persisted))
+		assert.False(t, controllerutil.ContainsFinalizer(persisted, utils.GCSFaultToleranceRedisCleanupFinalizer))
+		assert.True(t, controllerutil.ContainsFinalizer(persisted, otherFinalizer))
+
+		// Subsequent reconcile while the other finalizer still holds the CR must be a no-op.
+		res, err = r.rayClusterReconcile(ctx, persisted)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assert.Equal(t, 1, createCalls, "must not attempt to create Redis cleanup Job after finalizer was removed")
+	})
+
+	t.Run("Keeps finalizer and retries on non-terminating Forbidden error", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := newDeletingGCSFTCluster()
+		rbacForbiddenErr := k8serrors.NewForbidden(
+			batchv1.Resource("jobs"),
+			cluster.Name+"-redis-cleanup",
+			errors.New("User cannot create resource \"jobs\" in API group \"batch\""),
+		)
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster).
+			WithStatusSubresource(cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						return rbacForbiddenErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		recorder := events.NewFakeRecorder(10)
+		r := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: recorder,
+			Scheme:   newScheme,
+		}
+
+		_, err := r.rayClusterReconcile(ctx, cluster)
+		require.ErrorIs(t, err, rbacForbiddenErr)
+
+		persisted := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), persisted))
+		assert.True(t, controllerutil.ContainsFinalizer(persisted, utils.GCSFaultToleranceRedisCleanupFinalizer),
+			"finalizer must remain when Forbidden error is not caused by namespace termination")
+		require.Len(t, recorder.Events, 1)
+		assert.Contains(t, <-recorder.Events, string(utils.FailedToCreateRedisCleanupJob))
+	})
+
+	t.Run("Waits for head Pod termination before removing finalizer in terminating namespace", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := newDeletingGCSFTCluster()
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "headNode",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:   cluster.Name,
+					utils.RayNodeTypeLabelKey:  string(rayv1.HeadNode),
+					utils.RayNodeGroupLabelKey: utils.RayNodeHeadGroupLabelValue,
+				},
+			},
+		}
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster, headPod).
+			WithStatusSubresource(cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						return newNamespaceTerminatingJobError(obj.GetNamespace(), obj.GetName())
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		r := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: events.NewFakeRecorder(10),
+			Scheme:   newScheme,
+		}
+
+		// First reconcile deletes the active head Pod and waits 10s before attempting Redis cleanup.
+		res, err := r.rayClusterReconcile(ctx, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Second}, res)
+
+		persisted := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), persisted))
+		assert.True(t, controllerutil.ContainsFinalizer(persisted, utils.GCSFaultToleranceRedisCleanupFinalizer))
+
+		// Second reconcile (head Pod is now gone) hits NamespaceTerminating and removes the finalizer.
+		res, err = r.rayClusterReconcile(ctx, persisted)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		rayClusterList := rayv1.RayClusterList{}
+		require.NoError(t, fakeClient.List(ctx, &rayClusterList, client.InNamespace(cluster.Namespace)))
+		assert.Empty(t, rayClusterList.Items)
+	})
+
+	t.Run("Propagates transient Update error and ignores NotFound when removing finalizer", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := newDeletingGCSFTCluster()
+		conflictErr := k8serrors.NewConflict(rayv1.Resource("rayclusters"), cluster.Name, errors.New("optimistic lock conflict"))
+		failUpdateOnce := true
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster).
+			WithStatusSubresource(cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						return newNamespaceTerminatingJobError(obj.GetNamespace(), obj.GetName())
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+				Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+					if failUpdateOnce {
+						failUpdateOnce = false
+						return conflictErr
+					}
+					return k8serrors.NewNotFound(rayv1.Resource("rayclusters"), obj.GetName())
+				},
+			}).
+			Build()
+
+		r := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: events.NewFakeRecorder(10),
+			Scheme:   newScheme,
+		}
+
+		// Conflict on Update must surface so the workqueue retries.
+		_, err := r.rayClusterReconcile(ctx, cluster)
+		require.ErrorIs(t, err, conflictErr)
+
+		// Re-fetch unmodified cluster from fakeClient; NotFound on Update is ignored cleanly.
+		persisted := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), persisted))
+		res, err := r.rayClusterReconcile(ctx, persisted)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+	})
+}
+
 func TestReconcile_Replicas_Optional(t *testing.T) {
 	setupTest(t)
 

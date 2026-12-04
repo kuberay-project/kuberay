@@ -282,7 +282,7 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 				// Only start the RayCluster reconciliation after the finalizer is added.
 				return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, nil
 			}
-		} else {
+		} else if hasGCSFTFinalizer(instance) {
 			logger.Info(
 				"The RayCluster with GCS enabled is being deleted. Start to handle the Redis cleanup finalizer.",
 				"redisCleanupFinalizer", utils.GCSFaultToleranceRedisCleanupFinalizer,
@@ -315,13 +315,11 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 			}
 
 			// Check finalizer timeout for RayService FT clusters and set requeue flag
-			if hasGCSFTFinalizer(instance) {
-				deletionAge := time.Since(instance.DeletionTimestamp.Time)
-				// This is to handle edge cases where the finalizer doesn't get removed,
-				// thus preventing release of resource quotas.
-				if deletionAge >= getGCSFTDeletionTimeout(instance) {
-					return r.forceRemoveGCSFTFinalizer(ctx, instance)
-				}
+			deletionAge := time.Since(instance.DeletionTimestamp.Time)
+			// This is to handle edge cases where the finalizer doesn't get removed,
+			// thus preventing release of resource quotas.
+			if deletionAge >= getGCSFTDeletionTimeout(instance) {
+				return r.forceRemoveGCSFTFinalizer(ctx, instance)
 			}
 
 			if len(redisCleanupJobs.Items) != 0 {
@@ -361,6 +359,20 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 				if errors.IsAlreadyExists(err) {
 					logger.Info("Redis cleanup Job already exists. Requeue the RayCluster CR.")
 					return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, nil
+				}
+				if errors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+					logger.Info(
+						"The namespace is being terminated; skipping Redis cleanup Job creation and removing the finalizer. "+
+							"If Redis is external to this namespace, you may need to manually delete the storage namespace in Redis.",
+						"namespace", instance.Namespace,
+						"redisCleanupJobName", redisCleanupJob.Name,
+						"redisStorageNamespace", redisCleanupJob.Annotations[utils.RayExternalStorageNSAnnotationKey],
+					)
+					controllerutil.RemoveFinalizer(instance, utils.GCSFaultToleranceRedisCleanupFinalizer)
+					if updateErr := r.Update(ctx, instance); client.IgnoreNotFound(updateErr) != nil {
+						return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, updateErr
+					}
+					return ctrl.Result{}, nil
 				}
 				r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateRedisCleanupJob), string(utils.CreateAction),
 					"Failed to create Redis cleanup Job %s/%s, %v", redisCleanupJob.Namespace, redisCleanupJob.Name, err)
