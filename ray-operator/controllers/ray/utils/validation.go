@@ -577,8 +577,8 @@ func validateTLSOptions(spec *rayv1.RayClusterSpec) error {
 		if !rayVersion.AtLeast(version.MustParseGeneric("2.60.0")) {
 			return fmt.Errorf("tlsOptions with enableInTreeAutoscaling requires Ray 2.60.0 or later, got %s", spec.RayVersion)
 		}
-		if IsAutoscalingV1Enabled(spec) {
-			return fmt.Errorf("tlsOptions requires autoscaler v2; autoscalerOptions.version v1 matches pods by IP, which does not work with per-pod DNS names")
+		if isAutoscalingV1EnabledBySpecOrEnv(spec) {
+			return fmt.Errorf("tlsOptions requires autoscaler v2; autoscaler v1 matches pods by IP, which does not work with per-pod DNS names")
 		}
 	}
 
@@ -661,6 +661,14 @@ func isAutoscalingV2EnabledBySpecOrEnv(spec *rayv1.RayClusterSpec) bool {
 	}
 	envVar, exists := EnvVarByName(RAY_ENABLE_AUTOSCALER_V2, spec.HeadGroupSpec.Template.Spec.Containers[RayContainerIndex].Env)
 	return exists && (envVar.Value == "1" || envVar.Value == "true")
+}
+
+func isAutoscalingV1EnabledBySpecOrEnv(spec *rayv1.RayClusterSpec) bool {
+	if IsAutoscalingV1Enabled(spec) {
+		return true
+	}
+	envVar, exists := EnvVarByName(RAY_ENABLE_AUTOSCALER_V2, spec.HeadGroupSpec.Template.Spec.Containers[RayContainerIndex].Env)
+	return exists && envVar.Value != "1" && envVar.Value != "true"
 }
 
 func validateIdleTermination(spec *rayv1.RayClusterSpec) error {

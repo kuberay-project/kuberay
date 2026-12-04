@@ -4047,6 +4047,17 @@ func TestValidateTLSOptions(t *testing.T) {
 			errorMsg:    "requires autoscaler v2",
 		},
 		{
+			name: "TLS with autoscaler v2 disabled by env - error",
+			modify: func(s *rayv1.RayClusterSpec) {
+				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
+				s.EnableInTreeAutoscaling = new(true)
+				s.RayVersion = "2.60.0"
+				s.HeadGroupSpec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: RAY_ENABLE_AUTOSCALER_V2, Value: "0"}}
+			},
+			expectError: true,
+			errorMsg:    "requires autoscaler v2",
+		},
+		{
 			name: "TLS with enablePodFQDN false - error",
 			modify: func(s *rayv1.RayClusterSpec) {
 				s.TLSOptions = &rayv1.TLSOptions{Enabled: new(true)}
