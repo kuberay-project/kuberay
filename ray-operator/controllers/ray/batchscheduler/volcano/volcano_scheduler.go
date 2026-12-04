@@ -239,9 +239,7 @@ func calculateSubGroupPolicy(owner metav1.Object, rayClusterSpec *rayv1.RayClust
 		return nil, nil
 	}
 
-	// The existing top-level topology labels apply topology constraints to the entire PodGroup.
-	// Generating per-replica subgroups without copying that policy would change those semantics.
-	// Groups without their own topology labels inherit that policy.
+	// Groups without the network topology label inherit the top-level network topology.
 	ownerNetworkTopology, err := parseNetworkTopology(owner.GetLabels())
 	if err != nil {
 		return nil, err
