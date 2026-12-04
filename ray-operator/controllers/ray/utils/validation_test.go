@@ -4302,6 +4302,13 @@ func TestValidatePodFQDN(t *testing.T) {
 		"user-set hostname and subdomain without enablePodFQDN - valid": {
 			spec: rayv1.RayClusterSpec{WorkerGroupSpecs: workerWith("wg", "fixed", "my-svc")},
 		},
+		"user-set setHostnameAsFQDN with enablePodFQDN - error": {
+			spec: rayv1.RayClusterSpec{EnablePodFQDN: new(true), WorkerGroupSpecs: []rayv1.WorkerGroupSpec{{
+				GroupName: "wg",
+				Template:  corev1.PodTemplateSpec{Spec: corev1.PodSpec{SetHostnameAsFQDN: new(true)}},
+			}}},
+			errorMsg: "cannot set spec.setHostnameAsFQDN",
+		},
 		"worker group name with dots and enablePodFQDN - error": {
 			// The group name ends up in the Pod hostname, which must be a DNS label.
 			spec:     rayv1.RayClusterSpec{EnablePodFQDN: new(true), WorkerGroupSpecs: workerWith("group.1", "", "")},
