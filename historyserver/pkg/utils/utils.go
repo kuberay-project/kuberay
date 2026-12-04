@@ -196,9 +196,10 @@ type nodeSummaryResp struct {
 	Data struct {
 		Result struct {
 			Result []struct {
-				NodeID string `json:"node_id"`
-				NodeIP string `json:"node_ip"`
-				State  string `json:"state"`
+				NodeID     string `json:"node_id"`
+				NodeIP     string `json:"node_ip"`
+				State      string `json:"state"`
+				IsHeadNode bool   `json:"is_head_node"`
 			} `json:"result"`
 		} `json:"result"`
 	} `json:"data"`
@@ -209,25 +210,20 @@ var (
 	ErrFQRayIPNotSet = errors.New("FQ_RAY_IP environment variable is not set")
 )
 
-// isCurrentNode reports whether a Ray node's registered address belongs to this Pod.
-//
-// Ray nodes normally register with the Pod IP. When the KubeRay operator enables mTLS they
-// register with a DNS name instead:
-//   - the head registers with the head service FQDN, which is the host in FQ_RAY_IP;
-//   - a worker registers with its per-pod FQDN <hostname>.<subdomain>.<namespace>.svc.<domain>,
-//     whose first label is the Pod hostname.
-func isCurrentNode(nodeAddr, podIP, hostname, headHost, role string) bool {
+// isCurrentNode reports whether a Ray node belongs to this Pod. Nodes register with the Pod IP,
+// or with a DNS name under mTLS.
+func isCurrentNode(nodeAddr string, nodeIsHead bool, podIP, hostname string, isHead bool) bool {
 	if nodeAddr == podIP {
 		return true
 	}
-	if strings.EqualFold(role, "head") {
-		return nodeAddr == headHost
+	if isHead {
+		return nodeIsHead
 	}
 	return hostname != "" && strings.HasPrefix(nodeAddr, hostname+".")
 }
 
 // FetchCurrentNodeID performs a single non-blocking query to discover the active Ray NodeID for the current Pod.
-func FetchCurrentNodeID() (string, error) {
+func FetchCurrentNodeID(isHead bool) (string, error) {
 	podIP := os.Getenv("POD_IP")
 	if podIP == "" {
 		return "", ErrPodIPNotSet
@@ -242,7 +238,6 @@ func FetchCurrentNodeID() (string, error) {
 		scheme, addr = "https://", after
 	}
 	addr = strings.TrimPrefix(addr, "http://")
-	headHost, _, _ := strings.Cut(strings.TrimRight(addr, "/"), ":")
 	if !strings.Contains(addr, ":") {
 		port := os.Getenv("RAY_DASHBOARD_PORT")
 		if port == "" {
@@ -278,20 +273,19 @@ func FetchCurrentNodeID() (string, error) {
 		return "", err
 	}
 	hostname, _ := os.Hostname()
-	role := os.Getenv("RAY_ROLE")
 	for _, node := range payload.Data.Result.Result {
-		if node.NodeID != "" && node.State == "ALIVE" && isCurrentNode(node.NodeIP, podIP, hostname, headHost, role) {
+		if node.NodeID != "" && node.State == "ALIVE" && isCurrentNode(node.NodeIP, node.IsHeadNode, podIP, hostname, isHead) {
 			return node.NodeID, nil
 		}
 	}
 	return "", fmt.Errorf("no ALIVE Ray node found for Pod IP %s", podIP)
 }
 
-func GetNodeRayIDWithFQIP() (string, error) {
+func GetNodeRayIDWithFQIP(isHead bool) (string, error) {
 	var lastErr error
 	// Retry loop waiting for Ray Head to become ready. 12 times so the total timeout is 60 seconds
 	for i := range 12 {
-		nodeID, err := FetchCurrentNodeID()
+		nodeID, err := FetchCurrentNodeID(isHead)
 		if err == nil {
 			return nodeID, nil
 		}

@@ -164,7 +164,7 @@ func TestGetNodeRayIDWithFQIP_EnvVars(t *testing.T) {
 				os.Unsetenv("RAY_DASHBOARD_PORT")
 			}
 
-			nodeID, err := GetNodeRayIDWithFQIP()
+			nodeID, err := GetNodeRayIDWithFQIP(false)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -178,67 +178,35 @@ func TestGetNodeRayIDWithFQIP_EnvVars(t *testing.T) {
 // A credential that cannot be resolved never becomes valid, so discovery must
 // surface it immediately instead of spending the full 60s retry budget and then
 // reporting a misleading timeout.
-func TestIsCurrentNode(t *testing.T) {
-	const (
-		podIP      = "10.0.0.1"
-		hostname   = "cluster-small-group-worker-abcde"
-		headHost   = "cluster-head-svc.default.svc.cluster.local"
-		workerFQDN = hostname + ".cluster-headless.default.svc.cluster.local"
-	)
-
-	tests := []struct {
-		name     string
-		nodeAddr string
-		role     string
-		want     bool
-	}{
-		{name: "pod IP", nodeAddr: podIP, role: "Worker", want: true},
-		{name: "head registered with the head service FQDN", nodeAddr: headHost, role: "Head", want: true},
-		{name: "worker registered with its per-pod FQDN", nodeAddr: workerFQDN, role: "Worker", want: true},
-		// Workers also get FQ_RAY_IP, so they must not claim the head's node.
-		{name: "worker does not match the head service FQDN", nodeAddr: headHost, role: "Worker", want: false},
-		{name: "worker does not match another worker's FQDN", nodeAddr: "cluster-small-group-worker-zzzzz.cluster-headless.default.svc.cluster.local", role: "Worker", want: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, isCurrentNode(tt.nodeAddr, podIP, hostname, headHost, tt.role))
-		})
-	}
-}
-
-// With mTLS, Ray nodes register with a DNS name, so the node list never contains the Pod IP.
+// With mTLS, Ray nodes register with a DNS name instead of the Pod IP.
 func TestFetchCurrentNodeID_NodeRegisteredWithFQDN(t *testing.T) {
 	hostname, err := os.Hostname()
 	if err != nil || hostname == "" {
 		t.Skip("hostname is not available")
 	}
 
-	var headHost string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, `{"data":{"result":{"result":[`+
-			`{"node_id":"head-node-id","node_ip":%q,"state":"ALIVE"},`+
-			`{"node_id":"worker-node-id","node_ip":%q,"state":"ALIVE"}]}}}`,
-			headHost, hostname+".cluster-headless.default.svc.cluster.local")
+			`{"node_id":"head-node-id","node_ip":"cluster-head-svc.default.svc.cluster.local","state":"ALIVE","is_head_node":true},`+
+			`{"node_id":"worker-node-id","node_ip":%q,"state":"ALIVE","is_head_node":false}]}}}`,
+			hostname+".cluster-headless.default.svc.cluster.local")
 	}))
 	defer ts.Close()
-	// FQ_RAY_IP points at the test server, so its host stands in for the head service FQDN.
-	headHost, _, _ = strings.Cut(strings.TrimPrefix(ts.URL, "http://"), ":")
 
 	t.Setenv("POD_IP", "10.0.0.1")
 	t.Setenv("FQ_RAY_IP", ts.URL)
 
 	tests := []struct {
-		role string
-		want string
+		name   string
+		want   string
+		isHead bool
 	}{
-		{role: "Head", want: "head-node-id"},
-		{role: "Worker", want: "worker-node-id"},
+		{name: "Head", isHead: true, want: "head-node-id"},
+		{name: "Worker", isHead: false, want: "worker-node-id"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.role, func(t *testing.T) {
-			t.Setenv("RAY_ROLE", tt.role)
-			nodeID, err := FetchCurrentNodeID()
+		t.Run(tt.name, func(t *testing.T) {
+			nodeID, err := FetchCurrentNodeID(tt.isHead)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, nodeID)
 		})
@@ -260,7 +228,7 @@ func TestGetNodeRayIDWithFQIP_FailsFastOnAuthConfigError(t *testing.T) {
 	t.Setenv(RAY_ENABLE_K8S_TOKEN_AUTH_ENV_VAR, "")
 
 	start := time.Now()
-	_, err := GetNodeRayIDWithFQIP()
+	_, err := GetNodeRayIDWithFQIP(false)
 	elapsed := time.Since(start)
 
 	require.Error(t, err)
