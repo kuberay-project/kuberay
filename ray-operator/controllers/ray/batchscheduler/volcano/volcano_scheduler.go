@@ -68,7 +68,7 @@ func (v *VolcanoBatchScheduler) handleRayCluster(ctx context.Context, raycluster
 	}
 
 	minMember, totalResource := v.calculatePodGroupParams(&raycluster.Spec)
-	subGroupPolicy, err := calculateSubGroupPolicy(raycluster, &raycluster.Spec)
+	subGroupPolicy, err := calculateSubGroupPolicy(raycluster.Labels, &raycluster.Spec)
 	if err != nil {
 		return err
 	}
@@ -85,7 +85,7 @@ func (v *VolcanoBatchScheduler) handleRayJob(ctx context.Context, rayJob *rayv1.
 
 	var totalResourceList []corev1.ResourceList
 	minMember, totalResource := v.calculatePodGroupParams(rayJob.Spec.RayClusterSpec)
-	subGroupPolicy, err := calculateSubGroupPolicy(rayJob, rayJob.Spec.RayClusterSpec)
+	subGroupPolicy, err := calculateSubGroupPolicy(rayJob.Labels, rayJob.Spec.RayClusterSpec)
 	if err != nil {
 		return err
 	}
@@ -234,13 +234,13 @@ func (v *VolcanoBatchScheduler) calculatePodGroupParams(rayClusterSpec *rayv1.Ra
 // effective desired replica semantics used to calculate the PodGroup's global MinMember.
 // The network topology labels on a group's Pod template apply to each replica of that group.
 // Pre-v1.14 Volcano CRDs prune this field and retain the legacy global PodGroup settings.
-func calculateSubGroupPolicy(owner metav1.Object, rayClusterSpec *rayv1.RayClusterSpec) ([]volcanoschedulingv1beta1.SubGroupPolicySpec, error) {
+func calculateSubGroupPolicy(ownerLabels map[string]string, rayClusterSpec *rayv1.RayClusterSpec) ([]volcanoschedulingv1beta1.SubGroupPolicySpec, error) {
 	if !features.Enabled(features.RayMultiHostIndexing) {
 		return nil, nil
 	}
 
 	// Groups without the network topology label inherit the top-level network topology.
-	ownerNetworkTopology, err := parseNetworkTopology(owner.GetLabels())
+	ownerNetworkTopology, err := parseNetworkTopology(ownerLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -436,7 +436,7 @@ func (v *VolcanoBatchScheduler) CleanupOnCompletion(ctx context.Context, object 
 		clusterMinMembers, clusterMinResources := v.calculatePodGroupParams(&cluster.Spec)
 		minMembers = clusterMinMembers
 		totalResourceList = append(totalResourceList, clusterMinResources)
-		subGroupPolicy, err = calculateSubGroupPolicy(rayJob, &cluster.Spec)
+		subGroupPolicy, err = calculateSubGroupPolicy(rayJob.Labels, &cluster.Spec)
 		if err != nil {
 			return false, err
 		}

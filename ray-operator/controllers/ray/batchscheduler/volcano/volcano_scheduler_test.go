@@ -189,7 +189,7 @@ func TestCreatePodGroupForRayCluster(t *testing.T) {
 
 	minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 	totalResource := utils.CalculateDesiredResources(&cluster)
-	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	require.NoError(t, err)
 
 	a.Equal(cluster.Namespace, pg.Namespace)
@@ -221,7 +221,7 @@ func TestCreatePodGroupForRayCluster_NumOfHosts2(t *testing.T) {
 
 	minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 	totalResource := utils.CalculateDesiredResources(&cluster)
-	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	require.NoError(t, err)
 
 	a.Equal(cluster.Namespace, pg.Namespace)
@@ -258,9 +258,9 @@ func createTestRayClusterWithLabels(labels map[string]string) rayv1.RayCluster {
 	return cluster
 }
 
-func mustCalculateSubGroupPolicy(t *testing.T, owner metav1.Object, rayClusterSpec *rayv1.RayClusterSpec) []volcanoschedulingv1beta1.SubGroupPolicySpec {
+func mustCalculateSubGroupPolicy(t *testing.T, ownerLabels map[string]string, rayClusterSpec *rayv1.RayClusterSpec) []volcanoschedulingv1beta1.SubGroupPolicySpec {
 	t.Helper()
-	subGroupPolicy, err := calculateSubGroupPolicy(owner, rayClusterSpec)
+	subGroupPolicy, err := calculateSubGroupPolicy(ownerLabels, rayClusterSpec)
 	require.NoError(t, err)
 	return subGroupPolicy
 }
@@ -276,7 +276,7 @@ func TestCreatePodGroup_NetworkTopologyBothLabels(t *testing.T) {
 
 	minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 	totalResource := utils.CalculateDesiredResources(&cluster)
-	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	require.NoError(t, err)
 
 	a.Equal(cluster.Namespace, pg.Namespace)
@@ -295,7 +295,7 @@ func TestCreatePodGroup_NetworkTopologyOnlyModeLabel(t *testing.T) {
 
 	minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 	totalResource := utils.CalculateDesiredResources(&cluster)
-	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	require.NoError(t, err)
 
 	a.Equal(cluster.Namespace, pg.Namespace)
@@ -491,6 +491,35 @@ func TestCreatePodGroupForRayJob_NumOfHosts2(t *testing.T) {
 	})
 }
 
+func TestCreatePodGroupForRayCluster_NetworkTopology(t *testing.T) {
+	ctx := context.Background()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(scheme))
+	require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
+	fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
+	scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+	cluster := createTestRayClusterWithLabels(map[string]string{
+		NetworkTopologyModeLabelKey:               "hard",
+		NetworkTopologyHighestTierAllowedLabelKey: "2",
+	})
+	cluster.Spec.WorkerGroupSpecs[0].Template.Labels = map[string]string{
+		NetworkTopologyModeLabelKey:               "hard",
+		NetworkTopologyHighestTierAllowedLabelKey: "1",
+	}
+
+	require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+	var pg volcanoschedulingv1beta1.PodGroup
+	require.NoError(t, fakeCli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}, &pg))
+	assert.Equal(t, &volcanoschedulingv1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: new(2)}, pg.Spec.NetworkTopology)
+	require.Len(t, pg.Spec.SubGroupPolicy, 2)
+	// The head group has no network topology labels, so its subgroup inherits the RayCluster's network topology.
+	assert.Equal(t, pg.Spec.NetworkTopology, pg.Spec.SubGroupPolicy[0].NetworkTopology)
+	assert.Equal(t, &volcanoschedulingv1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: new(1)}, pg.Spec.SubGroupPolicy[1].NetworkTopology)
+}
+
 func TestCreatePodGroupForRayJob_NetworkTopology(t *testing.T) {
 	ctx := context.Background()
 
@@ -618,7 +647,7 @@ func TestCalculateSubGroupPolicy(t *testing.T) {
 			},
 		}
 
-		policies := mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec)
+		policies := mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec)
 		scheduler := &VolcanoBatchScheduler{}
 		minMember, _ := scheduler.calculatePodGroupParams(&cluster.Spec)
 
@@ -667,7 +696,7 @@ func TestCalculateSubGroupPolicy(t *testing.T) {
 			},
 		}
 
-		policies := mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec)
+		policies := mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec)
 
 		require.Len(t, policies, 3)
 		assert.Equal(t, "clamped-to-min", policies[1].Name)
@@ -682,7 +711,7 @@ func TestCalculateSubGroupPolicy(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, false)
 		cluster := createTestRayCluster(2)
 
-		assert.Nil(t, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+		assert.Nil(t, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	})
 
 	t.Run("group Pod template labels set the network topology of each replica", func(t *testing.T) {
@@ -703,7 +732,7 @@ func TestCalculateSubGroupPolicy(t *testing.T) {
 		tierOnlyGroup.Template.Labels = map[string]string{NetworkTopologyHighestTierAllowedLabelKey: "1"}
 		cluster.Spec.WorkerGroupSpecs = append(cluster.Spec.WorkerGroupSpecs, modeOnlyGroup, tierOnlyGroup)
 
-		policies := mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec)
+		policies := mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec)
 
 		require.Len(t, policies, 4)
 		assert.Equal(t, &volcanoschedulingv1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: new(1)}, policies[0].NetworkTopology)
@@ -723,7 +752,7 @@ func TestCalculateSubGroupPolicy(t *testing.T) {
 			NetworkTopologyHighestTierAllowedLabelKey: "not-an-int",
 		}
 
-		_, err := calculateSubGroupPolicy(&cluster, &cluster.Spec)
+		_, err := calculateSubGroupPolicy(cluster.Labels, &cluster.Spec)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "group small-group")
@@ -736,7 +765,7 @@ func TestCalculateSubGroupPolicy(t *testing.T) {
 			NetworkTopologyHighestTierAllowedLabelKey: "not-an-int",
 		})
 
-		_, err := calculateSubGroupPolicy(&cluster, &cluster.Spec)
+		_, err := calculateSubGroupPolicy(cluster.Labels, &cluster.Spec)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to convert "+NetworkTopologyHighestTierAllowedLabelKey+" label to int")
@@ -759,7 +788,7 @@ func TestCreatePodGroup_OwnerAndGroupNetworkTopology(t *testing.T) {
 
 	minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 	totalResource := utils.CalculateDesiredResources(&cluster)
-	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+	pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	require.NoError(t, err)
 
 	// The owner labels apply to the whole PodGroup and the group labels apply to its subgroup.
@@ -809,7 +838,7 @@ func TestSyncPodGroup_SubGroupPolicy(t *testing.T) {
 	assert.Equal(t, &volcanoschedulingv1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: new(1)}, podGroup.Spec.SubGroupPolicy[1].NetworkTopology)
 
 	minMember, totalResource := scheduler.calculatePodGroupParams(&cluster.Spec)
-	didUpdate, err := scheduler.syncPodGroup(ctx, &cluster, minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+	didUpdate, err := scheduler.syncPodGroup(ctx, &cluster, minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 	require.NoError(t, err)
 	assert.False(t, didUpdate)
 }
@@ -867,7 +896,7 @@ func TestCreatePodGroup_OwnerAnnotationsCopied(t *testing.T) {
 
 		minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 		totalResource := utils.CalculateDesiredResources(&cluster)
-		pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+		pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 		require.NoError(t, err)
 
 		a.NotNil(pg.Annotations)
@@ -885,7 +914,7 @@ func TestCreatePodGroup_OwnerAnnotationsCopied(t *testing.T) {
 
 		minMember := utils.CalculateDesiredReplicas(&rayv1.RayCluster{Spec: *rayJob.Spec.RayClusterSpec}) + 1
 		totalResource := utils.CalculateDesiredResources(&rayv1.RayCluster{Spec: *rayJob.Spec.RayClusterSpec})
-		pg, err := createPodGroup(&rayJob, getAppPodGroupName(&rayJob), minMember, totalResource, mustCalculateSubGroupPolicy(t, &rayJob, rayJob.Spec.RayClusterSpec))
+		pg, err := createPodGroup(&rayJob, getAppPodGroupName(&rayJob), minMember, totalResource, mustCalculateSubGroupPolicy(t, rayJob.Labels, rayJob.Spec.RayClusterSpec))
 		require.NoError(t, err)
 
 		a.NotNil(pg.Annotations)
@@ -900,7 +929,7 @@ func TestCreatePodGroup_OwnerAnnotationsCopied(t *testing.T) {
 
 		minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 		totalResource := utils.CalculateDesiredResources(&cluster)
-		pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+		pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 		require.NoError(t, err)
 
 		a.NotNil(pg.Annotations)
@@ -913,7 +942,7 @@ func TestCreatePodGroup_OwnerAnnotationsCopied(t *testing.T) {
 
 		minMember := utils.CalculateDesiredReplicas(&cluster) + 1
 		totalResource := utils.CalculateDesiredResources(&cluster)
-		pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, &cluster, &cluster.Spec))
+		pg, err := createPodGroup(&cluster, getAppPodGroupName(&cluster), minMember, totalResource, mustCalculateSubGroupPolicy(t, cluster.Labels, &cluster.Spec))
 		require.NoError(t, err)
 
 		a.NotNil(pg.Annotations)
@@ -1144,6 +1173,48 @@ func TestCleanupOnCompletion(t *testing.T) {
 		require.Len(retrievedPg.Spec.SubGroupPolicy, 2)
 		a.Equal("small-group", retrievedPg.Spec.SubGroupPolicy[1].Name)
 		a.Equal(int32(2), ptr.Deref(retrievedPg.Spec.SubGroupPolicy[1].MinSubGroups, int32(0)))
+	})
+
+	t.Run("RayJob - RayCluster exists, subgroups inherit the RayJob's network topology", func(t *testing.T) {
+		a := assert.New(t)
+		require := require.New(t)
+
+		rayJob := createTestRayJob(1)
+		rayJob.Labels[NetworkTopologyModeLabelKey] = "hard"
+		rayJob.Labels[NetworkTopologyHighestTierAllowedLabelKey] = "2"
+		rayJob.Status.RayClusterName = "raycluster-sample"
+
+		// The RayCluster has no network topology labels, so the subgroups can only inherit them from the RayJob.
+		rayCluster := rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "raycluster-sample",
+				Namespace: "default",
+			},
+			Spec: *rayJob.Spec.RayClusterSpec,
+		}
+
+		scheme := runtime.NewScheme()
+		a.NoError(rayv1.AddToScheme(scheme))
+		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
+		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayCluster).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		ctx := context.Background()
+		podGroupName := getAppPodGroupName(&rayJob)
+		require.NoError(fakeCli.Create(ctx, &volcanoschedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: podGroupName, Namespace: rayJob.Namespace},
+		}))
+
+		didUpdate, err := scheduler.CleanupOnCompletion(ctx, &rayJob)
+		require.NoError(err)
+		a.True(didUpdate)
+
+		var retrievedPg volcanoschedulingv1beta1.PodGroup
+		require.NoError(fakeCli.Get(ctx, client.ObjectKey{Namespace: rayJob.Namespace, Name: podGroupName}, &retrievedPg))
+		ownerNetworkTopology := &volcanoschedulingv1beta1.NetworkTopologySpec{Mode: "hard", HighestTierAllowed: new(2)}
+		require.Len(retrievedPg.Spec.SubGroupPolicy, 2)
+		a.Equal(ownerNetworkTopology, retrievedPg.Spec.SubGroupPolicy[0].NetworkTopology)
+		a.Equal(ownerNetworkTopology, retrievedPg.Spec.SubGroupPolicy[1].NetworkTopology)
 	})
 
 	t.Run("RayJob - RayCluster exists, recalculates PodGroup with the submitter container", func(t *testing.T) {
