@@ -360,11 +360,14 @@ For user-facing documentation, see the [Kubernetes WAS guide](../docs/guidance/k
 > cd ray-operator
 > ```
 
-Kubernetes WAS v1alpha3 requires Kubernetes 1.38+ with `GenericWorkload` enabled on the API server, controller manager, and scheduler, and both `scheduling.k8s.io/v1beta1` and `scheduling.k8s.io/v1alpha3` served by the API server. KubeRay uses v1alpha3, while kube-scheduler's GenericWorkload integration requires v1beta1. The kind config targets `kindest/node:v1.38.0`; these tests require that image to be published.
+Kubernetes WAS v1alpha3 requires Kubernetes 1.38+ with `GenericWorkload` enabled on the API server, controller manager, and scheduler, and both `scheduling.k8s.io/v1beta1` and `scheduling.k8s.io/v1alpha3` served by the API server. KubeRay uses v1alpha3, while kube-scheduler's GenericWorkload integration requires v1beta1. Until the final 1.38 node image is published, local and CI tests build a kind image from the official `v1.38.0-rc.0` binaries.
 
-Kind v0.32.0 or newer is required.
+Kind v0.33.0 or newer is required.
 
 ```bash
+# Build the RC node image locally; it does not need a published kindest/node tag.
+kind build node-image --type release v1.38.0-rc.0 --image kindest/node:v1.38.0-rc.0
+
 # Create the cluster with the required feature gates and alpha API.
 kind create cluster --name kubernetes-was-v1alpha3 \
   --config hack/kind-config-kubernetes-was-v1alpha3.yml

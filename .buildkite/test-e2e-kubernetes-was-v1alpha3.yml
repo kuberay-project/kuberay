@@ -5,10 +5,13 @@
     - source .buildkite/setup-env.sh
 
     # Pin kind for the WAS test cluster.
-    - echo "--- Installing kind v0.32.0"
-    - curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.32.0/kind-linux-amd64
+    - echo "--- Installing kind v0.33.0"
+    - curl -fLo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
     - chmod +x ./kind
     - mv ./kind /usr/local/bin/kind
+
+    # Build from official RC binaries until the final 1.38 node image is published.
+    - kind build node-image --type release v1.38.0-rc.0 --image kindest/node:v1.38.0-rc.0
 
     # Create the kind cluster with the Kubernetes WAS v1alpha3 feature gates.
     - kind create cluster --wait 900s --config ./ci/kind-config-buildkite-kubernetes-was-v1alpha3.yml

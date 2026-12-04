@@ -8,7 +8,7 @@ networking:
 # https://blog.scottlowe.org/2019/07/30/adding-a-name-to-kubernetes-api-server-certificate/
 nodes:
 - role: control-plane
-  image: kindest/node:v1.38.0
+  image: kindest/node:v1.38.0-rc.0
   kubeadmConfigPatches:
   - |
     kind: ClusterConfiguration
@@ -25,7 +25,7 @@ nodes:
       extraArgs:
         feature-gates: "GenericWorkload=true,TopologyAwareWorkloadScheduling=true,CompositePodGroup=true"
 - role: worker
-  image: kindest/node:v1.38.0
+  image: kindest/node:v1.38.0-rc.0
   # Labeled topology domains for the topology-aware scheduling e2e tests.
   kubeadmConfigPatches:
   - |
@@ -34,7 +34,7 @@ nodes:
       kubeletExtraArgs:
         node-labels: "e2e.kuberay.io/rack=r1,e2e.kuberay.io/zone=z1"
 - role: worker
-  image: kindest/node:v1.38.0
+  image: kindest/node:v1.38.0-rc.0
   # Labeled topology domains for the topology-aware scheduling e2e tests.
   kubeadmConfigPatches:
   - |
