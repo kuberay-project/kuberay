@@ -1202,7 +1202,13 @@ func TestRunningRayJobFailsWhenRayClusterIsDeleted(t *testing.T) {
 		backoffLimit                *int32
 		name                        string
 		expectedJobDeploymentStatus rayv1.JobDeploymentStatus
+		clusterSelector             bool
 	}{
+		{
+			name:                        "clusterSelector mode - RayJob fails",
+			clusterSelector:             true,
+			expectedJobDeploymentStatus: rayv1.JobDeploymentStatusFailed,
+		},
 		{
 			name:                        "no backoffLimit - RayJob fails",
 			backoffLimit:                nil,
@@ -1252,6 +1258,11 @@ func TestRunningRayJobFailsWhenRayClusterIsDeleted(t *testing.T) {
 					RayClusterName:      "test-raycluster",
 					StartTime:           &metav1.Time{Time: time.Now()},
 				},
+			}
+
+			if tc.clusterSelector {
+				rayJob.Spec.RayClusterSpec = nil
+				rayJob.Spec.ClusterSelector = map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"}
 			}
 
 			fakeClient := clientFake.NewClientBuilder().

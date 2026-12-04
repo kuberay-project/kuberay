@@ -272,7 +272,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 
 		var rayClusterInstance *rayv1.RayCluster
 		if rayClusterInstance, err = r.getRayClusterInstance(ctx, rayJobInstance); err != nil {
-			if errors.IsNotFound(err) && len(rayJobInstance.Spec.ClusterSelector) == 0 {
+			if errors.IsNotFound(err) {
 				r.failRayJobOnMissingRayCluster(ctx, rayJobInstance)
 				break
 			}
