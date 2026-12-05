@@ -196,9 +196,10 @@ type nodeSummaryResp struct {
 	Data struct {
 		Result struct {
 			Result []struct {
-				NodeID string `json:"node_id"`
-				NodeIP string `json:"node_ip"`
-				State  string `json:"state"`
+				NodeID     string `json:"node_id"`
+				NodeIP     string `json:"node_ip"`
+				State      string `json:"state"`
+				IsHeadNode bool   `json:"is_head_node"`
 			} `json:"result"`
 		} `json:"result"`
 	} `json:"data"`
@@ -209,8 +210,20 @@ var (
 	ErrFQRayIPNotSet = errors.New("FQ_RAY_IP environment variable is not set")
 )
 
-// FetchCurrentNodeID performs a single non-blocking query to discover the active Ray NodeID for the current Pod IP.
-func FetchCurrentNodeID() (string, error) {
+// isCurrentNode reports whether a Ray node belongs to this Pod. Nodes register with the Pod IP,
+// or with a DNS name under mTLS.
+func isCurrentNode(nodeAddr string, nodeIsHead bool, podIP, hostname string, isHead bool) bool {
+	if nodeAddr == podIP {
+		return true
+	}
+	if isHead {
+		return nodeIsHead
+	}
+	return hostname != "" && strings.HasPrefix(nodeAddr, hostname+".")
+}
+
+// FetchCurrentNodeID performs a single non-blocking query to discover the active Ray NodeID for the current Pod.
+func FetchCurrentNodeID(isHead bool) (string, error) {
 	podIP := os.Getenv("POD_IP")
 	if podIP == "" {
 		return "", ErrPodIPNotSet
@@ -259,19 +272,20 @@ func FetchCurrentNodeID() (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return "", err
 	}
+	hostname, _ := os.Hostname()
 	for _, node := range payload.Data.Result.Result {
-		if node.NodeIP == podIP && node.NodeID != "" && node.State == "ALIVE" {
+		if node.NodeID != "" && node.State == "ALIVE" && isCurrentNode(node.NodeIP, node.IsHeadNode, podIP, hostname, isHead) {
 			return node.NodeID, nil
 		}
 	}
 	return "", fmt.Errorf("no ALIVE Ray node found for Pod IP %s", podIP)
 }
 
-func GetNodeRayIDWithFQIP() (string, error) {
+func GetNodeRayIDWithFQIP(isHead bool) (string, error) {
 	var lastErr error
 	// Retry loop waiting for Ray Head to become ready. 12 times so the total timeout is 60 seconds
 	for i := range 12 {
-		nodeID, err := FetchCurrentNodeID()
+		nodeID, err := FetchCurrentNodeID(isHead)
 		if err == nil {
 			return nodeID, nil
 		}
