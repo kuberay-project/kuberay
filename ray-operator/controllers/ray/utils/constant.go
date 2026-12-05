@@ -123,6 +123,9 @@ const (
 	GatewayListenerPortName    = "http"
 	DefaultGatewayListenerPort = 80
 
+	// ServingGrpcPortName is the port name for Ray Serve's gRPC proxy (RAY_SERVE_GRPC_PORT, default 9000).
+	ServingGrpcPortName = "serve-grpc"
+
 	// The default AppProtocol for Kubernetes service
 	DefaultServiceAppProtocol = "tcp"
 

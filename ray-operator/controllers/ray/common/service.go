@@ -215,10 +215,27 @@ func BuildServeService(ctx context.Context, rayService rayv1.RayService, rayClus
 	// Include ports named "serve" or with the prefix "serve-" (e.g., "serve-grpc") to support
 	// multiple serving protocols such as HTTP and gRPC.
 	portsInt := getServicePorts(rayCluster)
+
+	// Carry AppProtocol (e.g. "kubernetes.io/h2c" for gRPC) from a user-provided ServeService
+	// onto the auto-detected serving ports by name. The custom ServeService branch below is
+	// skipped during an incremental upgrade because each per-cluster Service needs a unique
+	// name, so without this the per-cluster serve Service would lose AppProtocol.
+	userAppProtocol := make(map[string]*string)
+	if isRayService && rayService.Spec.ServeService != nil {
+		for _, p := range rayService.Spec.ServeService.Spec.Ports {
+			if p.AppProtocol != nil {
+				userAppProtocol[p.Name] = p.AppProtocol
+			}
+		}
+	}
+
 	ports := make([]corev1.ServicePort, 0)
 	for name, port := range portsInt {
 		if isServingPort(name) {
 			svcPort := corev1.ServicePort{Name: name, Port: port}
+			if appProtocol, ok := userAppProtocol[name]; ok {
+				svcPort.AppProtocol = appProtocol
+			}
 			ports = append(ports, svcPort)
 		}
 	}
@@ -345,6 +362,31 @@ func GetServePort(cluster *rayv1.RayCluster) gwv1.PortNumber {
 	)
 
 	return port
+}
+
+// GetServePorts returns the Ray Serve HTTP and gRPC proxy ports declared on the
+// RayCluster's head container, matching BuildServeService's port selection.
+// httpPort falls back to DefaultServingPort when no "serve" port is declared; the
+// httpDeclared and grpcDeclared flags report whether the respective port names are
+// declared, so callers can tell a gRPC-only cluster (declares "serve-grpc" without
+// "serve") from an HTTP-only one.
+func GetServePorts(cluster *rayv1.RayCluster) (httpPort gwv1.PortNumber, httpDeclared bool, grpcPort gwv1.PortNumber, grpcDeclared bool) {
+	httpPort = gwv1.PortNumber(utils.DefaultServingPort)
+	if cluster == nil || len(cluster.Spec.HeadGroupSpec.Template.Spec.Containers) == 0 {
+		return httpPort, false, 0, false
+	}
+
+	headContainer := &cluster.Spec.HeadGroupSpec.Template.Spec.Containers[utils.RayContainerIndex]
+	for _, port := range headContainer.Ports {
+		switch port.Name {
+		case utils.ServingPortName:
+			httpPort, httpDeclared = port.ContainerPort, true
+		case utils.ServingGrpcPortName:
+			grpcPort, grpcDeclared = port.ContainerPort, true
+		}
+	}
+
+	return httpPort, httpDeclared, grpcPort, grpcDeclared
 }
 
 func setServiceTypeForUserProvidedService(ctx context.Context, service *corev1.Service, defaultType corev1.ServiceType) {
