@@ -55,6 +55,47 @@ tests:
               - update
               - watch
 
+  - it: Should not include cert-manager.io RBAC rules by default
+    set:
+      singleNamespaceInstall: true
+      crNamespacedRbacEnable: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - cert-manager.io
+            resources:
+              - certificates
+            verbs:
+              - create
+              - get
+              - list
+              - update
+              - watch
+
+  - it: Should include cert-manager.io RBAC rules for RayClusterMTLS
+    set:
+      singleNamespaceInstall: true
+      crNamespacedRbacEnable: true
+      featureGates:
+        - name: RayClusterMTLS
+          enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - cert-manager.io
+            resources:
+              - certificates
+            verbs:
+              - create
+              - get
+              - list
+              - update
+              - watch
+
   - it: Should not carry the cluster-scoped nodes rule
     set:
       rbacEnable: true
