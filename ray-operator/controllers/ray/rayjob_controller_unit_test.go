@@ -32,6 +32,7 @@ import (
 	schedulerinterface "github.com/ray-project/kuberay/ray-operator/controllers/ray/batchscheduler/interface"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/metrics/mocks"
 	utils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+	utiltypes "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils/types"
 	"github.com/ray-project/kuberay/ray-operator/pkg/client/clientset/versioned/scheme"
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
@@ -1133,6 +1134,150 @@ func TestCheckJobStatusCheckTimeoutAndUpdateStatusIfNeeded(t *testing.T) {
 	assert.Contains(t, rayJob.Status.Message, "exceeded timeout of 1s")
 }
 
+func TestCheckSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(t *testing.T) {
+	ctx := context.Background()
+	justFinished := time.Now()
+	expired := time.Now().Add(-DefaultSubmitterFinishedTimeout - time.Second)
+
+	const driverNode = "3bbbda71075d7929d056881d8921592b969874dd65ea3ee2d2067ca8"
+
+	tests := []struct {
+		finishedAt *time.Time
+		jobInfo    *utiltypes.RayJobInfo
+		name       string
+		jobStatus  rayv1.JobStatus
+		aliveNode  string
+		wantDeploy rayv1.JobDeploymentStatus
+		wantReason rayv1.JobFailedReason
+		wantUpdate bool
+		aliveErr   bool
+	}{
+		{
+			name:       "submitter still running",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: nil,
+			jobInfo:    &utiltypes.RayJobInfo{DriverNodeID: driverNode},
+			aliveNode:  driverNode,
+		},
+		{
+			name:       "grace period not yet elapsed",
+			jobStatus:  rayv1.JobStatusNew,
+			finishedAt: &justFinished,
+			jobInfo:    &utiltypes.RayJobInfo{DriverNodeID: driverNode},
+			aliveNode:  driverNode,
+		},
+		{
+			name:       "job RUNNING on a live driver node is left alone",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{DriverNodeID: driverNode},
+			aliveNode:  driverNode,
+		},
+		{
+			// Ray assigns driver_node_id only once it schedules the supervisor, so a PENDING job has
+			// none to check. These keep the existing timeout behavior rather than guessing.
+			name:       "job PENDING has no driver node yet and times out",
+			jobStatus:  rayv1.JobStatusPending,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusPending},
+			wantUpdate: true,
+			wantDeploy: rayv1.JobDeploymentStatusFailed,
+			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+		{
+			// Mirrors the job-not-found call site: GetJobInfo returned BadRequest, so there is no
+			// jobInfo to poll for aliveness. The CR's cached RUNNING status must still time out
+			// rather than being left stuck RUNNING forever.
+			name:       "job not found in the dashboard times out",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    nil,
+			wantUpdate: true,
+			wantDeploy: rayv1.JobDeploymentStatusFailed,
+			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+		{
+			name:       "job RUNNING but the driver node is gone times out",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{DriverNodeID: driverNode},
+			aliveNode:  "some-other-node",
+			wantUpdate: true,
+			wantDeploy: rayv1.JobDeploymentStatusFailed,
+			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+		{
+			name:       "job RUNNING with no driver node reported times out",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{},
+			wantUpdate: true,
+			wantDeploy: rayv1.JobDeploymentStatusFailed,
+			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+		{
+			name:       "job never observed times out",
+			jobStatus:  rayv1.JobStatusNew,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{DriverNodeID: driverNode},
+			aliveNode:  driverNode,
+			wantUpdate: true,
+			wantDeploy: rayv1.JobDeploymentStatusFailed,
+			wantReason: rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+		{
+			// The dashboard is the fresher source: a job that has already succeeded must not be
+			// overwritten with a grace-period failure just because the CR has not caught up.
+			name:       "fresh job info is terminal, CR is stale",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusSucceeded, DriverNodeID: driverNode},
+			aliveNode:  "some-other-node",
+		},
+		{
+			// A dashboard error is inconclusive, not proof of a dead driver, and must not fail the
+			// job or return early and skip the reconcile's status update.
+			name:       "node liveness errors leave the job alone",
+			jobStatus:  rayv1.JobStatusRunning,
+			finishedAt: &expired,
+			jobInfo:    &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusRunning, DriverNodeID: driverNode},
+			aliveErr:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &nodeLivenessDashboardClient{aliveNode: tc.aliveNode, err: tc.aliveErr}
+			r := &RayJobReconciler{}
+			rayJob := &rayv1.RayJob{Status: rayv1.RayJobStatus{JobStatus: tc.jobStatus}}
+
+			got := r.checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJob, client, tc.jobInfo, tc.finishedAt)
+			assert.Equal(t, tc.wantUpdate, got)
+			if !tc.wantUpdate {
+				assert.Equal(t, tc.jobStatus, rayJob.Status.JobStatus, "job status must not be overwritten")
+				assert.Empty(t, rayJob.Status.Reason)
+				return
+			}
+			assert.Equal(t, tc.wantDeploy, rayJob.Status.JobDeploymentStatus)
+			assert.Equal(t, tc.wantReason, rayJob.Status.Reason)
+		})
+	}
+}
+
+// nodeLivenessDashboardClient answers IsNodeAlive for exactly one node.
+type nodeLivenessDashboardClient struct {
+	*utils.FakeRayDashboardClient
+	aliveNode string
+	err       bool
+}
+
+func (c *nodeLivenessDashboardClient) IsNodeAlive(_ context.Context, nodeID string) (bool, error) {
+	if c.err {
+		return false, errors.New("dashboard unreachable")
+	}
+	return nodeID != "" && nodeID == c.aliveNode, nil
+}
+
 // TestReconcileHTTPModeJobNotFound covers the two meanings of a GetJobInfo 404 in HTTPMode
 // (https://github.com/ray-project/kuberay/issues/4824). If the job was never observed on the
 // cluster, the 404 simply means the job has not been submitted yet, so the initial submission
@@ -1190,6 +1335,64 @@ func TestReconcileHTTPModeJobNotFound(t *testing.T) {
 			reconcileHTTPModeJobNotFound(ctx, rayJob, fakeDashboardClient)
 
 			assert.Equal(t, tc.expectedSubmitCalls, submitCalls)
+			assert.Equal(t, tc.expectedJobDeploymentStatus, rayJob.Status.JobDeploymentStatus)
+			assert.Equal(t, tc.expectedReason, rayJob.Status.Reason)
+		})
+	}
+}
+
+// TestReconcileJobNotFound covers the K8sJobMode/SidecarMode counterpart to
+// TestReconcileHTTPModeJobNotFound above: GetJobInfo returned BadRequest, so there is no jobInfo to
+// poll for driver aliveness. The job must still respect the submitter-finished grace period and,
+// once it elapses, transition to a terminal state that keeps backoffLimit retries rather than
+// getting stuck reporting JobStatus Running forever.
+func TestReconcileJobNotFound(t *testing.T) {
+	expired := time.Now().Add(-DefaultSubmitterFinishedTimeout - time.Second)
+	justFinished := time.Now()
+
+	tests := []struct {
+		finishedAt                  *time.Time
+		name                        string
+		expectedJobStatus           rayv1.JobStatus
+		expectedJobDeploymentStatus rayv1.JobDeploymentStatus
+		expectedReason              rayv1.JobFailedReason
+		expectedUpdate              bool
+	}{
+		{
+			name:           "submitter not finished yet, left alone",
+			finishedAt:     nil,
+			expectedUpdate: false,
+		},
+		{
+			name:           "submitter finished but grace period not yet elapsed, left alone",
+			finishedAt:     &justFinished,
+			expectedUpdate: false,
+		},
+		{
+			name:                        "submitter finished and grace period elapsed, marked Failed",
+			finishedAt:                  &expired,
+			expectedUpdate:              true,
+			expectedJobStatus:           rayv1.JobStatusFailed,
+			expectedJobDeploymentStatus: rayv1.JobDeploymentStatusFailed,
+			expectedReason:              rayv1.JobDeploymentStatusTransitionGracePeriodExceeded,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rayJob := &rayv1.RayJob{Status: rayv1.RayJobStatus{JobStatus: rayv1.JobStatusRunning}}
+			r := &RayJobReconciler{}
+
+			got := r.reconcileJobNotFound(ctx, rayJob, nil, tc.finishedAt)
+
+			assert.Equal(t, tc.expectedUpdate, got)
+			if !tc.expectedUpdate {
+				assert.Equal(t, rayv1.JobStatusRunning, rayJob.Status.JobStatus, "job status must not be overwritten")
+				assert.Empty(t, rayJob.Status.Reason)
+				return
+			}
+			assert.Equal(t, tc.expectedJobStatus, rayJob.Status.JobStatus)
 			assert.Equal(t, tc.expectedJobDeploymentStatus, rayJob.Status.JobDeploymentStatus)
 			assert.Equal(t, tc.expectedReason, rayJob.Status.Reason)
 		})
