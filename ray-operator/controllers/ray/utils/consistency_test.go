@@ -221,6 +221,11 @@ func TestInconsistentRayServiceStatuses_IncrementalUpgradeFields(t *testing.T) {
 	newStatus.PendingServiceStatus.TargetCapacity = new(int32(10))
 	assert.True(t, InconsistentRayServiceStatuses(oldStatus, *newStatus))
 
+	// A pointer field that goes from set to nil is a change.
+	newStatus = oldStatus.DeepCopy()
+	newStatus.PendingServiceStatus.TrafficRoutedPercent = nil
+	assert.True(t, InconsistentRayServiceStatuses(oldStatus, *newStatus))
+
 	newStatus = oldStatus.DeepCopy()
 	newStatus.PendingServiceStatus.LastTrafficMigratedTime = &migratedTime
 	assert.True(t, InconsistentRayServiceStatuses(oldStatus, *newStatus))
