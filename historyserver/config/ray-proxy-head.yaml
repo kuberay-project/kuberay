@@ -22,6 +22,10 @@ spec:
   - name: ray-head
     image: rayproject/ray:2.58.0
     imagePullPolicy: IfNotPresent
+    env:
+    # Timeout (seconds) for Ray Dashboard proxy requests to the History Server (default: 30).
+    - name: RAY_DASHBOARD_PROXY_SERVER_TIMEOUT
+      value: "30"
     command: ["/bin/bash", "-lc"]
     args:
     # Point --proxy-server-url at the History Server service; adjust the
