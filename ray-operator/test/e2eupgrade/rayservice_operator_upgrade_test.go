@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -49,6 +50,14 @@ func TestZeroDowntimeUpgradeAfterOperatorUpgrade(t *testing.T) {
 	rayService, err = GetRayService(test, namespace.Name, rayServiceName)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(rayService).NotTo(BeNil())
+
+	// Keep checking the original active cluster until the new operator migrates it.
+	activeClusterName := rayService.Status.ActiveServiceStatus.RayClusterName
+	g.Expect(activeClusterName).NotTo(BeEmpty())
+	clusterClient := test.Client().Ray().RayV1().RayClusters(namespace.Name)
+	activeCluster, err := clusterClient.Get(test.Ctx(), activeClusterName, metav1.GetOptions{})
+	g.Expect(err).NotTo(HaveOccurred())
+	previousVersion := activeCluster.Annotations[utils.KubeRayVersion]
 
 	// Create a curl Pod to query RayService
 	curlPodName := "curl-pod"
@@ -109,10 +118,33 @@ func TestZeroDowntimeUpgradeAfterOperatorUpgrade(t *testing.T) {
 	test.T().Logf("Sending requests to the RayService to make sure it is ready to serve requests")
 	g.Consistently(requestRayService, "30s", "1s").WithArguments(test, rayService, curlPod, curlContainerName).Should(Equal("6, 15 pizzas please!"))
 
+	// Helm upgrade returning successfully is not a rollout or reconcile barrier.
+	cmd := exec.CommandContext(test.Ctx(), "kubectl", "rollout", "status", "deployment/kuberay-operator", "--timeout="+TestTimeoutMedium.String())
+	rolloutOutput, err := cmd.CombinedOutput()
+	g.Expect(err).NotTo(HaveOccurred(), "waiting for KubeRay Operator rollout: %s", rolloutOutput)
+
+	// The new controller rewrites the active cluster's spec hash when the version
+	// annotation is stale. Wait for that write before mutating the RayService, or
+	// the controller can absorb the intended upgrade into the version migration.
+	test.T().Logf("Waiting for the upgraded operator to migrate RayCluster %s/%s (previous version %q)", namespace.Name, activeClusterName, previousVersion)
+	previousVersion = strings.TrimPrefix(previousVersion, "v")
+	versionMigrated := And(Not(BeEmpty()), Not(Equal(previousVersion)))
+	if !useLocalHelmChart {
+		versionMigrated = And(versionMigrated, Equal(strings.TrimPrefix(upgradeVersion, "v")))
+	}
+	g.Eventually(func() (string, error) {
+		cluster, err := clusterClient.Get(test.Ctx(), activeClusterName, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimPrefix(cluster.Annotations[utils.KubeRayVersion], "v"), nil
+	}, TestTimeoutMedium).Should(versionMigrated)
+
 	// Trigger a zero-downtime upgrade of the RayService
 	test.T().Logf("Upgrading the RayService to trigger a zero downtime upgrade")
 	rayService, err = GetRayService(test, namespace.Name, rayService.Name)
 	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(rayService.Status.ActiveServiceStatus.RayClusterName).To(Equal(activeClusterName))
 	rayService.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.Containers[0].Env = append(
 		rayService.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.Containers[0].Env,
 		corev1.EnvVar{
