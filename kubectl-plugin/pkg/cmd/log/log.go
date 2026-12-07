@@ -394,7 +394,7 @@ func (dre *DefaultRemoteExecutor) CreateExecutor(restConfig *rest.Config, url *u
 
 // downloadRayLogFiles will use to the executor and retrieve the logs file from the inputted Ray head
 func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec remotecommand.Executor, rayNode corev1.Pod) error {
-	basePath, err := filepath.Abs(filepath.Join(filepath.Clean(options.outputDir), filepath.Clean(rayNode.Name)))
+	basePath, err := filepath.Abs(filepath.Join(options.outputDir, rayNode.Name))
 	if err != nil {
 		return fmt.Errorf("failed to resolve output directory path: %w", err)
 	}

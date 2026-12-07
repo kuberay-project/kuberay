@@ -524,45 +524,63 @@ func TestDownloadRayLogFilesPathValidation(t *testing.T) {
 		},
 	}
 
-	invalidTests := []struct {
+	tests := []struct {
 		name    string
 		entries []tarEntry
+		wantErr bool
 	}{
 		{
-			name: "parent relative file path",
+			name:    "valid root directory",
+			entries: []tarEntry{{name: "./", typeflag: tar.TypeDir, mode: 0o755}},
+		},
+		{
+			name:    "valid nested directory",
+			entries: []tarEntry{{name: "./subdir/", typeflag: tar.TypeDir, mode: 0o755}},
+		},
+		{
+			name: "valid nested file",
 			entries: []tarEntry{
-				{name: "../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
+				{name: "./subdir/", typeflag: tar.TypeDir, mode: 0o755},
+				{name: "./subdir/raylet.out", body: "raylet log\n", typeflag: tar.TypeReg, mode: 0o644},
 			},
 		},
 		{
-			name: "nested parent relative file path",
-			entries: []tarEntry{
-				{name: "subdir/../../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
-			},
+			name:    "valid dot-prefixed file",
+			entries: []tarEntry{{name: "..valid.log", body: "dot log\n", typeflag: tar.TypeReg, mode: 0o644}},
 		},
 		{
-			name: "sibling directory with shared prefix",
-			entries: []tarEntry{
-				{name: "../test-cluster-kuberay-head-1-other/outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
-			},
+			name:    "parent relative file path",
+			entries: []tarEntry{{name: "../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
 		},
 		{
-			name: "parent directory entry",
-			entries: []tarEntry{
-				{name: "..", typeflag: tar.TypeDir, mode: 0o755},
-			},
+			name:    "nested parent relative file path",
+			entries: []tarEntry{{name: "subdir/../../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
 		},
 		{
-			name: "root path as regular file",
-			entries: []tarEntry{
-				{name: ".", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644},
-			},
+			name:    "sibling directory with shared prefix",
+			entries: []tarEntry{{name: "../test-cluster-kuberay-head-1-other/outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
+		},
+		{
+			name:    "parent directory entry",
+			entries: []tarEntry{{name: "..", typeflag: tar.TypeDir, mode: 0o755}},
+			wantErr: true,
+		},
+		{
+			name:    "root path as regular file",
+			entries: []tarEntry{{name: ".", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
 		},
 	}
 
-	for _, tc := range invalidTests {
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeDir := t.TempDir()
+			nodeDir := filepath.Join(fakeDir, rayHead.Name)
+			require.NoError(t, os.MkdirAll(nodeDir, 0o755))
+
 			testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
 			cmdFactory := cmdutil.NewFactory(genericclioptions.NewConfigFlags(true))
 
@@ -574,41 +592,27 @@ func TestDownloadRayLogFilesPathValidation(t *testing.T) {
 			executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
 
 			err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "invalid file path in tar archive")
-			assert.NoFileExists(t, filepath.Join(fakeDir, "outside.txt"))
-			assert.NoFileExists(t, filepath.Join(fakeDir, "test-cluster-kuberay-head-1-other", "outside.txt"))
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "invalid file path in tar archive")
+				assert.NoFileExists(t, filepath.Join(fakeDir, "outside.txt"))
+				assert.NoFileExists(t, filepath.Join(fakeDir, "test-cluster-kuberay-head-1-other", "outside.txt"))
+				return
+			}
+
+			require.NoError(t, err)
+			for _, entry := range tc.entries {
+				extractedPath := filepath.Join(nodeDir, filepath.FromSlash(entry.name))
+				if entry.typeflag == tar.TypeDir {
+					assert.DirExists(t, extractedPath)
+					continue
+				}
+				content, err := os.ReadFile(extractedPath)
+				require.NoError(t, err)
+				assert.Equal(t, entry.body, string(content))
+			}
 		})
 	}
-
-	t.Run("valid nested and dot-prefixed paths", func(t *testing.T) {
-		fakeDir := t.TempDir()
-		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
-		cmdFactory := cmdutil.NewFactory(genericclioptions.NewConfigFlags(true))
-
-		opts := NewClusterLogOptions(cmdFactory, testStreams)
-		opts.ResourceName = "test-cluster"
-		opts.outputDir = fakeDir
-
-		fakeTar := createTarBuffer(t, []tarEntry{
-			{name: "./", typeflag: tar.TypeDir, mode: 0o755},
-			{name: "./subdir/", typeflag: tar.TypeDir, mode: 0o755},
-			{name: "./subdir/raylet.out", body: "raylet log\n", typeflag: tar.TypeReg, mode: 0o644},
-			{name: "..valid.log", body: "dot log\n", typeflag: tar.TypeReg, mode: 0o644},
-		})
-		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
-
-		err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
-		require.NoError(t, err)
-
-		rayletContent, err := os.ReadFile(filepath.Join(fakeDir, rayHead.Name, "subdir", "raylet.out"))
-		require.NoError(t, err)
-		assert.Equal(t, "raylet log\n", string(rayletContent))
-
-		dotContent, err := os.ReadFile(filepath.Join(fakeDir, rayHead.Name, "..valid.log"))
-		require.NoError(t, err)
-		assert.Equal(t, "dot log\n", string(dotContent))
-	})
 }
 
 // createTempKubeConfigFile creates a temporary kubeconfig file with the given current context.
