@@ -4,10 +4,10 @@
 ## Release Rules
 
 * Every release tag should be on the release branch, and every version bump should also live in the release
-  branch without updating the KubeRay master branch (except for the test version update in Step 7 below).
+  branch without updating the KubeRay master branch (except for the test version update in Step 8 below).
 * In the [kuberay-helm](https://github.com/kuberay-project/kuberay-helm) repo it is the opposite: `main` always
   holds the newest chart version. The newest version is merged into `main` first and the release branch is cut
-  from it. See Step 6.
+  from it. See Step 7.
 * For PRs merged into `master` after the release branch is cut, open a cherry-pick PR to the release branch if
   they need to be included in the release. Example PR [#5163](https://github.com/ray-project/kuberay/pull/5163).
 * Ideally we will release a release candidate 1 week before the formal minor release for the community to
@@ -38,11 +38,12 @@ The high-level steps for a new minor or patch release are:
 3. Create and push a new git tag based on the target release version (e.g., `v1.4.0`).
 4. Publish container images by running the `release-image-build` GitHub Actions workflow.
 5. Publish kubectl plugin binaries by running the `release-kubectl-plugin` GitHub Actions workflow.
-6. Update the [kuberay-helm](https://github.com/kuberay-project/kuberay-helm) repository to publish the new Helm chart versions.
-7. Validate the release artifacts (images, charts).
-8. Generate the CHANGELOG for the release.
-9. Publish the release notes on GitHub Releases.
-10. Update Ray documentation to refer to the new KubeRay version.
+6. Publish the Python client to PyPI by running the `release-python-client` GitHub Actions workflow.
+7. Update the [kuberay-helm](https://github.com/kuberay-project/kuberay-helm) repository to publish the new Helm chart versions.
+8. Validate the release artifacts (images, charts).
+9. Write the release note and ask maintainers to review it.
+10. Publish the release notes on GitHub Releases.
+11. Update Ray documentation to refer to the new KubeRay version.
 
 See the next section for more details on each step.
 
@@ -122,7 +123,7 @@ Update the version in the following files:
 
 > [!Important]
 > Carefully review the `version` field in all three `Chart.yaml` files. The kuberay-helm CI creates the chart
-> tag from this version (see Step 6), and an existing tag will not be re-published.
+> tag from this version (see Step 7), and an existing tag will not be re-published.
 
 Open a PR to the release branch with these changes.
 Refer to a previous version bump PR for guidance, like [PR #5176](https://github.com/ray-project/kuberay/pull/5176/files).
@@ -194,7 +195,27 @@ Trigger the [`release-kubectl-plugin`](https://github.com/ray-project/kuberay/ac
 
 ---
 
-### Step 6: Publish KubeRay Helm Charts
+### Step 6: Publish Python Client to PyPI
+
+Trigger the [`release-python-client`](https://github.com/ray-project/kuberay/actions/workflows/python-client-release.yaml) workflow to build the `kuberay-client` package and publish it to [PyPI](https://pypi.org/project/kuberay-client/).
+The package version is taken from the tag. For example, `v1.4.0` becomes `1.4.0`, and `v1.4.0-rc.0` becomes the pre-release `1.4.0rc0`.
+
+1. Navigate to the workflow page: [https://github.com/ray-project/kuberay/actions/workflows/python-client-release.yaml](https://github.com/ray-project/kuberay/actions/workflows/python-client-release.yaml)
+2. Click the **"Run workflow"** dropdown button.
+3. Set the parameters:
+    * **Use workflow from:** Select **`Tags`** and choose the tag for the release (e.g., **`v1.4.0`**).
+4. Click **"Run workflow"**.
+5. The **Publish Python Client to PyPI** job waits for approval because it deploys to the `pypi` environment. A reviewer of that environment approves it with **"Review deployments"**.
+
+**Verification:** Once the workflow succeeds, check that the new version is listed on [PyPI](https://pypi.org/project/kuberay-client/#history), then install it in a clean virtual environment:
+
+```bash
+pip install kuberay-client==1.4.0
+```
+
+---
+
+### Step 7: Publish KubeRay Helm Charts
 
 > [!Note]
 > Members of `kuberay-project` have write access to this repo. Remember to replace `{version}` in the following
@@ -286,7 +307,7 @@ landing on both `main` and `release-1.4` is published only once.
 
 ---
 
-### Step 7: Validate the Release and Update the Upgrade Test Version
+### Step 8: Validate the Release and Update the Upgrade Test Version
 
 Perform basic validation to ensure the released artifacts work together.
 
@@ -340,7 +361,7 @@ Perform basic validation to ensure the released artifacts work together.
 
 ---
 
-### Step 8: Write a release note
+### Step 9: Write a release note
 
 Draft the release note and ask maintainers to review it. Include any additional release highlights, bug fixes,
 known issues, etc. Not needed for release candidates (e.g. `v1.7.0-rc.0`).
@@ -349,13 +370,13 @@ Example: <https://github.com/ray-project/kuberay/releases/tag/v1.7.0>
 
 ---
 
-### Step 9: Publish Release Notes
+### Step 10: Publish Release Notes
 
 1. Go to the [KubeRay Releases page](https://github.com/ray-project/kuberay/releases).
 2. Find the **draft release** that was created automatically in Step 5 or create a new one if needed, targeting the tag `v1.4.0`.
 3. Click **"Edit"** on the draft release.
 4. Select the previous version tag to auto-generate the release note.
-5. Paste the release note from Step 8 into the release description.
+5. Paste the release note from Step 9 into the release description.
 6. Ensure the correct tag (`v1.4.0`) is selected.
 7. Verify the attached assets (kubectl plugins) are correct.
 8. Mark the release as **"Latest release"** if appropriate (usually for the newest stable release) or
@@ -366,7 +387,7 @@ Announce the new release in the [kuberay Slack channel](https://ray.slack.com/ar
 
 ---
 
-### Step 10: Update ray.io documentation
+### Step 11: Update ray.io documentation
 
 Update all references to the KubeRay version in the ray.io documentation (e.g., Helm chart
 versions and `kubectl` install commands). Example PR:
