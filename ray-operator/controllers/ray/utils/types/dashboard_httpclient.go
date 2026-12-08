@@ -19,8 +19,8 @@ type RayJobInfo struct {
 	SubmissionId string            `json:"submission_id,omitempty"`
 	DriverNodeID string            `json:"driver_node_id,omitempty"`
 	Message      string            `json:"message,omitempty"`
-	StartTime    uint64 `json:"start_time,omitempty"`
-	EndTime      uint64 `json:"end_time,omitempty"`
+	StartTime    uint64            `json:"start_time,omitempty"`
+	EndTime      uint64            `json:"end_time,omitempty"`
 }
 
 // RayJobRequest is the request body to submit.
