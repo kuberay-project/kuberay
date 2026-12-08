@@ -1328,6 +1328,7 @@ func TestReconcileHTTPModeJobNotFound(t *testing.T) {
 		})
 	}
 }
+
 // TestBatchSchedulerCleanupCalledWhenRayJobSuspending verifies that batch scheduler resources are
 // cleaned up when a RayJob is suspended/retrying. Unlike the terminal (Complete/Failed) path, the
 // suspend path must requeue on cleanup failure rather than swallow the error, otherwise the PodGroup
