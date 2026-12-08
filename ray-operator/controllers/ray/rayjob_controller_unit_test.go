@@ -1134,7 +1134,6 @@ func TestCheckJobStatusCheckTimeoutAndUpdateStatusIfNeeded(t *testing.T) {
 	assert.Contains(t, rayJob.Status.Message, "exceeded timeout of 1s")
 }
 
-<<<<<<< HEAD
 func TestCheckSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(t *testing.T) {
 	ctx := context.Background()
 	justFinished := time.Now()
@@ -1470,10 +1469,9 @@ func TestBatchSchedulerCleanupCalledWhenRayJobSuspendingOrRetrying(t *testing.T)
 	}
 }
 
-<<<<<<< HEAD
-// TestCheckSubmitterAndUpdateStatusIfNeeded_K8sJobMode covers a submitter Kubernetes Job failing
-// underneath a job that is still running: an infrastructure-killed submitter exhausts its backoff
-// and fails the Job, but the driver runs on the cluster and carries on (#2314).
+// TestCheckSubmitterAndUpdateStatusIfNeeded_SidecarMode covers a submitter sidecar container failing
+// underneath a job that is still running: an infrastructure-killed submitter fails,
+// but the driver runs on the cluster and carries on (#2314).
 func TestCheckSubmitterAndUpdateStatusIfNeeded_SidecarMode(t *testing.T) {
 	newRayJob := func(jobStatus rayv1.JobStatus) *rayv1.RayJob {
 		return &rayv1.RayJob{
@@ -1560,7 +1558,10 @@ func TestCheckSubmitterAndUpdateStatusIfNeeded_SidecarMode(t *testing.T) {
 			}
 			assert.Equal(t, rayv1.JobDeploymentStatusFailed, rayJob.Status.JobDeploymentStatus)
 			assert.Equal(t, tc.wantReason, rayJob.Status.Reason)
-=======
+		})
+	}
+}
+
 // Deleting a completed RayJob should preserve its shared RayCluster.
 func TestReconcileRayJobClusterSelectorDeletion(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, true)
@@ -1689,12 +1690,10 @@ func TestReconcileRayJobClusterSelectorDeletion(t *testing.T) {
 			assert.Equal(t, rayCluster.UID, gotCluster.UID)
 			assert.True(t, gotCluster.DeletionTimestamp.IsZero())
 			assert.Empty(t, gotCluster.OwnerReferences)
->>>>>>> refs/remotes/upstream/master
 		})
 	}
 }
 
-<<<<<<< HEAD
 func TestCheckSubmitterAndUpdateStatusIfNeeded_K8sJobMode(t *testing.T) {
 	failedAt := metav1.NewTime(time.Now())
 
@@ -1770,7 +1769,10 @@ func TestCheckSubmitterAndUpdateStatusIfNeeded_K8sJobMode(t *testing.T) {
 			}
 			assert.Equal(t, rayv1.JobDeploymentStatusFailed, rayJob.Status.JobDeploymentStatus)
 			assert.Equal(t, tc.wantReason, rayJob.Status.Reason)
-=======
+		})
+	}
+}
+
 func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 	ctx := context.Background()
 	newScheme := runtime.NewScheme()
@@ -1802,7 +1804,6 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 			} else {
 				assert.True(t, ptr.Deref(gotCluster.Spec.WorkerGroupSpecs[0].Suspend, false))
 			}
->>>>>>> refs/remotes/upstream/master
 		})
 	}
 }
