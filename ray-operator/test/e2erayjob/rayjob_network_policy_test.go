@@ -64,7 +64,7 @@ env_vars:
 			Get(test.Ctx(), rayClusterName+"-head", metav1.GetOptions{})
 		gg.Expect(err).NotTo(HaveOccurred())
 		_, err = test.Client().Core().NetworkingV1().NetworkPolicies(namespace.Name).
-			Get(test.Ctx(), rayClusterName+"-workers", metav1.GetOptions{})
+			Get(test.Ctx(), rayClusterName+"-workers-small-group", metav1.GetOptions{})
 		gg.Expect(err).NotTo(HaveOccurred())
 	}, TestTimeoutShort).Should(Succeed())
 	LogWithTimestamp(test.T(), "Head and worker NetworkPolicies created for RayCluster %s/%s", namespace.Name, rayClusterName)
@@ -117,7 +117,7 @@ func TestRayJobWithClusterSelectorAndNetworkPolicy(t *testing.T) {
 			Get(test.Ctx(), rayCluster.Name+"-head", metav1.GetOptions{})
 		gg.Expect(err).NotTo(HaveOccurred())
 		_, err = test.Client().Core().NetworkingV1().NetworkPolicies(namespace.Name).
-			Get(test.Ctx(), rayCluster.Name+"-workers", metav1.GetOptions{})
+			Get(test.Ctx(), rayCluster.Name+"-workers-small-group", metav1.GetOptions{})
 		gg.Expect(err).NotTo(HaveOccurred())
 	}, TestTimeoutShort).Should(Succeed())
 

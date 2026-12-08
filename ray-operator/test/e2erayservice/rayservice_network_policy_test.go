@@ -1,6 +1,7 @@
 package e2erayservice
 
 import (
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -61,16 +62,20 @@ func TestRayServiceWithNetworkPolicy(t *testing.T) {
 	rayClusterName := rayService.Status.ActiveServiceStatus.RayClusterName
 	g.Expect(rayClusterName).NotTo(BeEmpty(), "RayCluster name should be populated in status")
 
-	// Verify both policies.
+	// Verify the head policy and one policy for each configured worker group.
+	// RayServiceSampleYamlApplyConfiguration currently defines no worker groups,
+	// so this must not assume that a generic `<cluster>-workers` policy exists.
 	g.Eventually(func(gg Gomega) {
 		_, err := test.Client().Core().NetworkingV1().NetworkPolicies(namespace.Name).
 			Get(test.Ctx(), rayClusterName+"-head", metav1.GetOptions{})
 		gg.Expect(err).NotTo(HaveOccurred())
-		_, err = test.Client().Core().NetworkingV1().NetworkPolicies(namespace.Name).
-			Get(test.Ctx(), rayClusterName+"-workers", metav1.GetOptions{})
-		gg.Expect(err).NotTo(HaveOccurred())
+		for _, workerGroup := range rayService.Spec.RayClusterSpec.WorkerGroupSpecs {
+			_, err = test.Client().Core().NetworkingV1().NetworkPolicies(namespace.Name).
+				Get(test.Ctx(), fmt.Sprintf("%s-workers-%s", rayClusterName, workerGroup.GroupName), metav1.GetOptions{})
+			gg.Expect(err).NotTo(HaveOccurred())
+		}
 	}, TestTimeoutShort).Should(Succeed())
-	LogWithTimestamp(test.T(), "Head and worker NetworkPolicies created for RayCluster %s/%s", namespace.Name, rayClusterName)
+	LogWithTimestamp(test.T(), "NetworkPolicies created for RayCluster %s/%s", namespace.Name, rayClusterName)
 
 	// Verify Serve access from another pod.
 	curlPodName := "curl-pod"
