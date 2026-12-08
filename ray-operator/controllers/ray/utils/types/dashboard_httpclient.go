@@ -17,10 +17,8 @@ type RayJobInfo struct {
 	Entrypoint   string            `json:"entrypoint,omitempty"`
 	JobId        string            `json:"job_id,omitempty"`
 	SubmissionId string            `json:"submission_id,omitempty"`
-	// DriverNodeID is the Ray node the job's driver runs on. Checking it against the cluster's live
-	// nodes tells whether an active JobStatus is current or frozen behind a node that is gone.
-	DriverNodeID string `json:"driver_node_id,omitempty"`
-	Message      string `json:"message,omitempty"`
+	DriverNodeID string            `json:"driver_node_id,omitempty"`
+	Message      string            `json:"message,omitempty"`
 	StartTime    uint64 `json:"start_time,omitempty"`
 	EndTime      uint64 `json:"end_time,omitempty"`
 }

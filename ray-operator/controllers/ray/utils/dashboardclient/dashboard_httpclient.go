@@ -153,8 +153,6 @@ func (r *RayDashboardClient) ConvertServeDetailsToApplicationStatuses(serveDetai
 	return applicationStatuses, nil
 }
 
-// Note that RayJobInfo and error can't be nil at the same time.
-// Please make sure if the Ray job with JobId can't be found. Return a BadRequest error.
 // IsNodeAlive reports whether the given Ray node is currently ALIVE in the cluster.
 //
 // A job status read from the dashboard is only current while the node running its driver is up.
@@ -222,6 +220,8 @@ func (r *RayDashboardClient) IsNodeAlive(ctx context.Context, nodeID string) (bo
 	return false, nil
 }
 
+// Note that RayJobInfo and error can't be nil at the same time.
+// Please make sure if the Ray job with JobId can't be found. Return a BadRequest error.
 func (r *RayDashboardClient) GetJobInfo(ctx context.Context, jobId string) (*utiltypes.RayJobInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.dashboardURL+JobPath+jobId, nil)
 	if err != nil {

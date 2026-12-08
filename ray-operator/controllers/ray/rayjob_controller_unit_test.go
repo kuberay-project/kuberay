@@ -1384,7 +1384,7 @@ func TestReconcileJobNotFound(t *testing.T) {
 			rayJob := &rayv1.RayJob{Status: rayv1.RayJobStatus{JobStatus: rayv1.JobStatusRunning}}
 			r := &RayJobReconciler{}
 
-			got := r.reconcileJobNotFound(ctx, rayJob, nil, tc.finishedAt)
+			got := r.checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJob, nil, nil, tc.finishedAt)
 
 			assert.Equal(t, tc.expectedUpdate, got)
 			if !tc.expectedUpdate {

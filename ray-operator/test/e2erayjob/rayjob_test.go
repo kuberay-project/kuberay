@@ -494,6 +494,10 @@ env_vars:
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(rayJob.Status.JobStatus).To(Equal(rayv1.JobStatusRunning))
 		g.Expect(rayJob.Status.Reason).NotTo(Equal(rayv1.JobDeploymentStatusTransitionGracePeriodExceeded))
+
+		err = test.Client().Ray().RayV1().RayJobs(namespace.Name).Delete(test.Ctx(), rayJob.Name, metav1.DeleteOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+		LogWithTimestamp(test.T(), "Deleted RayJob %s/%s successfully", rayJob.Namespace, rayJob.Name)
 	})
 
 	test.T().Run("RayCluster status update propagates to RayJob", func(_ *testing.T) {

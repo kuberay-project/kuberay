@@ -312,7 +312,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 					}
 					return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
 				}
-				if r.reconcileJobNotFound(ctx, rayJobInstance, rayDashboardClient, finishedAt) {
+				if r.checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJobInstance, rayDashboardClient, nil, finishedAt) {
 					break
 				}
 				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
@@ -1262,12 +1262,7 @@ func checkPreRunningDeadlineAndUpdateStatusIfNeeded(ctx context.Context, rayJob 
 	return true
 }
 
-// rayJobDriverIsAlive reports whether the Ray node running this job's driver is still up.
-//
-// An active job status is only current while the node reporting it is alive. Once that node is
-// gone the dashboard keeps returning whatever the status last was — the frozen state #4091 added
-// the submitter grace period for. Asking the cluster which nodes are alive settles both cases
-// directly, without inferring anything from Pod lifecycles or from when the submitter exited.
+// rayJobDriverIsAlive reports whether the node running the Ray job driver is alive.
 func rayJobDriverIsAlive(ctx context.Context, dashboardClient dashboardclient.RayDashboardClientInterface, jobInfo *utiltypes.RayJobInfo) (bool, error) {
 	if jobInfo == nil || jobInfo.DriverNodeID == "" {
 		return false, nil
@@ -1288,9 +1283,6 @@ func (r *RayJobReconciler) checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(
 		return false
 	}
 
-	// The freshly polled status wins over the CR's copy: if the job has already reached a terminal
-	// state, the normal handling below marks the RayJob Complete or Failed and the timeout must not
-	// overwrite that.
 	jobStatus := rayJob.Status.JobStatus
 	if jobInfo != nil && jobInfo.JobStatus != "" {
 		jobStatus = jobInfo.JobStatus
@@ -1308,14 +1300,12 @@ func (r *RayJobReconciler) checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(
 	if jobStatus == rayv1.JobStatusRunning {
 		alive, err := rayJobDriverIsAlive(ctx, dashboardClient, jobInfo)
 		if err != nil {
-			// Inconclusive is not dead. Leave the job alone and let a later reconcile decide, rather
-			// than failing it on a dashboard blip or returning early and skipping the status update.
-			logger.Error(err, "Failed to check whether the Ray job's driver node is alive; leaving the RayJob running",
+			logger.Error(err, "Failed to check whether the Ray job's driver node is alive after the submitter finished",
 				"DriverNodeID", jobInfo.DriverNodeID)
 			return false
 		}
 		if alive {
-			logger.Info("The RayJob submitter finished but the Ray job is still active on a live node; not transitioning to terminal.",
+			logger.Info("The submitter finished but the Ray job is still active on a live node; not transitioning to terminal.",
 				"SubmitterFinishedTime", finishedAt, "JobStatus", jobStatus, "DriverNodeID", jobInfo.DriverNodeID)
 			return false
 		}
@@ -1380,21 +1370,6 @@ func reconcileHTTPModeJobNotFound(
 	}
 
 	return clearJobStatusCheckFailureTimer(rayJob)
-}
-
-// reconcileJobNotFound handles GetJobInfo BadRequest for K8sJobMode and SidecarMode, where there is
-// no jobInfo to poll for driver aliveness. It defers to the same submitter-finished grace period
-// and terminal marking used when the dashboard is reachable, so a job that disappears from the
-// dashboard (e.g. the head Pod was recreated) still transitions to Failed and keeps backoffLimit
-// retries, consistent with HTTPMode's handling in reconcileHTTPModeJobNotFound above.
-// Returns whether status should be persisted.
-func (r *RayJobReconciler) reconcileJobNotFound(
-	ctx context.Context,
-	rayJob *rayv1.RayJob,
-	rayDashboardClient dashboardclient.RayDashboardClientInterface,
-	finishedAt *time.Time,
-) bool {
-	return r.checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJob, rayDashboardClient, nil, finishedAt)
 }
 
 // Records the first job status check failure timestamp.
