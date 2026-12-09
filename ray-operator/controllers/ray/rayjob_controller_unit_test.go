@@ -1543,8 +1543,8 @@ func deletionRulesForEveryTerminalState(clusterTTL, selfTTL int32) []rayv1.Delet
 	var rules []rayv1.DeletionRule
 	for _, jobStatus := range []rayv1.JobStatus{rayv1.JobStatusSucceeded, rayv1.JobStatusFailed, rayv1.JobStatusStopped} {
 		rules = append(rules,
-			rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: clusterTTL}},
-			rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: selfTTL}},
+			rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(jobStatus), TTLSeconds: clusterTTL}},
+			rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(jobStatus), TTLSeconds: selfTTL}},
 		)
 	}
 	return append(rules,
