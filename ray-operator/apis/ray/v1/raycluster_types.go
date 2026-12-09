@@ -832,8 +832,8 @@ const (
 // +kubebuilder:printcolumn:name="head pod IP",type="string",JSONPath=".status.head.podIP",priority=1
 // +kubebuilder:printcolumn:name="head service IP",type="string",JSONPath=".status.head.serviceIP",priority=1
 // +genclient
-// +kubebuilder:validation:XValidation:rule="has(self.spec.enablePodFQDN) == has(oldSelf.spec.enablePodFQDN) && (!has(self.spec.enablePodFQDN) || self.spec.enablePodFQDN == oldSelf.spec.enablePodFQDN)",message="spec.enablePodFQDN is immutable; delete and recreate the RayCluster to change it"
-// +kubebuilder:validation:XValidation:rule="has(self.spec.tlsOptions) == has(oldSelf.spec.tlsOptions) && (!has(self.spec.tlsOptions) || self.spec.tlsOptions == oldSelf.spec.tlsOptions)",message="spec.tlsOptions is immutable; delete and recreate the RayCluster to change it"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec.enablePodFQDN) ? self.spec.enablePodFQDN : false) == (has(oldSelf.spec.enablePodFQDN) ? oldSelf.spec.enablePodFQDN : false)",message="spec.enablePodFQDN is immutable; delete and recreate the RayCluster to change it"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec.tlsOptions) && has(self.spec.tlsOptions.enabled) ? self.spec.tlsOptions.enabled : false) == (has(oldSelf.spec.tlsOptions) && has(oldSelf.spec.tlsOptions.enabled) ? oldSelf.spec.tlsOptions.enabled : false)",message="spec.tlsOptions is immutable; delete and recreate the RayCluster to change it"
 type RayCluster struct {
 	// Standard object metadata.
 	metav1.TypeMeta   `json:",inline"`

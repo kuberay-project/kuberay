@@ -9716,12 +9716,14 @@ spec:
         x-kubernetes-validations:
         - message: spec.enablePodFQDN is immutable; delete and recreate the RayCluster
             to change it
-          rule: has(self.spec.enablePodFQDN) == has(oldSelf.spec.enablePodFQDN) &&
-            (!has(self.spec.enablePodFQDN) || self.spec.enablePodFQDN == oldSelf.spec.enablePodFQDN)
+          rule: '(has(self.spec.enablePodFQDN) ? self.spec.enablePodFQDN : false)
+            == (has(oldSelf.spec.enablePodFQDN) ? oldSelf.spec.enablePodFQDN : false)'
         - message: spec.tlsOptions is immutable; delete and recreate the RayCluster
             to change it
-          rule: has(self.spec.tlsOptions) == has(oldSelf.spec.tlsOptions) && (!has(self.spec.tlsOptions)
-            || self.spec.tlsOptions == oldSelf.spec.tlsOptions)
+          rule: '(has(self.spec.tlsOptions) && has(self.spec.tlsOptions.enabled) ?
+            self.spec.tlsOptions.enabled : false) == (has(oldSelf.spec.tlsOptions)
+            && has(oldSelf.spec.tlsOptions.enabled) ? oldSelf.spec.tlsOptions.enabled
+            : false)'
     served: true
     storage: true
     subresources:
