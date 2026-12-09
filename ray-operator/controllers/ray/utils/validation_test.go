@@ -2368,8 +2368,8 @@ func cleanupDeletionRules() []rayv1.DeletionRule {
 	var rules []rayv1.DeletionRule
 	for _, jobStatus := range []rayv1.JobStatus{rayv1.JobStatusSucceeded, rayv1.JobStatusFailed, rayv1.JobStatusStopped} {
 		rules = append(rules,
-			rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus)}},
-			rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: 604800}},
+			rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(jobStatus)}},
+			rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(jobStatus), TTLSeconds: 604800}},
 		)
 	}
 	return append(rules,
