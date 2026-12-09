@@ -1571,7 +1571,7 @@ func TestValidateRayJobSpec(t *testing.T) {
 			expectError: true,
 		},
 		{
-			name: "a RayJob with shutdownAfterJobFinishes set to false is not allowed to be suspended",
+			name: "a RayJob with shutdownAfterJobFinishes set to false and no deletion rules is not allowed to be suspended",
 			spec: rayv1.RayJobSpec{
 				Suspend:                  true,
 				ShutdownAfterJobFinishes: false,
@@ -2357,6 +2357,253 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 				require.Error(t, err, tt.name)
 			} else {
 				require.NoError(t, err, tt.name)
+			}
+		})
+	}
+}
+
+// cleanupDeletionRules returns deletion rules that delete the RayCluster on every terminal state, like the rules
+// a RayJob needs to be suspended without shutdownAfterJobFinishes.
+func cleanupDeletionRules() []rayv1.DeletionRule {
+	var rules []rayv1.DeletionRule
+	for _, jobStatus := range []rayv1.JobStatus{rayv1.JobStatusSucceeded, rayv1.JobStatusFailed, rayv1.JobStatusStopped} {
+		rules = append(rules,
+			rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus)}},
+			rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: 604800}},
+		)
+	}
+	return append(rules,
+		rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed)}},
+		rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed), TTLSeconds: 604800}},
+	)
+}
+
+// withoutRules returns a copy of rules without the rules for which drop returns true.
+func withoutRules(rules []rayv1.DeletionRule, drop func(rayv1.DeletionRule) bool) []rayv1.DeletionRule {
+	var kept []rayv1.DeletionRule
+	for _, rule := range rules {
+		if !drop(rule) {
+			kept = append(kept, rule)
+		}
+	}
+	return kept
+}
+
+func isJobStatusRule(jobStatus rayv1.JobStatus) func(rayv1.DeletionRule) bool {
+	return func(rule rayv1.DeletionRule) bool {
+		return rule.Condition.JobStatus != nil && *rule.Condition.JobStatus == jobStatus
+	}
+}
+
+func TestDeletionRulesGuaranteeClusterCleanup(t *testing.T) {
+	// Rules that delete the RayCluster on every terminal state, using one policy for all of them.
+	rulesWithPolicy := func(policy rayv1.DeletionPolicyType) []rayv1.DeletionRule {
+		return []rayv1.DeletionRule{
+			{Policy: policy, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusSucceeded)}},
+			{Policy: policy, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusFailed)}},
+			{Policy: policy, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusStopped)}},
+			{Policy: policy, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed)}},
+		}
+	}
+
+	tests := []struct {
+		deletionStrategy *rayv1.DeletionStrategy
+		name             string
+		expected         bool
+	}{
+		{
+			name:             "nil deletion strategy",
+			deletionStrategy: nil,
+			expected:         false,
+		},
+		{
+			name: "legacy onSuccess/onFailure policies",
+			deletionStrategy: &rayv1.DeletionStrategy{
+				OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+				OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+			},
+			expected: false,
+		},
+		{
+			name:             "DeleteCluster and DeleteSelf on every terminal state",
+			deletionStrategy: &rayv1.DeletionStrategy{DeletionRules: cleanupDeletionRules()},
+			expected:         true,
+		},
+		{
+			name:             "only DeleteCluster on every terminal state",
+			deletionStrategy: &rayv1.DeletionStrategy{DeletionRules: rulesWithPolicy(rayv1.DeleteCluster)},
+			expected:         true,
+		},
+		{
+			name:             "only DeleteSelf on every terminal state",
+			deletionStrategy: &rayv1.DeletionStrategy{DeletionRules: rulesWithPolicy(rayv1.DeleteSelf)},
+			expected:         true,
+		},
+		{
+			name: "missing STOPPED",
+			deletionStrategy: &rayv1.DeletionStrategy{
+				DeletionRules: withoutRules(cleanupDeletionRules(), isJobStatusRule(rayv1.JobStatusStopped)),
+			},
+			expected: false,
+		},
+		{
+			name: "missing SUCCEEDED",
+			deletionStrategy: &rayv1.DeletionStrategy{
+				DeletionRules: withoutRules(cleanupDeletionRules(), isJobStatusRule(rayv1.JobStatusSucceeded)),
+			},
+			expected: false,
+		},
+		{
+			name: "missing FAILED",
+			deletionStrategy: &rayv1.DeletionStrategy{
+				DeletionRules: withoutRules(cleanupDeletionRules(), isJobStatusRule(rayv1.JobStatusFailed)),
+			},
+			expected: false,
+		},
+		{
+			name: "missing jobDeploymentStatus Failed",
+			deletionStrategy: &rayv1.DeletionStrategy{
+				DeletionRules: withoutRules(cleanupDeletionRules(), func(rule rayv1.DeletionRule) bool {
+					return rule.Condition.JobDeploymentStatus != nil
+				}),
+			},
+			expected: false,
+		},
+		{
+			name:             "only DeleteWorkers on every terminal state",
+			deletionStrategy: &rayv1.DeletionStrategy{DeletionRules: rulesWithPolicy(rayv1.DeleteWorkers)},
+			expected:         false,
+		},
+		{
+			name:             "only DeleteNone on every terminal state",
+			deletionStrategy: &rayv1.DeletionStrategy{DeletionRules: rulesWithPolicy(rayv1.DeleteNone)},
+			expected:         false,
+		},
+		{
+			name: "STOPPED covered only by DeleteWorkers",
+			deletionStrategy: &rayv1.DeletionStrategy{
+				DeletionRules: append(
+					withoutRules(cleanupDeletionRules(), isJobStatusRule(rayv1.JobStatusStopped)),
+					rayv1.DeletionRule{Policy: rayv1.DeleteWorkers, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusStopped)}},
+				),
+			},
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, DeletionRulesGuaranteeClusterCleanup(tt.deletionStrategy))
+		})
+	}
+}
+
+func TestValidateRayJobSpecSuspendWithDeletionRules(t *testing.T) {
+	tests := []struct {
+		spec          rayv1.RayJobSpec
+		name          string
+		errorContains string
+		featureGate   bool
+	}{
+		{
+			name: "suspend is allowed with deletion rules that delete the RayCluster on every terminal state",
+			spec: rayv1.RayJobSpec{
+				Suspend:          true,
+				DeletionStrategy: &rayv1.DeletionStrategy{DeletionRules: cleanupDeletionRules()},
+				RayClusterSpec:   createBasicRayClusterSpec(),
+			},
+			featureGate: true,
+		},
+		{
+			name: "suspend is rejected when no rule matches STOPPED",
+			spec: rayv1.RayJobSpec{
+				Suspend: true,
+				DeletionStrategy: &rayv1.DeletionStrategy{
+					DeletionRules: withoutRules(cleanupDeletionRules(), isJobStatusRule(rayv1.JobStatusStopped)),
+				},
+				RayClusterSpec: createBasicRayClusterSpec(),
+			},
+			featureGate:   true,
+			errorContains: "is allowed to be suspended only if shutdownAfterJobFinishes is set to true",
+		},
+		{
+			name: "suspend is rejected when the rules only delete the workers",
+			spec: rayv1.RayJobSpec{
+				Suspend: true,
+				DeletionStrategy: &rayv1.DeletionStrategy{
+					DeletionRules: []rayv1.DeletionRule{
+						{Policy: rayv1.DeleteWorkers, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusSucceeded)}},
+						{Policy: rayv1.DeleteWorkers, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusFailed)}},
+						{Policy: rayv1.DeleteWorkers, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusStopped)}},
+						{Policy: rayv1.DeleteWorkers, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed)}},
+					},
+				},
+				RayClusterSpec: createBasicRayClusterSpec(),
+			},
+			featureGate:   true,
+			errorContains: "is allowed to be suspended only if shutdownAfterJobFinishes is set to true",
+		},
+		{
+			name: "suspend is rejected with legacy onSuccess/onFailure policies",
+			spec: rayv1.RayJobSpec{
+				Suspend: true,
+				DeletionStrategy: &rayv1.DeletionStrategy{
+					OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+					OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+				},
+				RayClusterSpec: createBasicRayClusterSpec(),
+			},
+			featureGate:   true,
+			errorContains: "is allowed to be suspended only if shutdownAfterJobFinishes is set to true",
+		},
+		{
+			name: "deletion rules and shutdownAfterJobFinishes stay mutually exclusive when suspended",
+			spec: rayv1.RayJobSpec{
+				Suspend:                  true,
+				ShutdownAfterJobFinishes: true,
+				DeletionStrategy:         &rayv1.DeletionStrategy{DeletionRules: cleanupDeletionRules()},
+				RayClusterSpec:           createBasicRayClusterSpec(),
+			},
+			featureGate:   true,
+			errorContains: "mutually exclusive",
+		},
+		{
+			name: "deletion rules still require the RayJobDeletionPolicy feature gate when suspended",
+			spec: rayv1.RayJobSpec{
+				Suspend:          true,
+				DeletionStrategy: &rayv1.DeletionStrategy{DeletionRules: cleanupDeletionRules()},
+				RayClusterSpec:   createBasicRayClusterSpec(),
+			},
+			featureGate:   false,
+			errorContains: "RayJobDeletionPolicy feature gate must be enabled",
+		},
+		{
+			name: "the ClusterSelector mode doesn't support the suspend operation with deletion rules",
+			spec: rayv1.RayJobSpec{
+				Suspend: true,
+				DeletionStrategy: &rayv1.DeletionStrategy{
+					DeletionRules: []rayv1.DeletionRule{
+						{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusSucceeded)}},
+						{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusFailed)}},
+						{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusStopped)}},
+						{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed)}},
+					},
+				},
+				ClusterSelector: map[string]string{RayJobClusterSelectorKey: "shared"},
+			},
+			featureGate:   true,
+			errorContains: "the ClusterSelector mode doesn't support the suspend operation",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, tt.featureGate)
+			err := ValidateRayJobSpec(&rayv1.RayJob{Spec: tt.spec})
+			if tt.errorContains == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.errorContains)
 			}
 		})
 	}

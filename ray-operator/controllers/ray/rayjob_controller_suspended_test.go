@@ -28,11 +28,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/common"
+	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
 
 var _ = Context("RayJob with suspend operation", func() {
@@ -298,6 +300,64 @@ var _ = Context("RayJob with suspend operation", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(updatedRayJob.Status.JobDeploymentStatus).To(Equal(rayv1.JobDeploymentStatusNew), "Expected JobDeploymentStatus to transition to New")
 			Expect(updatedRayJob.Status.JobStatus).To(Equal(rayv1.JobStatusNew), "Expected JobStatus to transition to New")
+		})
+	})
+
+	Describe("When creating a suspended rayjob with deletionRules instead of shutdownAfterJobFinishes", Ordered, func() {
+		ctx := context.Background()
+		namespace := "default"
+
+		// deletionRules returns DeleteCluster and DeleteSelf rules for the given jobStatuses and for jobDeploymentStatus Failed.
+		deletionRules := func(jobStatuses ...rayv1.JobStatus) []rayv1.DeletionRule {
+			var rules []rayv1.DeletionRule
+			for _, jobStatus := range jobStatuses {
+				rules = append(rules,
+					rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus)}},
+					rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: 604800}},
+				)
+			}
+			return append(rules,
+				rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed)}},
+				rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed), TTLSeconds: 604800}},
+			)
+		}
+
+		JustBeforeEach(func() {
+			features.SetFeatureGateDuringTest(GinkgoTB(), features.RayJobDeletionPolicy, true)
+		})
+
+		It("should reach Suspended status when the rules delete the RayCluster on every terminal state", func() {
+			rayJob := rayJobTemplate("rayjob-suspend-deletion-rules", namespace)
+			rayJob.Spec.Suspend = true
+			rayJob.Spec.ShutdownAfterJobFinishes = false
+			rayJob.Spec.DeletionStrategy = &rayv1.DeletionStrategy{
+				DeletionRules: deletionRules(rayv1.JobStatusSucceeded, rayv1.JobStatusFailed, rayv1.JobStatusStopped),
+			}
+
+			// The CRD must accept a deletion rule on jobStatus STOPPED.
+			err := k8sClient.Create(ctx, rayJob)
+			Expect(err).NotTo(HaveOccurred(), "failed to create test RayJob resource")
+
+			Eventually(
+				getRayJobDeploymentStatus(ctx, rayJob),
+				time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusSuspended))
+			Expect(getRayClusterNameForRayJob(ctx, rayJob)()).To(BeEmpty())
+		})
+
+		It("should fail validation when no rule deletes the RayCluster on STOPPED", func() {
+			rayJob := rayJobTemplate("rayjob-suspend-deletion-rules-no-stopped", namespace)
+			rayJob.Spec.Suspend = true
+			rayJob.Spec.ShutdownAfterJobFinishes = false
+			rayJob.Spec.DeletionStrategy = &rayv1.DeletionStrategy{
+				DeletionRules: deletionRules(rayv1.JobStatusSucceeded, rayv1.JobStatusFailed),
+			}
+
+			err := k8sClient.Create(ctx, rayJob)
+			Expect(err).NotTo(HaveOccurred(), "failed to create test RayJob resource")
+
+			Eventually(
+				getRayJobDeploymentStatus(ctx, rayJob),
+				time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusValidationFailed))
 		})
 	})
 })

@@ -1503,3 +1503,199 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 		})
 	}
 }
+
+// newRayJobWithDeletionRules returns a RayJob in HTTPMode that owns the RayCluster named rayClusterName and
+// has the given deletion rules instead of shutdownAfterJobFinishes.
+func newRayJobWithDeletionRules(rayClusterName string, rules []rayv1.DeletionRule) *rayv1.RayJob {
+	return &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rayjob",
+			Namespace: "default",
+		},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint:       "echo hello",
+			SubmissionMode:   rayv1.HTTPMode,
+			DeletionStrategy: &rayv1.DeletionStrategy{DeletionRules: rules},
+			RayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name:  "ray-head",
+									Image: "rayproject/ray:latest",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Status: rayv1.RayJobStatus{
+			RayClusterName: rayClusterName,
+		},
+	}
+}
+
+// deletionRulesForEveryTerminalState returns, for each of jobStatus SUCCEEDED, FAILED, and STOPPED, and
+// jobDeploymentStatus Failed, a DeleteCluster rule with clusterTTL and a DeleteSelf rule with selfTTL.
+func deletionRulesForEveryTerminalState(clusterTTL, selfTTL int32) []rayv1.DeletionRule {
+	var rules []rayv1.DeletionRule
+	for _, jobStatus := range []rayv1.JobStatus{rayv1.JobStatusSucceeded, rayv1.JobStatusFailed, rayv1.JobStatusStopped} {
+		rules = append(rules,
+			rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: clusterTTL}},
+			rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: selfTTL}},
+		)
+	}
+	return append(rules,
+		rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed), TTLSeconds: clusterTTL}},
+		rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobDeploymentStatus: ptr.To(rayv1.JobDeploymentStatusFailed), TTLSeconds: selfTTL}},
+	)
+}
+
+// A Ray job that is stopped ends in jobStatus STOPPED and jobDeploymentStatus Complete. Deletion rules that
+// match STOPPED must fire then, so that a suspendable RayJob without shutdownAfterJobFinishes releases its RayCluster.
+func TestReconcileRayJobDeletionRulesOnStoppedJob(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, true)
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	tests := []struct {
+		name              string
+		rules             []rayv1.DeletionRule
+		expectClusterGone bool
+		expectRayJobGone  bool
+		expectRequeue     bool
+	}{
+		{
+			name:              "DeleteCluster is overdue and DeleteSelf is pending",
+			rules:             deletionRulesForEveryTerminalState(0, 7*24*3600),
+			expectClusterGone: true,
+			expectRequeue:     true,
+		},
+		{
+			name:             "DeleteSelf is overdue",
+			rules:            deletionRulesForEveryTerminalState(0, 0),
+			expectRayJobGone: true,
+		},
+		{
+			name: "no rule matches STOPPED",
+			rules: []rayv1.DeletionRule{
+				{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusSucceeded)}},
+				{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(rayv1.JobStatusFailed)}},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rayCluster := &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster", Namespace: "default"},
+			}
+			endTime := metav1.NewTime(time.Now().Add(-time.Minute))
+			rayJob := newRayJobWithDeletionRules(rayCluster.Name, tc.rules)
+			rayJob.Status.JobStatus = rayv1.JobStatusStopped
+			rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusComplete
+			rayJob.Status.EndTime = &endTime
+
+			fakeClient := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithObjects(rayJob, rayCluster).
+				WithStatusSubresource(rayJob).
+				Build()
+			reconciler := &RayJobReconciler{
+				Client:   fakeClient,
+				Scheme:   newScheme,
+				Recorder: events.NewFakeRecorder(10),
+			}
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rayJob)}
+
+			result, err := reconciler.Reconcile(ctx, request)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectRequeue, result.RequeueAfter > 0)
+
+			err = fakeClient.Get(ctx, client.ObjectKeyFromObject(rayCluster), &rayv1.RayCluster{})
+			if tc.expectClusterGone {
+				assert.True(t, apierrors.IsNotFound(err), "the RayCluster should be deleted")
+			} else {
+				require.NoError(t, err, "the RayCluster should still exist")
+			}
+
+			err = fakeClient.Get(ctx, request.NamespacedName, &rayv1.RayJob{})
+			if tc.expectRayJobGone {
+				assert.True(t, apierrors.IsNotFound(err), "the RayJob should be deleted")
+			} else {
+				require.NoError(t, err, "the RayJob should still exist")
+			}
+		})
+	}
+}
+
+// Kueue preempts a running RayJob by setting spec.suspend to true. KubeRay then deletes the RayCluster and moves
+// the RayJob to Suspended so that it can be resumed later. Deletion rules, even DeleteSelf with a zero TTL on every
+// terminal state, must not fire on this path: the RayJob must stay resumable.
+func TestReconcileRayJobSuspendDoesNotTriggerDeletionRules(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, true)
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	for _, jobDeploymentStatus := range []rayv1.JobDeploymentStatus{rayv1.JobDeploymentStatusInitializing, rayv1.JobDeploymentStatusRunning} {
+		t.Run(string(jobDeploymentStatus), func(t *testing.T) {
+			rayCluster := &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster", Namespace: "default"},
+			}
+			rayJob := newRayJobWithDeletionRules(rayCluster.Name, deletionRulesForEveryTerminalState(0, 0))
+			rayJob.Spec.Suspend = true
+			rayJob.Status.JobStatus = rayv1.JobStatusRunning
+			rayJob.Status.JobDeploymentStatus = jobDeploymentStatus
+			rayJob.Status.JobId = "test-job-id"
+
+			fakeClient := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithObjects(rayJob, rayCluster).
+				WithStatusSubresource(rayJob).
+				Build()
+			reconciler := &RayJobReconciler{
+				Client:   fakeClient,
+				Scheme:   newScheme,
+				Recorder: events.NewFakeRecorder(100),
+			}
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rayJob)}
+
+			// Running/Initializing -> Suspending. The first Suspending reconciliation issues the RayCluster deletion
+			// and waits, the second one sees the RayCluster gone and moves to Suspended, which is then kept.
+			for _, expectedStatus := range []rayv1.JobDeploymentStatus{
+				rayv1.JobDeploymentStatusSuspending,
+				rayv1.JobDeploymentStatusSuspending,
+				rayv1.JobDeploymentStatusSuspended,
+				rayv1.JobDeploymentStatusSuspended,
+			} {
+				_, err := reconciler.Reconcile(ctx, request)
+				require.NoError(t, err)
+
+				got := &rayv1.RayJob{}
+				require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got), "the RayJob must not be deleted on the suspend path")
+				assert.True(t, got.DeletionTimestamp.IsZero())
+				assert.Equal(t, expectedStatus, got.Status.JobDeploymentStatus)
+			}
+
+			got := &rayv1.RayJob{}
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got))
+			assert.Equal(t, rayv1.JobStatusNew, got.Status.JobStatus)
+			assert.Empty(t, got.Status.RayClusterName)
+			assert.Nil(t, got.Status.EndTime, "a suspended RayJob is not finished")
+			err := fakeClient.Get(ctx, client.ObjectKeyFromObject(rayCluster), &rayv1.RayCluster{})
+			assert.True(t, apierrors.IsNotFound(err), "suspending should delete the RayCluster")
+
+			// Resuming the RayJob moves it back to New.
+			got.Spec.Suspend = false
+			require.NoError(t, fakeClient.Update(ctx, got))
+			_, err = reconciler.Reconcile(ctx, request)
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, got))
+			assert.Equal(t, rayv1.JobDeploymentStatusNew, got.Status.JobDeploymentStatus)
+		})
+	}
+}

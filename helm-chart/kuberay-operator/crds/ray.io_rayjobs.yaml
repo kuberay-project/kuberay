@@ -73,6 +73,7 @@ spec:
                               enum:
                               - SUCCEEDED
                               - FAILED
+                              - STOPPED
                               type: string
                             ttlSeconds:
                               default: 0
