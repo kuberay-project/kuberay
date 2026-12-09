@@ -2248,19 +2248,17 @@ func Test_TerminatedWorkers_NoAutoscaler(t *testing.T) {
 	require.NoError(t, err, "Fail to update Pod status")
 
 	// Reconcile again, and the Failed worker Pod should be deleted even if the goal state of the workerGroup specifies 3 replicas.
-	// The function will return an error to requeue the request after a brief delay. Moreover, if there are unhealthy worker
-	// Pods to be deleted, the controller won't create new worker Pods during the same reconcile loop. As a result, the number of worker
-	// Pods will be (expectedNumWorkerPods - 1) after the reconcile loop.
+	// Replace the terminated Pod in the same reconcile, without treating successful cleanup as an error.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
-	require.Error(t, err)
+	require.NoError(t, err)
 	err = fakeClient.List(ctx, &podList, &client.ListOptions{
 		LabelSelector: workerSelector,
 		Namespace:     namespaceStr,
 	})
 	require.NoError(t, err, "Fail to get Pod list after reconcile")
-	assert.Len(t, podList.Items, expectedNumWorkerPods-1)
+	assert.Len(t, podList.Items, expectedNumWorkerPods)
 
-	// Reconcile again, and the controller will create a new worker Pod to reach the goal state of the workerGroup.
+	// Reconcile again: the replacement already counts towards the desired size, so do not create another Pod.
 	// Note that the status of new worker Pod created by the fake client is empty, so we need to set all worker
 	// Pods to running state manually to avoid the new Pod being deleted in the next `reconcilePods` call.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
@@ -2288,19 +2286,17 @@ func Test_TerminatedWorkers_NoAutoscaler(t *testing.T) {
 	require.NoError(t, err, "Fail to update Pod status")
 
 	// Reconcile again, and the Succeeded worker Pod should be deleted even if the goal state of the workerGroup specifies 3 replicas.
-	// The function will return an error to requeue the request after a brief delay. Moreover, if there are unhealthy worker
-	// Pods to be deleted, the controller won't create new worker Pods during the same reconcile loop. As a result, the number of worker
-	// Pods will be (expectedNumWorkerPods - 1) after the reconcile loop.
+	// Replace the terminated Pod in the same reconcile, without treating successful cleanup as an error.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
-	require.Error(t, err)
+	require.NoError(t, err)
 	err = fakeClient.List(ctx, &podList, &client.ListOptions{
 		LabelSelector: workerSelector,
 		Namespace:     namespaceStr,
 	})
 	require.NoError(t, err, "Fail to get Pod list after reconcile")
-	assert.Len(t, podList.Items, expectedNumWorkerPods-1)
+	assert.Len(t, podList.Items, expectedNumWorkerPods)
 
-	// Reconcile again, and the controller will create a new worker Pod to reach the goal state of the workerGroup.
+	// Reconcile again: the replacement already counts towards the desired size, so do not create another Pod.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
 	require.NoError(t, err)
 	err = fakeClient.List(ctx, &podList, &client.ListOptions{
@@ -5400,4 +5396,103 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 
 	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
 	assert.False(t, fakeScheduler.cleanupCalled, "a running RayCluster must keep its reserved capacity")
+}
+
+// Cleanup must not prevent explicit deletions or replacement capacity in the same reconcile.
+func Test_WorkerCleanupContinuesScaling(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		phase       corev1.PodPhase
+		notFound    bool
+		terminating bool
+		deleteErr   error
+	}{
+		{name: "failed", phase: corev1.PodFailed},
+		{name: "succeeded", phase: corev1.PodSucceeded},
+		{name: "unhealthy already gone", phase: corev1.PodFailed, notFound: true},
+		{name: "explicit deletion already gone", phase: corev1.PodRunning, notFound: true},
+		{name: "terminating", phase: corev1.PodRunning, terminating: true},
+		{name: "forbidden", phase: corev1.PodFailed, deleteErr: k8serrors.NewForbidden(corev1.Resource("pods"), "pod1", errors.New("denied"))},
+		{name: "timeout", phase: corev1.PodFailed, deleteErr: k8serrors.NewTimeoutError("delete timed out", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTest(t)
+			ctx := context.Background()
+			cluster := testRayCluster.DeepCopy()
+			// The unhealthy Pod is also explicitly listed: delete it only once.
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{"pod1", "pod2"}
+			otherGroup := *cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+			otherGroup.GroupName = "other-group"
+			otherGroup.ScaleStrategy.WorkersToDelete = nil
+			cluster.Spec.WorkerGroupSpecs = append(cluster.Spec.WorkerGroupSpecs, otherGroup)
+			head := testPods[0].(*corev1.Pod).DeepCopy()
+			head.Spec.NodeName = "head-node"
+			head.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+			unhealthy := testPods[1].(*corev1.Pod).DeepCopy()
+			unhealthy.Status.Phase = tc.phase
+			if tc.terminating {
+				now := metav1.Now()
+				unhealthy.DeletionTimestamp = &now
+				unhealthy.Finalizers = []string{"test.example/hold-deletion"}
+			}
+			pending := testPods[3].(*corev1.Pod).DeepCopy()
+			pending.Status.Phase = corev1.PodPending
+			deleteCalls := map[string]int{}
+			fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(head, unhealthy, testPods[2].DeepCopyObject(), pending).
+				WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deleteCalls[obj.GetName()]++
+					if obj.GetName() == unhealthy.Name {
+						if tc.deleteErr != nil {
+							return tc.deleteErr
+						}
+						if tc.notFound {
+							// Simulate deletion between List and Delete without a stale object left in storage.
+							if err := c.Delete(ctx, obj, opts...); err != nil {
+								return err
+							}
+							return k8serrors.NewNotFound(corev1.Resource("pods"), obj.GetName())
+						}
+					}
+					return c.Delete(ctx, obj, opts...)
+				}}).Build()
+			r := &RayClusterReconciler{
+				Client: fakeClient, Scheme: scheme.Scheme,
+				Recorder:                   &events.FakeRecorder{},
+				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+			}
+			err := r.reconcilePods(ctx, cluster)
+			if tc.deleteErr != nil {
+				require.ErrorIs(t, err, tc.deleteErr)
+				require.ErrorIs(t, err, utils.ErrFailedDeleteWorkerPod)
+				pods := corev1.PodList{}
+				require.NoError(t, fakeClient.List(ctx, &pods))
+				assert.Len(t, pods.Items, 4, "failed deletion must not create replacement Pods")
+				return
+			}
+			require.NoError(t, err)
+			if tc.terminating {
+				assert.Zero(t, deleteCalls["pod1"])
+			} else {
+				assert.Equal(t, 1, deleteCalls["pod1"])
+			}
+			assert.Equal(t, 1, deleteCalls["pod2"], "explicit deletion must not be starved by cleanup")
+			assert.Zero(t, deleteCalls[pending.Name], "pending capacity must be retained")
+			for pass := 0; pass < 2; pass++ {
+				for _, group := range cluster.Spec.WorkerGroupSpecs {
+					pods := corev1.PodList{}
+					require.NoError(t, fakeClient.List(ctx, &pods, common.RayClusterGroupPodsAssociationOptions(cluster, group.GroupName).ToListOptions()...))
+					active := 0
+					for _, pod := range pods.Items {
+						if pod.DeletionTimestamp.IsZero() {
+							active++
+						}
+					}
+					assert.Equal(t, 3, active, "group %s, pass %d", group.GroupName, pass)
+				}
+				// Repeat after clearing the autoscaler's requests to verify stable capacity.
+				cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+			}
+		})
+	}
 }
