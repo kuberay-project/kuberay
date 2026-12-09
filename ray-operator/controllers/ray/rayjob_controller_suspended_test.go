@@ -312,8 +312,8 @@ var _ = Context("RayJob with suspend operation", func() {
 			var rules []rayv1.DeletionRule
 			for _, jobStatus := range jobStatuses {
 				rules = append(rules,
-					rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus)}},
-					rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: new(jobStatus), TTLSeconds: 604800}},
+					rayv1.DeletionRule{Policy: rayv1.DeleteCluster, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(jobStatus)}},
+					rayv1.DeletionRule{Policy: rayv1.DeleteSelf, Condition: rayv1.DeletionCondition{JobStatus: ptr.To(jobStatus), TTLSeconds: 604800}},
 				)
 			}
 			return append(rules,
