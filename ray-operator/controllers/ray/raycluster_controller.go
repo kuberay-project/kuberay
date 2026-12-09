@@ -1231,7 +1231,8 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 		// Support replica indices for single-host, multi-slice environments.
 		validReplicaIndices := make(map[int]bool)
 		if features.Enabled(features.RayMultiHostIndexing) {
-			for _, pod := range runningPods.Items {
+			// Deletion may still be in progress. Reserve all observed indices for this pass.
+			for _, pod := range workerPods.Items {
 				if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
 					if index, err := strconv.Atoi(indexStr); err == nil {
 						validReplicaIndices[index] = true

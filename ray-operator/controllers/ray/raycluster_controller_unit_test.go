@@ -5485,3 +5485,30 @@ func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 		})
 	}
 }
+
+func Test_WorkerCleanupReservesDeletingReplicaIndex(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+	failed := testPods[1].(*corev1.Pod).DeepCopy()
+	failed.Status.Phase = corev1.PodFailed
+	failed.Finalizers = []string{"test.example/hold-deletion"}
+	failed.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPods[0].DeepCopyObject(), failed).Build()
+	r := &RayClusterReconciler{Client: fakeClient, Recorder: &events.FakeRecorder{}, Scheme: scheme.Scheme, rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient)}
+	require.NoError(t, r.reconcilePods(ctx, cluster))
+	pods := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &pods, common.RayClusterGroupPodsAssociationOptions(cluster, groupNameStr).ToListOptions()...))
+	require.Len(t, pods.Items, 4)
+	indices := map[string]bool{}
+	for _, pod := range pods.Items {
+		index := pod.Labels[utils.RayWorkerReplicaIndexKey]
+		assert.False(t, indices[index], "replica index %s reused while deletion is pending", index)
+		indices[index] = true
+		if pod.Name == failed.Name {
+			assert.False(t, pod.DeletionTimestamp.IsZero())
+		}
+	}
+}
