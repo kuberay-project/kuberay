@@ -213,6 +213,20 @@ func TestFetchCurrentNodeID_NodeRegisteredWithFQDN(t *testing.T) {
 	}
 }
 
+// A head that registered with another Pod's IP is not this Pod, e.g. the previous head after a restart.
+func TestFetchCurrentNodeID_HeadRegisteredWithOtherIP(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"data":{"result":{"result":[{"node_id":"old-head","node_ip":"10.0.0.9","state":"ALIVE","is_head_node":true}]}}}`))
+	}))
+	defer ts.Close()
+
+	t.Setenv("POD_IP", "10.0.0.1")
+	t.Setenv("FQ_RAY_IP", ts.URL)
+
+	_, err := FetchCurrentNodeID(true)
+	require.ErrorContains(t, err, "no ALIVE Ray node found")
+}
+
 func TestGetNodeRayIDWithFQIP_FailsFastOnAuthConfigError(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

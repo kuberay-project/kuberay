@@ -213,9 +213,14 @@ var (
 // isCurrentNode reports whether a Ray node belongs to this Pod. Nodes register with the Pod IP,
 // or with a DNS name under mTLS.
 func isCurrentNode(nodeAddr string, nodeIsHead bool, podIP, hostname string, isHead bool) bool {
+	// Registered with an IP: it must be this Pod's IP.
 	if nodeAddr == podIP {
 		return true
 	}
+	if net.ParseIP(nodeAddr) != nil {
+		return false
+	}
+	// Registered with a DNS name: the head is matched by role, a worker by its hostname.
 	if isHead {
 		return nodeIsHead
 	}
@@ -278,7 +283,7 @@ func FetchCurrentNodeID(isHead bool) (string, error) {
 			return node.NodeID, nil
 		}
 	}
-	return "", fmt.Errorf("no ALIVE Ray node found for Pod IP %s", podIP)
+	return "", fmt.Errorf("no ALIVE Ray node found (Pod IP %s, hostname %s, head=%t)", podIP, hostname, isHead)
 }
 
 func GetNodeRayIDWithFQIP(isHead bool) (string, error) {
@@ -297,7 +302,9 @@ func GetNodeRayIDWithFQIP(isHead bool) (string, error) {
 		lastErr = err
 		time.Sleep(5 * time.Second)
 	}
-	return "", fmt.Errorf("timeout: failed to discover Ray NodeID via HTTP endpoint for Pod IP %s: %w", os.Getenv("POD_IP"), lastErr)
+	hostname, _ := os.Hostname()
+	return "", fmt.Errorf("timeout: failed to discover Ray NodeID via HTTP endpoint (Pod IP %s, hostname %s, head=%t): %w",
+		os.Getenv("POD_IP"), hostname, isHead, lastErr)
 }
 
 // ConvertBase64ToHex converts an ID to hex format.
