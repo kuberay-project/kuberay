@@ -1167,11 +1167,6 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 		deletedWorkers := make(map[string]struct{})
 		deleted := struct{}{}
 		for _, workerPod := range workerPods.Items {
-			// Terminating Pods cannot serve as replacement capacity. Do not delete them again.
-			if !workerPod.DeletionTimestamp.IsZero() {
-				deletedWorkers[workerPod.Name] = deleted
-				continue
-			}
 			shouldDelete, reason := r.shouldDeleteWorkerPod(ctx, workerPod, &worker)
 			logger.Info("reconcilePods", "worker Pod", workerPod.Name, "shouldDelete", shouldDelete, "reason", reason)
 			if shouldDelete {

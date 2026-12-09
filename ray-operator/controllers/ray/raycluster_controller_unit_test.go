@@ -5401,17 +5401,15 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 // Cleanup must not prevent explicit deletions or replacement capacity in the same reconcile.
 func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		phase       corev1.PodPhase
-		notFound    bool
-		terminating bool
-		deleteErr   error
+		name      string
+		phase     corev1.PodPhase
+		notFound  bool
+		deleteErr error
 	}{
 		{name: "failed", phase: corev1.PodFailed},
 		{name: "succeeded", phase: corev1.PodSucceeded},
 		{name: "unhealthy already gone", phase: corev1.PodFailed, notFound: true},
 		{name: "explicit deletion already gone", phase: corev1.PodRunning, notFound: true},
-		{name: "terminating", phase: corev1.PodRunning, terminating: true},
 		{name: "forbidden", phase: corev1.PodFailed, deleteErr: k8serrors.NewForbidden(corev1.Resource("pods"), "pod1", errors.New("denied"))},
 		{name: "timeout", phase: corev1.PodFailed, deleteErr: k8serrors.NewTimeoutError("delete timed out", 1)},
 	} {
@@ -5430,11 +5428,6 @@ func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 			head.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
 			unhealthy := testPods[1].(*corev1.Pod).DeepCopy()
 			unhealthy.Status.Phase = tc.phase
-			if tc.terminating {
-				now := metav1.Now()
-				unhealthy.DeletionTimestamp = &now
-				unhealthy.Finalizers = []string{"test.example/hold-deletion"}
-			}
 			pending := testPods[3].(*corev1.Pod).DeepCopy()
 			pending.Status.Phase = corev1.PodPending
 			deleteCalls := map[string]int{}
@@ -5470,11 +5463,7 @@ func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			if tc.terminating {
-				assert.Zero(t, deleteCalls["pod1"])
-			} else {
-				assert.Equal(t, 1, deleteCalls["pod1"])
-			}
+			assert.Equal(t, 1, deleteCalls["pod1"])
 			assert.Equal(t, 1, deleteCalls["pod2"], "explicit deletion must not be starved by cleanup")
 			assert.Zero(t, deleteCalls[pending.Name], "pending capacity must be retained")
 			for pass := 0; pass < 2; pass++ {
