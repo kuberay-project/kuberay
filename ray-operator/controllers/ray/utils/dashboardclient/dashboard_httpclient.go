@@ -195,13 +195,10 @@ func (r *RayDashboardClient) IsNodeAlive(ctx context.Context, nodeID string) (bo
 	if err = json.Unmarshal(body, &nodes); err != nil {
 		return false, fmt.Errorf("IsNodeAlive fail: %s", string(body))
 	}
-	if !nodes.Result || nodes.Data.Result == nil || nodes.Data.Result.Result == nil {
-		return false, fmt.Errorf("State API returned no node-list result: %s", nodes.Msg)
+	if nodes.Data.Result.Nodes == nil {
+		return false, fmt.Errorf("State API returned no node-list result: %s", string(body))
 	}
-	if nodes.Data.Result.PartialFailureWarning != "" {
-		return false, fmt.Errorf("State API returned partial node data: %s", nodes.Data.Result.PartialFailureWarning)
-	}
-	for _, node := range nodes.Data.Result.Result {
+	for _, node := range nodes.Data.Result.Nodes {
 		if node.NodeID != nodeID {
 			return false, fmt.Errorf("State API returned node %q for requested node %q", node.NodeID, nodeID)
 		}
@@ -213,9 +210,6 @@ func (r *RayDashboardClient) IsNodeAlive(ctx context.Context, nodeID string) (bo
 		default:
 			return false, fmt.Errorf("State API returned unknown node state %q", node.State)
 		}
-	}
-	if nodes.Data.Result.NumFiltered > len(nodes.Data.Result.Result) {
-		return false, fmt.Errorf("State API node-list result was truncated")
 	}
 	return false, nil
 }

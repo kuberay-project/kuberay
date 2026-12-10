@@ -50,15 +50,11 @@ type RayJobLogsResponse struct {
 
 // RayNodesResponse contains the State API's filtered node-list result.
 type RayNodesResponse struct {
-	Msg  string `json:"msg"`
 	Data struct {
-		Result *struct {
-			PartialFailureWarning string         `json:"partial_failure_warning"`
-			Result                []RayNodeState `json:"result"`
-			NumFiltered           int            `json:"num_filtered"`
+		Result struct {
+			Nodes []RayNodeState `json:"result"`
 		} `json:"result"`
 	} `json:"data"`
-	Result bool `json:"result"`
 }
 
 // https://github.com/ray-project/ray/blob/237c2455ebb1ea15a32dd9e1fdeb2d617badc37f/python/ray/util/state/common.py#L557-L571
