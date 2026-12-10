@@ -9,9 +9,8 @@ Triagers help manage issues and PRs by assigning them to the appropriate people 
 
 | Name | GitHub ID | Company/Organization |
 | ---- | --------- | -------------------- |
-| Cheyu Wu | [CheyuWu](https://github.com/CheyuWu) | Synology |
-| Nary Yeh | [machichima](https://github.com/machichima) | Anyscale |
-| fscnick | [fscnick](https://github.com/fscnick) | N/A |
+| Justin Yeh | [justinyeh1995](https://github.com/justinyeh1995) | N/A |
+| Jie-Kai Chang | [400Ping](https://github.com/400Ping) | N/A |
 
 ## Reviewers
 
@@ -21,9 +20,11 @@ Reviewers can approve PRs.
 | ---- | --------- | -------------------- |
 | David Xia | [davidxia](https://github.com/davidxia) | Modal Labs |
 | You-Cheng Lin | [owenowenisme](https://github.com/owenowenisme) | Anyscale |
-| Jun-Hao Wan | [win5923](https://github.com/win5923) | Anyscale |
 | Troy Chiu | [troychiu](https://github.com/troychiu) | Google |
 | Ryan O'Leary | [ryanaoleary](https://github.com/ryanaoleary) | Google |
+| Cheyu Wu | [CheyuWu](https://github.com/CheyuWu) | Synology |
+| fscnick | [fscnick](https://github.com/fscnick) | N/A |
+| Han-Ju Chen | [future-outlier](https://github.com/future-outlier) | N/A |
 
 ## Committers
 
@@ -35,6 +36,8 @@ KubeRay committers are the project maintainers. They have merge access and are r
 | Andrew Sy Kim | [andrewsykim](https://github.com/andrewsykim) | Google |
 | Jui-An Huang | [rueian](https://github.com/rueian) | Anyscale |
 | Chi-Sheng Liu | [MortalHappiness](https://github.com/MortalHappiness) | Anyscale |
+| Nary Yeh | [machichima](https://github.com/machichima) | Anyscale |
+| Jun-Hao Wan | [win5923](https://github.com/win5923) | Anyscale |
 
 ## Technical Steering Committee
 
