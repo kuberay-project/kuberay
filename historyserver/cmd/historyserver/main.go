@@ -26,6 +26,7 @@ func main() {
 	useKubernetesProxy := false
 	useAuthTokenMode := false
 	enableLiveClusters := false
+	liveProxyTimeout := historyserver.DefaultLiveProxyTimeout
 	qps := historyserver.DefaultKubeAPIQPS
 	burst := historyserver.DefaultKubeAPIBurst
 	sessionProcessTimeout := historyserver.DefaultSessionProcessTimeout
@@ -40,6 +41,7 @@ func main() {
 	flag.BoolVar(&useKubernetesProxy, "use-kubernetes-proxy", false, "Use local kubeconfig instead of in-cluster config")
 	flag.BoolVar(&useAuthTokenMode, "use-auth-token-mode", false, "Enable Ray dashboard token authentication mode (requires x-ray-authorization header)")
 	flag.BoolVar(&enableLiveClusters, "enable-live-clusters", false, "Proxy requests for running RayClusters to their live dashboard. When disabled, running RayClusters are served from storage like dead ones.")
+	flag.DurationVar(&liveProxyTimeout, "live-proxy-timeout", historyserver.DefaultLiveProxyTimeout, "Timeout duration for proxying requests to a live RayCluster dashboard (used when --enable-live-clusters=true).")
 	flag.Float64Var(&qps, "kube-api-qps", historyserver.DefaultKubeAPIQPS, "The QPS value for the client communicating with the Kubernetes API server.")
 	flag.IntVar(&burst, "kube-api-burst", historyserver.DefaultKubeAPIBurst, "The maximum burst for throttling requests from this client to the Kubernetes API server.")
 	flag.DurationVar(&sessionProcessTimeout, "session-process-timeout", historyserver.DefaultSessionProcessTimeout, "Timeout duration for processing and loading a single Ray cluster session.")
@@ -76,10 +78,16 @@ func main() {
 	if sessionCacheTTL < 0 {
 		logrus.Fatalf("--session-cache-ttl must be >= 0, got %s", sessionCacheTTL)
 	}
-	// Auth-token mode only affects proxied live-cluster requests. Warn rather than failing so that
-	// deployments upgrading across the default flip do not CrashLoopBackOff.
+	if liveProxyTimeout <= 0 {
+		logrus.Fatalf("--live-proxy-timeout must be > 0, got %s", liveProxyTimeout)
+	}
+	// Auth-token mode and live-proxy timeout only affect proxied live-cluster requests. Warn rather
+	// than failing so that deployments upgrading across the default flip do not CrashLoopBackOff.
 	if useAuthTokenMode && !enableLiveClusters {
 		logrus.Warnf("--use-auth-token-mode has no effect while --enable-live-clusters=false")
+	}
+	if liveProxyTimeout != historyserver.DefaultLiveProxyTimeout && !enableLiveClusters {
+		logrus.Warnf("--live-proxy-timeout has no effect while --enable-live-clusters=false")
 	}
 
 	cliMgr, err := historyserver.NewClientManager(historyserver.ClientManagerConfig{
@@ -139,7 +147,7 @@ func main() {
 		close(stop)
 	}()
 
-	handler, err := historyserver.NewServerHandler(&globalConfig, dashboardDir, reader, cliMgr, sessionLoader, useKubernetesProxy, useAuthTokenMode, enableLiveClusters)
+	handler, err := historyserver.NewServerHandler(&globalConfig, dashboardDir, reader, cliMgr, sessionLoader, useKubernetesProxy, useAuthTokenMode, enableLiveClusters, liveProxyTimeout)
 	if err != nil {
 		logrus.Fatalf("Failed to create server handler: %v", err)
 	}
