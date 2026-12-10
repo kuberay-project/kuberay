@@ -83,7 +83,7 @@ The [`bump-helm-charts`](../../.agents/skills/bump-helm-charts/SKILL.md) agent s
 Run it with a coding agent (for example, `/bump-helm-charts 1.4.0` in Claude Code), or make the edits it lists by hand.
 
 Open a PR to the release branch with these changes.
-Refer to a previous version bump PR for guidance, like [PR #5318](https://github.com/ray-project/kuberay/pull/5318/files).
+Refer to a previous version bump PR for guidance, like [PR #5318](https://github.com/kuberay-project/kuberay/pull/5318/files).
 
 ---
 
