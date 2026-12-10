@@ -47,6 +47,10 @@ func TestHistoryServer(t *testing.T) {
 			testFunc: testLivePrometheusHealth,
 		},
 		{
+			name:     "Archived RayJob: monitoring health and retained Ray metrics",
+			testFunc: testArchivedMetrics,
+		},
+		{
 			name:     "/v0/logs/file endpoint (live cluster)",
 			testFunc: testLogFileEndpointLiveCluster,
 		},
