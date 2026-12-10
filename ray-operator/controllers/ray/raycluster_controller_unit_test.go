@@ -5399,7 +5399,8 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 	assert.False(t, fakeScheduler.cleanupCalled, "a running RayCluster must keep its reserved capacity")
 }
 
-// Cleanup must not prevent explicit deletions or replacement capacity in the same reconcile.
+// Cleanup processes explicit deletions and scales other groups in the same reconcile.
+// Pods whose deletion is still in progress retain their capacity slots.
 func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
