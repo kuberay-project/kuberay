@@ -9,8 +9,8 @@ Triagers help manage issues and PRs by assigning them to the appropriate people 
 
 | Name | GitHub ID | Company/Organization |
 | ---- | --------- | -------------------- |
-| Justin Yeh | [justinyeh1995](https://github.com/justinyeh1995) | N/A |
 | Jie-Kai Chang | [400Ping](https://github.com/400Ping) | N/A |
+| Justin Yeh | [justinyeh1995](https://github.com/justinyeh1995) | N/A |
 
 ## Reviewers
 
