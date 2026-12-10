@@ -59,13 +59,14 @@ make -C helm-chart helm-docs
 1. `git diff --stat` lists only the files in the table and the 3 `helm-chart/*/README.md`, and each changed spot
    uses the format from the table.
 2. This prints the spots that don't hold the new version yet, so it should print only `security.proxy.tag`, still
-   `nightly`. Put the new version, without the `v`, in place of `1\.8\.0-rc\.0`.
+   `nightly`. Put the new version, without the `v`, in place of each `1\.8\.0-rc\.0`.
 
    ```bash
-   git grep -nE -e '^version:|^ +tag:|newTag:|KUBERAY_VERSION =|--version [0-9]|targetRevision:|operator v[0-9]|kuberay-apiserver-[0-9]' -- \
+   git grep -nE -e '^version:|^ +tag:|newTag:|KUBERAY_VERSION =|--version v?[0-9]|targetRevision:|operator v?[0-9]|kuberay-apiserver-v?[0-9]' -- \
      'helm-chart/*/Chart.yaml' helm-chart/kuberay-operator/values.yaml helm-chart/kuberay-apiserver/values.yaml \
      'helm-chart/*/README.md*' 'ray-operator/config/default*/kustomization.yaml' \
-     ray-operator/controllers/ray/utils/constant.go | grep -vE '1\.8\.0-rc\.0([" .]|$)'
+     ray-operator/controllers/ray/utils/constant.go | \
+     grep -vE '((version:|--version) |kuberay-apiserver-)1\.8\.0-rc\.0( |$)|((tag|newTag|targetRevision): |KUBERAY_VERSION = "|operator )v1\.8\.0-rc\.0([" .]|$)'
    ```
 
 Show the user the check output and the diff. Don't commit, push or open a PR.
