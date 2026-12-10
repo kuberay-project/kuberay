@@ -239,13 +239,7 @@ func calculateSubGroupPolicy(ownerLabels map[string]string, rayClusterSpec *rayv
 		return nil, nil
 	}
 
-	// Groups without the network topology label inherit the top-level network topology.
-	ownerNetworkTopology, err := parseNetworkTopology(ownerLabels)
-	if err != nil {
-		return nil, err
-	}
-
-	headPolicy, err := newSubGroupPolicy(utils.RayNodeHeadGroupLabelValue, 1, 1, utils.RayNodeGroupLabelKey, rayClusterSpec.HeadGroupSpec.Template.Labels, ownerNetworkTopology)
+	headPolicy, err := newSubGroupPolicy(utils.RayNodeHeadGroupLabelValue, 1, 1, utils.RayNodeGroupLabelKey, rayClusterSpec.HeadGroupSpec.Template.Labels, ownerLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +271,7 @@ func calculateSubGroupPolicy(ownerLabels map[string]string, rayClusterSpec *rayv
 			matchLabelKey = utils.RayWorkerReplicaNameKey
 		}
 
-		workerPolicy, err := newSubGroupPolicy(workerGroupSpec.GroupName, numOfHosts, minSubGroups, matchLabelKey, workerGroupSpec.Template.Labels, ownerNetworkTopology)
+		workerPolicy, err := newSubGroupPolicy(workerGroupSpec.GroupName, numOfHosts, minSubGroups, matchLabelKey, workerGroupSpec.Template.Labels, ownerLabels)
 		if err != nil {
 			return nil, err
 		}
@@ -289,14 +283,18 @@ func calculateSubGroupPolicy(ownerLabels map[string]string, rayClusterSpec *rayv
 
 // newSubGroupPolicy selects the Pods of a Ray group and splits them into subgroups by matchLabelKey.
 // The network topology from the group's Pod labels applies to each of those subgroups.
-// Without the network topology mode label, the subgroups inherit ownerNetworkTopology.
-func newSubGroupPolicy(groupName string, subGroupSize, minSubGroups int32, matchLabelKey string, podLabels map[string]string, ownerNetworkTopology *volcanoschedulingv1beta1.NetworkTopologySpec) (volcanoschedulingv1beta1.SubGroupPolicySpec, error) {
+// Without the network topology mode label, the subgroups inherit the top-level network topology from ownerLabels.
+func newSubGroupPolicy(groupName string, subGroupSize, minSubGroups int32, matchLabelKey string, podLabels, ownerLabels map[string]string) (volcanoschedulingv1beta1.SubGroupPolicySpec, error) {
+	ownerNetworkTopology, err := parseNetworkTopology(ownerLabels)
+	if err != nil {
+		return volcanoschedulingv1beta1.SubGroupPolicySpec{}, err
+	}
 	networkTopology, err := parseNetworkTopology(podLabels)
 	if err != nil {
 		return volcanoschedulingv1beta1.SubGroupPolicySpec{}, fmt.Errorf("group %s: %w", groupName, err)
 	}
 	if networkTopology == nil {
-		networkTopology = ownerNetworkTopology.DeepCopy()
+		networkTopology = ownerNetworkTopology
 	}
 
 	return volcanoschedulingv1beta1.SubGroupPolicySpec{
