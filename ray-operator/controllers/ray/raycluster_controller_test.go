@@ -1326,9 +1326,13 @@ var _ = Context("Inside the default namespace", func() {
 			Expect(headPods.Items).Should(HaveLen(1), "headPods: %v", headPods.Items)
 			headPod = headPods.Items[0]
 
-			By("Check RayCluster conditions empty initially")
-			// Initially, neither head Pod nor worker Pod are ready. The RayClusterProvisioned condition should not be present.
-			Expect(testRayCluster.Status.Conditions).To(BeEmpty())
+			By("Check RayCluster HeadPodReady and RayClusterProvisioned conditions are false initially")
+			// Neither the head Pod nor the worker Pod is ready yet, so both conditions should be present and set to False.
+			Eventually(func(g Gomega) {
+				g.Expect(getResourceFunc(ctx, client.ObjectKey{Name: rayCluster.Name, Namespace: namespace}, rayCluster)()).To(Succeed())
+				g.Expect(meta.IsStatusConditionFalse(rayCluster.Status.Conditions, string(rayv1.HeadPodReady))).To(BeTrue(), "HeadPodReady condition should be False")
+				g.Expect(meta.IsStatusConditionFalse(rayCluster.Status.Conditions, string(rayv1.RayClusterProvisioned))).To(BeTrue(), "RayClusterProvisioned condition should be False")
+			}, time.Second*3, time.Millisecond*500).Should(Succeed())
 
 			By("Update the head pod to Running and Ready")
 			headPod.Status.Phase = corev1.PodRunning
