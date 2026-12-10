@@ -1,7 +1,7 @@
 ---
 name: bump-helm-charts
 description: Bump the KubeRay version references on a release branch before tagging. Use when asked to bump the KubeRay version for a release or release candidate, for example 1.8.0 or 1.8.0-rc.0.
-argument-hint: [version]
+argument-hint: "[version]"
 ---
 
 # Bump the KubeRay version
