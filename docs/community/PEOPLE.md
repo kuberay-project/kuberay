@@ -36,8 +36,8 @@ KubeRay committers are the project maintainers. They have merge access and are r
 | Andrew Sy Kim | [andrewsykim](https://github.com/andrewsykim) | Google |
 | Jui-An Huang | [rueian](https://github.com/rueian) | Anyscale |
 | Chi-Sheng Liu | [MortalHappiness](https://github.com/MortalHappiness) | Anyscale |
-| Nary Yeh | [machichima](https://github.com/machichima) | Anyscale |
 | Jun-Hao Wan | [win5923](https://github.com/win5923) | Anyscale |
+| Nary Yeh | [machichima](https://github.com/machichima) | Anyscale |
 
 ## Technical Steering Committee
 
