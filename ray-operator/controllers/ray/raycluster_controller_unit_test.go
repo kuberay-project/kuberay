@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"reflect"
@@ -2248,7 +2249,7 @@ func Test_TerminatedWorkers_NoAutoscaler(t *testing.T) {
 	require.NoError(t, err, "Fail to update Pod status")
 
 	// Reconcile again, and the Failed worker Pod should be deleted even if the goal state of the workerGroup specifies 3 replicas.
-	// Replace the terminated Pod in the same reconcile, without treating successful cleanup as an error.
+	// Successful deletion reserves its slot for this pass, without returning an error.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
 	require.NoError(t, err)
 	err = fakeClient.List(ctx, &podList, &client.ListOptions{
@@ -2256,9 +2257,9 @@ func Test_TerminatedWorkers_NoAutoscaler(t *testing.T) {
 		Namespace:     namespaceStr,
 	})
 	require.NoError(t, err, "Fail to get Pod list after reconcile")
-	assert.Len(t, podList.Items, expectedNumWorkerPods)
+	assert.Len(t, podList.Items, expectedNumWorkerPods-1)
 
-	// Reconcile again: the replacement already counts towards the desired size, so do not create another Pod.
+	// Reconcile again after the cache observes deletion to replace the terminated Pod.
 	// Note that the status of new worker Pod created by the fake client is empty, so we need to set all worker
 	// Pods to running state manually to avoid the new Pod being deleted in the next `reconcilePods` call.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
@@ -2286,7 +2287,7 @@ func Test_TerminatedWorkers_NoAutoscaler(t *testing.T) {
 	require.NoError(t, err, "Fail to update Pod status")
 
 	// Reconcile again, and the Succeeded worker Pod should be deleted even if the goal state of the workerGroup specifies 3 replicas.
-	// Replace the terminated Pod in the same reconcile, without treating successful cleanup as an error.
+	// Successful deletion reserves its slot for this pass, without returning an error.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
 	require.NoError(t, err)
 	err = fakeClient.List(ctx, &podList, &client.ListOptions{
@@ -2294,9 +2295,9 @@ func Test_TerminatedWorkers_NoAutoscaler(t *testing.T) {
 		Namespace:     namespaceStr,
 	})
 	require.NoError(t, err, "Fail to get Pod list after reconcile")
-	assert.Len(t, podList.Items, expectedNumWorkerPods)
+	assert.Len(t, podList.Items, expectedNumWorkerPods-1)
 
-	// Reconcile again: the replacement already counts towards the desired size, so do not create another Pod.
+	// Reconcile again after the cache observes deletion to replace the terminated Pod.
 	err = testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
 	require.NoError(t, err)
 	err = fakeClient.List(ctx, &podList, &client.ListOptions{
@@ -5466,6 +5467,11 @@ func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 			assert.Equal(t, 1, deleteCalls["pod1"])
 			assert.Equal(t, 1, deleteCalls["pod2"], "explicit deletion must not be starved by cleanup")
 			assert.Zero(t, deleteCalls[pending.Name], "pending capacity must be retained")
+			otherPods := corev1.PodList{}
+			require.NoError(t, fakeClient.List(ctx, &otherPods, common.RayClusterGroupPodsAssociationOptions(cluster, otherGroup.GroupName).ToListOptions()...))
+			assert.Len(t, otherPods.Items, 3, "other groups must scale in the cleanup pass")
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			require.NoError(t, r.reconcilePods(ctx, cluster))
 			for pass := 0; pass < 2; pass++ {
 				for _, group := range cluster.Spec.WorkerGroupSpecs {
 					pods := corev1.PodList{}
@@ -5486,29 +5492,288 @@ func Test_WorkerCleanupContinuesScaling(t *testing.T) {
 	}
 }
 
-func Test_WorkerCleanupReservesDeletingReplicaIndex(t *testing.T) {
+func Test_WorkerCleanupReusesReplicaIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		phase    corev1.PodPhase
+		explicit bool
+		notFound bool
+	}{
+		{name: "failed", phase: corev1.PodFailed},
+		{name: "succeeded", phase: corev1.PodSucceeded},
+		{name: "explicit", phase: corev1.PodRunning, explicit: true},
+		{name: "unhealthy NotFound", phase: corev1.PodFailed, notFound: true},
+		{name: "explicit NotFound", phase: corev1.PodRunning, explicit: true, notFound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTest(t)
+			features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+			ctx := context.Background()
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			objects := []runtime.Object{testPods[0].DeepCopyObject()}
+			for i := range 3 {
+				pod := testPods[i+1].(*corev1.Pod).DeepCopy()
+				pod.Status.Phase = corev1.PodRunning
+				pod.Labels[utils.RayWorkerReplicaIndexKey] = strconv.Itoa(i)
+				objects = append(objects, pod)
+			}
+			old := objects[1].(*corev1.Pod)
+			old.Status.Phase = tc.phase
+			if tc.explicit {
+				cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{old.Name}
+			}
+			fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					err := c.Delete(ctx, obj, opts...)
+					if err == nil && obj.GetName() == old.Name && tc.notFound {
+						return k8serrors.NewNotFound(corev1.Resource("pods"), obj.GetName())
+					}
+					return err
+				},
+			}).Build()
+			r := &RayClusterReconciler{Client: fakeClient, Recorder: &events.FakeRecorder{}, Scheme: scheme.Scheme, rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient)}
+			for pass := range 3 {
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+				pods := corev1.PodList{}
+				require.NoError(t, fakeClient.List(ctx, &pods, common.RayClusterGroupPodsAssociationOptions(cluster, groupNameStr).ToListOptions()...))
+				assert.LessOrEqual(t, len(pods.Items), 3)
+				if pass > 0 || tc.notFound {
+					assert.Len(t, pods.Items, 3)
+				}
+				indices := map[int]bool{}
+				for _, pod := range pods.Items {
+					index, err := strconv.Atoi(pod.Labels[utils.RayWorkerReplicaIndexKey])
+					require.NoError(t, err)
+					assert.GreaterOrEqual(t, index, 0)
+					assert.Less(t, index, 3)
+					assert.False(t, indices[index], "duplicate index %d", index)
+					indices[index] = true
+				}
+				cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			}
+		})
+	}
+}
+
+func Test_WorkerCleanupReservesTerminatingCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		explicit           bool
+		alreadyTerminating bool
+		runningTerminated  bool
+	}{
+		{name: "failed"},
+		{name: "running with terminated Ray container", runningTerminated: true},
+		{name: "explicit", explicit: true},
+		{name: "already terminating", alreadyTerminating: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTest(t)
+			features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+			ctx := context.Background()
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.EnableInTreeAutoscaling = nil
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			cluster.Spec.WorkerGroupSpecs[0].MaxReplicas = ptr.To[int32](5)
+			objects := []runtime.Object{testPods[0].DeepCopyObject()}
+			for i := range 3 {
+				pod := testPods[i+1].(*corev1.Pod).DeepCopy()
+				pod.Status.Phase = corev1.PodRunning
+				pod.Labels[utils.RayWorkerReplicaIndexKey] = strconv.Itoa(i)
+				objects = append(objects, pod)
+			}
+			old := objects[1].(*corev1.Pod)
+			old.Finalizers = []string{"test.example/hold-deletion"}
+			old.Status.Phase = corev1.PodFailed
+			if tc.explicit || tc.alreadyTerminating || tc.runningTerminated {
+				old.Status.Phase = corev1.PodRunning
+			}
+			if tc.explicit {
+				cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{old.Name}
+			}
+			if tc.alreadyTerminating {
+				now := metav1.Now()
+				old.DeletionTimestamp = &now
+			}
+			if tc.runningTerminated {
+				old.Spec.RestartPolicy = corev1.RestartPolicyNever
+				old.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: old.Spec.Containers[0].Name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}}}
+			}
+			deleteCalls := 0
+			fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deleteCalls++
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &RayClusterReconciler{Client: fakeClient, Recorder: &events.FakeRecorder{}, Scheme: scheme.Scheme, rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient)}
+			pods := corev1.PodList{}
+			filters := common.RayClusterGroupPodsAssociationOptions(cluster, groupNameStr).ToListOptions()
+			for range 2 {
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+				require.NoError(t, fakeClient.List(ctx, &pods, filters...))
+				assert.Len(t, pods.Items, 3, "deletion must not cause replacement surge")
+			}
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](5)
+			require.NoError(t, r.reconcilePods(ctx, cluster))
+			require.NoError(t, fakeClient.List(ctx, &pods, filters...))
+			assert.Len(t, pods.Items, 5, "the same group must scale while one Pod is terminating")
+			indices := map[string]bool{}
+			for _, pod := range pods.Items {
+				index := pod.Labels[utils.RayWorkerReplicaIndexKey]
+				assert.False(t, indices[index])
+				indices[index] = true
+			}
+			assert.Len(t, indices, 5)
+
+			cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](4)
+			require.NoError(t, r.reconcilePods(ctx, cluster))
+			require.NoError(t, fakeClient.List(ctx, &pods, filters...))
+			assert.Len(t, pods.Items, 5, "four active Pods already meet the reduced target")
+			if tc.alreadyTerminating {
+				assert.Zero(t, deleteCalls)
+			} else {
+				assert.Equal(t, 1, deleteCalls, "no repeated deletion or healthy-worker deletion")
+			}
+
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(old), old))
+			old.Finalizers = nil
+			require.NoError(t, fakeClient.Update(ctx, old))
+			cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](5)
+			require.NoError(t, r.reconcilePods(ctx, cluster))
+			require.NoError(t, fakeClient.List(ctx, &pods, filters...))
+			require.Len(t, pods.Items, 5)
+			for _, pod := range pods.Items {
+				assert.True(t, pod.DeletionTimestamp.IsZero())
+			}
+		})
+	}
+}
+
+func Test_WorkerCleanupNotFoundWaitsForStaleCache(t *testing.T) {
+	for _, tc := range []struct {
+		deletion    string
+		createFails bool
+	}{
+		{deletion: "unhealthy"},
+		{deletion: "explicit"},
+		{deletion: "random"},
+		{deletion: "unhealthy", createFails: true},
+	} {
+		t.Run(fmt.Sprintf("%s/createFails=%t", tc.deletion, tc.createFails), func(t *testing.T) {
+			setupTest(t)
+			ctx := context.Background()
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.EnableInTreeAutoscaling = nil
+			desired := 2
+			if tc.createFails {
+				desired = 3
+			}
+			cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To(int32(desired))
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			otherGroup := *cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+			otherGroup.GroupName = "other-group"
+			cluster.Spec.WorkerGroupSpecs = append(cluster.Spec.WorkerGroupSpecs, otherGroup)
+			objects := []runtime.Object{testPods[0].DeepCopyObject()}
+			for i := range 3 {
+				pod := testPods[i+1].(*corev1.Pod).DeepCopy()
+				pod.Status.Phase = corev1.PodRunning
+				objects = append(objects, pod)
+			}
+			ghost := objects[1].(*corev1.Pod)
+			if tc.deletion == "unhealthy" {
+				ghost.Status.Phase = corev1.PodFailed
+			}
+			if tc.deletion == "explicit" {
+				cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{ghost.Name}
+			}
+			cacheClient := clientFake.NewClientBuilder().WithRuntimeObjects(objects...).Build()
+			deleteCalls := 0
+			createCalls := 0
+			createErr := k8serrors.NewTimeoutError("create timed out", 1)
+			staleClient := interceptor.NewClient(cacheClient, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if obj.GetLabels()[utils.RayNodeGroupLabelKey] == groupNameStr {
+						createCalls++
+						if tc.createFails && createCalls == 1 {
+							return createErr
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+				Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+					deleteCalls++
+					assert.Equal(t, ghost.Name, obj.GetName())
+					// API server has removed this Pod, but List/Get still see its old cached object.
+					return k8serrors.NewNotFound(corev1.Resource("pods"), obj.GetName())
+				},
+			})
+			r := &RayClusterReconciler{Client: staleClient, Recorder: &events.FakeRecorder{}, Scheme: scheme.Scheme, rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(staleClient)}
+			err := r.reconcilePods(ctx, cluster)
+			if tc.createFails {
+				require.ErrorIs(t, err, createErr)
+			} else {
+				require.NoError(t, err)
+			}
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+			assert.False(t, r.rayClusterScaleExpectation.IsSatisfied(ctx, cluster.Namespace, cluster.Name, groupNameStr))
+			for range 2 {
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+			}
+			assert.Equal(t, 1, deleteCalls, "stale cache must not trigger repeated deletion or random downscale")
+			otherPods := corev1.PodList{}
+			require.NoError(t, cacheClient.List(ctx, &otherPods, common.RayClusterGroupPodsAssociationOptions(cluster, otherGroup.GroupName).ToListOptions()...))
+			assert.Len(t, otherPods.Items, desired, "another group must continue while this group's cache is stale")
+
+			require.NoError(t, cacheClient.Delete(ctx, ghost))
+			require.NoError(t, r.reconcilePods(ctx, cluster))
+			assert.Equal(t, 1, deleteCalls)
+			pods := corev1.PodList{}
+			require.NoError(t, cacheClient.List(ctx, &pods, common.RayClusterGroupPodsAssociationOptions(cluster, groupNameStr).ToListOptions()...))
+			assert.Len(t, pods.Items, desired)
+		})
+	}
+}
+
+func Test_WorkerCleanupRetriesPartialDeletionFailure(t *testing.T) {
 	setupTest(t)
-	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
 	ctx := context.Background()
 	cluster := testRayCluster.DeepCopy()
 	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
-	failed := testPods[1].(*corev1.Pod).DeepCopy()
-	failed.Status.Phase = corev1.PodFailed
-	failed.Finalizers = []string{"test.example/hold-deletion"}
-	failed.Labels[utils.RayWorkerReplicaIndexKey] = "0"
-	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPods[0].DeepCopyObject(), failed).Build()
+	first := testPods[1].(*corev1.Pod).DeepCopy()
+	first.Status.Phase = corev1.PodFailed
+	first.Finalizers = []string{"test.example/hold-deletion"}
+	second := testPods[2].(*corev1.Pod).DeepCopy()
+	second.Status.Phase = corev1.PodFailed
+	pending := testPods[3].(*corev1.Pod).DeepCopy()
+	pending.Status.Phase = corev1.PodPending
+	deleteErr := k8serrors.NewTimeoutError("delete timed out", 1)
+	deleteCalls := map[string]int{}
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPods[0].DeepCopyObject(), first, second, pending).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deleteCalls[obj.GetName()]++
+				if obj.GetName() == second.Name && deleteCalls[obj.GetName()] == 1 {
+					return deleteErr
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
 	r := &RayClusterReconciler{Client: fakeClient, Recorder: &events.FakeRecorder{}, Scheme: scheme.Scheme, rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient)}
-	require.NoError(t, r.reconcilePods(ctx, cluster))
+	require.ErrorIs(t, r.reconcilePods(ctx, cluster), deleteErr)
 	pods := corev1.PodList{}
-	require.NoError(t, fakeClient.List(ctx, &pods, common.RayClusterGroupPodsAssociationOptions(cluster, groupNameStr).ToListOptions()...))
-	require.Len(t, pods.Items, 4)
-	indices := map[string]bool{}
-	for _, pod := range pods.Items {
-		index := pod.Labels[utils.RayWorkerReplicaIndexKey]
-		assert.False(t, indices[index], "replica index %s reused while deletion is pending", index)
-		indices[index] = true
-		if pod.Name == failed.Name {
-			assert.False(t, pod.DeletionTimestamp.IsZero())
-		}
+	filters := common.RayClusterGroupPodsAssociationOptions(cluster, groupNameStr).ToListOptions()
+	require.NoError(t, fakeClient.List(ctx, &pods, filters...))
+	assert.Len(t, pods.Items, 3)
+	for range 3 {
+		require.NoError(t, r.reconcilePods(ctx, cluster))
+		require.NoError(t, fakeClient.List(ctx, &pods, filters...))
+		assert.LessOrEqual(t, len(pods.Items), 3)
 	}
+	assert.Len(t, pods.Items, 3)
+	assert.Equal(t, 1, deleteCalls[first.Name], "the first Pod must not be deleted again during retry")
+	assert.Equal(t, 2, deleteCalls[second.Name])
+	assert.Zero(t, deleteCalls[pending.Name])
 }
