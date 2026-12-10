@@ -1,0 +1,43 @@
+# Managing KubeRay Role Appointments
+
+This guide is for TSC members, GitHub team maintainers, and repository admins who grant access after an appointment.
+Contributor expectations and role responsibilities are described in the [Community Guidelines](community.md).
+
+After an appointment is approved under [GOVERNANCE.md](../../GOVERNANCE.md), use the corresponding GitHub team
+to grant access to `kuberay-project/kuberay`:
+
+| Role | GitHub team | Repository permission | Approval counts toward required reviews | Merge to protected branches |
+| ---- | ----------- | --------------------- | --------------------------------------- | --------------------------- |
+| Triager | [kuberay-triagers](https://github.com/orgs/kuberay-project/teams/kuberay-triagers) | Triage | No | No |
+| Reviewer | [kuberay-reviewers](https://github.com/orgs/kuberay-project/teams/kuberay-reviewers) | Write | Yes | No |
+| Committer | [kuberay-committers](https://github.com/orgs/kuberay-project/teams/kuberay-committers) | Maintain | Yes | Yes, when merge requirements are met |
+
+Reviewers need Write permission for their approvals to count toward required reviews. Branch protection for
+`master` and `release-*` restricts updates, including PR merges, to `kuberay-committers`.
+Keep that team as the merge allowlist rather than adding individual committers or the Reviewers team.
+Repository admins and organization owners may have additional permissions, including bypassing branch protection.
+
+1. **Confirm the appointment.** Follow the role-specific approval process in `GOVERNANCE.md` and open a PR updating
+   [PEOPLE.md](PEOPLE.md) with the contributor's name, GitHub ID, organization, and approved role.
+2. **Invite the contributor to the organization if needed.** Ask a `kuberay-project` organization owner or someone
+   with organization invitation permissions to invite them from the organization's
+   [People page](https://github.com/orgs/kuberay-project/people), selecting the Member role and the appropriate team.
+   The contributor must accept the invitation. Repository Admin permission alone does not grant organization
+   invitation permissions, and outside collaborators cannot join teams.
+3. **Add existing organization members to the team.** An organization owner or a maintainer of the target team can
+   open the team's Members page and select **Add a member**. Use the team Member role; contributors do not need to
+   become team maintainers to receive repository permissions.
+4. **Verify access before removing old grants.** Confirm active team membership, the team's repository permission,
+   and the contributor's effective access. For a promotion, add the new team first, then remove membership in the
+   previous role team. A committer does not also need membership in `kuberay-reviewers`.
+   Once the team grants the intended access, a repository admin can remove redundant individual grants from
+   [Collaborators and teams](https://github.com/kuberay-project/kuberay/settings/access).
+   Remove individual push-allowlist entries as well, so merge access follows Committers team membership.
+   Check for other access sources before assuming removal from a team revokes a permission.
+5. **Confirm the result and notify the contributor.** Check that triagers can assign and label issues and PRs,
+   reviewers' approvals count toward required reviews, and merge access matches the table above.
+   Notify the contributor of their appointment and point them to the responsibilities in the [Community Guidelines](community.md).
+
+For GitHub's invitation and team-management instructions, see
+[Inviting users to join your organization](https://docs.github.com/en/organizations/managing-membership-in-your-organization/inviting-users-to-join-your-organization)
+and [Adding organization members to a team](https://docs.github.com/en/organizations/organizing-members-into-teams/adding-organization-members-to-a-team).
