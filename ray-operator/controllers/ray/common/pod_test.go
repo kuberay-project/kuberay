@@ -1756,6 +1756,65 @@ func TestDefaultWorkerPodTemplateWithConfigurablePorts(t *testing.T) {
 	require.NoError(t, containerPortExists(podTemplateSpec.Spec.Containers[0].Ports, customMetricsPort))
 }
 
+func TestDefaultWorkerPodTemplateUsesCustomAddressForGCSReadiness(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(EnableInitContainerInjectionEnvKey, "true")
+
+	const (
+		fqdnRayIP      = "raycluster-kuberay-head-svc.default.svc.cluster.local"
+		headPort       = "6379"
+		defaultAddress = fqdnRayIP + ":" + headPort
+		customAddress  = "primary-head-svc.ray.svc.cluster.local:6380"
+	)
+	testCases := []struct {
+		name         string
+		address      string
+		customArgs   []string
+		wantOverride string
+	}{
+		{name: "default"},
+		{name: "remote DNS", address: customAddress, wantOverride: customAddress},
+		{name: "IPv4", address: "192.0.2.1:6380", wantOverride: "192.0.2.1:6380"},
+		{name: "IPv6", address: "[2001:db8::1]:6380", wantOverride: "[2001:db8::1]:6380"},
+		{name: "Ray discovery", address: "auto"},
+		{name: "worker environment", address: "${RAY_ADDRESS}"},
+		{name: "worker host variable", address: "$WORKER_HEAD:6380"},
+		{name: "custom start command", address: customAddress, customArgs: []string{"ray start --address=other-head:6379"}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			cluster := instance.DeepCopy()
+			worker := cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+			if testCase.address != "" {
+				worker.RayStartParams["address"] = testCase.address
+			}
+			worker.Template.Spec.Containers[0].Args = testCase.customArgs
+			podTemplate := DefaultWorkerPodTemplate(ctx, *cluster, *worker, "test-worker", fqdnRayIP, headPort, "", 0, 0)
+			pod := BuildPod(ctx, podTemplate, rayv1.WorkerNode, worker.RayStartParams, headPort, false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+			require.Len(t, pod.Spec.InitContainers, 1)
+			probe := pod.Spec.InitContainers[0]
+			require.Equal(t, "wait-gcs-ready", probe.Name)
+			require.NotEmpty(t, probe.Args)
+			assert.Contains(t, probe.Args[0], `gcs_address="${1:-`+defaultAddress+`}"`)
+			assert.Equal(t, 2, strings.Count(probe.Args[0], `ray health-check --address "$gcs_address"`))
+			if testCase.wantOverride == "" {
+				assert.Empty(t, probe.Args[1:])
+			} else {
+				assert.Equal(t, []string{probe.Name, testCase.wantOverride}, probe.Args[1:])
+			}
+			workerArgs := pod.Spec.Containers[0].Args
+			if testCase.customArgs != nil {
+				assert.Equal(t, testCase.customArgs, workerArgs)
+			} else {
+				require.Len(t, workerArgs, 1)
+				assert.Contains(t, workerArgs[0], "--address="+worker.RayStartParams["address"]+" ")
+			}
+		})
+	}
+}
+
 func TestDefaultWorkerPodTemplate_Autoscaling(t *testing.T) {
 	clusterNoAutoscaling := instance.DeepCopy()
 	clusterAutoscalingV1 := instance.DeepCopy()
