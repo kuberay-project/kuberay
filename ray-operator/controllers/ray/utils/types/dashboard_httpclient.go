@@ -17,6 +17,7 @@ type RayJobInfo struct {
 	Entrypoint   string            `json:"entrypoint,omitempty"`
 	JobId        string            `json:"job_id,omitempty"`
 	SubmissionId string            `json:"submission_id,omitempty"`
+	DriverNodeID string            `json:"driver_node_id,omitempty"`
 	Message      string            `json:"message,omitempty"`
 	StartTime    uint64            `json:"start_time,omitempty"`
 	EndTime      uint64            `json:"end_time,omitempty"`
@@ -45,4 +46,19 @@ type RayJobStopResponse struct {
 
 type RayJobLogsResponse struct {
 	Logs string `json:"logs,omitempty"`
+}
+
+// RayNodesResponse contains the State API's filtered node-list result.
+type RayNodesResponse struct {
+	Data struct {
+		Result struct {
+			Nodes []RayNodeState `json:"result"`
+		} `json:"result"`
+	} `json:"data"`
+}
+
+// https://github.com/ray-project/ray/blob/237c2455ebb1ea15a32dd9e1fdeb2d617badc37f/python/ray/util/state/common.py#L557-L571
+type RayNodeState struct {
+	NodeID string `json:"node_id"`
+	State  string `json:"state"`
 }
