@@ -172,7 +172,7 @@ deploy-with-override: manifests kustomize ## Deploy controller with test-only fe
 	cd config/default && $(KUSTOMIZE) edit set image kuberay/operator=${IMG}
 	$(KUSTOMIZE) build config/overlays/test-overrides | kubectl apply --server-side=true -f -
 
-deploy-kubernetes-was-v1alpha3: manifests kustomize ## Deploy controller with Kubernetes WAS v1alpha3 batch scheduler enabled (requires K8s 1.37+).
+deploy-kubernetes-was-v1alpha3: manifests kustomize ## Deploy controller with Kubernetes WAS v1alpha3 batch scheduler enabled (requires K8s 1.38+).
 	cd config/default && $(KUSTOMIZE) edit set image kuberay/operator=${IMG}
 	$(KUSTOMIZE) build config/overlays/kubernetes-was-v1alpha3 | kubectl apply --server-side=true -f -
 
