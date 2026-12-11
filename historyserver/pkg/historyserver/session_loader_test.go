@@ -456,6 +456,8 @@ func TestSnapshotConsumers_DoNotMutateSharedSnapshot(t *testing.T) {
 			b := NewClusterStatusBuilder()
 			b.AddFailedNodesFromNodes(snap.Nodes)
 			b.AddPendingDemandsFromTasks(snap.Tasks)
+			formatJobsForResponse(snap.Jobs, snap.SubmissionJobs)
+			findJobForResponse(snap.Jobs, snap.SubmissionJobs, "sub-e2e-cccc")
 		})
 	}
 	wg.Wait()
@@ -611,6 +613,17 @@ func richSnapshot(clusterSessionKey string) *eventserver.SessionSnapshot {
 						"num":        float64(42),
 						"flag":       true,
 					},
+				},
+			},
+		},
+		SubmissionJobs: map[string]eventtypes.SubmissionJob{
+			"sub-e2e-cccc": {
+				SubmissionID: "sub-e2e-cccc",
+				EntryPoint:   "python fail.py",
+				Config:       eventtypes.SubmissionJobConfig{Metadata: map[string]string{}, SerializedRuntimeEnv: "{}"},
+				StateTransitions: []eventtypes.SubmissionJobStateTransition{
+					{State: eventtypes.PENDING, Timestamp: time.Unix(1770635700, 0).UTC()},
+					{State: eventtypes.JOBFAILED, Timestamp: time.Unix(1770635710, 0).UTC(), Message: "e2e-submission-failed", DriverExitCode: new(1)},
 				},
 			},
 		},
