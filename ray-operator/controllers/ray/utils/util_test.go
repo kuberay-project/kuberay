@@ -2641,3 +2641,46 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
 }
+
+// GetWeightsFromHTTPRoute must scan all rules, not just the first, so that an upgrade
+// between HTTP-only and gRPC-only clusters still reads both weights.
+func TestGetWeightsFromHTTPRouteAllRules(t *testing.T) {
+	activeClusterName := "rayservice-active"
+	pendingClusterName := "rayservice-pending"
+
+	rayService := &rayv1.RayService{
+		Status: rayv1.RayServiceStatuses{
+			ActiveServiceStatus:  rayv1.RayServiceStatus{RayClusterName: activeClusterName},
+			PendingServiceStatus: rayv1.RayServiceStatus{RayClusterName: pendingClusterName},
+		},
+	}
+
+	route := &gwv1.HTTPRoute{
+		Spec: gwv1.HTTPRouteSpec{
+			Rules: []gwv1.HTTPRouteRule{
+				{
+					// HTTP rule: active cluster only (active is HTTP-only).
+					BackendRefs: []gwv1.HTTPBackendRef{
+						{BackendRef: gwv1.BackendRef{
+							BackendObjectReference: gwv1.BackendObjectReference{Name: gwv1.ObjectName(GenerateServeServiceName(activeClusterName))},
+							Weight:                 new(int32(90)),
+						}},
+					},
+				},
+				{
+					// gRPC rule: pending cluster only (pending is gRPC-only).
+					BackendRefs: []gwv1.HTTPBackendRef{
+						{BackendRef: gwv1.BackendRef{
+							BackendObjectReference: gwv1.BackendObjectReference{Name: gwv1.ObjectName(GenerateServeServiceName(pendingClusterName))},
+							Weight:                 new(int32(10)),
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	active, pending := GetWeightsFromHTTPRoute(route, rayService)
+	assert.Equal(t, int32(90), active)
+	assert.Equal(t, int32(10), pending)
+}
