@@ -27,8 +27,8 @@ func newJobLookupHandler(t *testing.T, jobs map[string]eventtypes.Job) *ServerHa
 	t.Helper()
 	loader := newTestLoader(t, &fakeProcessor{}, loaderTestConfig{cacheSize: 1})
 	require.NoError(t, loader.putSnapshot(jobLookupSessionKey, &eventserver.SessionSnapshot{
-		SessionKey: jobLookupSessionKey,
-		Jobs:       jobs,
+		ClusterSessionKey: jobLookupSessionKey,
+		Jobs:              jobs,
 	}, utils.ClusterInfo{}, false, false))
 	return &ServerHandler{sessionLoader: loader}
 }
