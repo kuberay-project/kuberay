@@ -394,6 +394,11 @@ func (dre *DefaultRemoteExecutor) CreateExecutor(restConfig *rest.Config, url *u
 
 // downloadRayLogFiles will use to the executor and retrieve the logs file from the inputted Ray head
 func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec remotecommand.Executor, rayNode corev1.Pod) error {
+	basePath, err := filepath.Abs(filepath.Join(options.outputDir, rayNode.Name))
+	if err != nil {
+		return fmt.Errorf("failed to resolve output directory path: %w", err)
+	}
+
 	outreader, outStream := io.Pipe()
 	go func() {
 		defer outStream.Close()
@@ -421,8 +426,11 @@ func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec 
 			return fmt.Errorf("Error reading tar archive: %w", err)
 		}
 
-		// Construct the full local path and a directory for the tmp file logs
-		localFilePath := filepath.Join(path.Clean(options.outputDir), path.Clean(rayNode.Name), path.Clean(header.Name))
+		// Construct the full local path and verify it stays within the output directory
+		localFilePath, pathErr := resolveTarPath(basePath, header)
+		if pathErr != nil {
+			return pathErr
+		}
 
 		switch header.Typeflag {
 		case tar.TypeDir:
@@ -464,6 +472,15 @@ func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec 
 	}
 
 	return nil
+}
+
+func resolveTarPath(basePath string, header *tar.Header) (string, error) {
+	localFilePath := filepath.Join(basePath, path.Clean(header.Name))
+	relPath, err := filepath.Rel(basePath, localFilePath)
+	if err != nil || !filepath.IsLocal(relPath) || (header.Typeflag == tar.TypeReg && relPath == ".") {
+		return "", fmt.Errorf("invalid file path in tar archive: %s", header.Name)
+	}
+	return localFilePath, nil
 }
 
 func (options *ClusterLogOptions) gcpLink(ctx context.Context, clientSet client.Client, clusterName string) error {
