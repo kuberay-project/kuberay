@@ -121,7 +121,7 @@ Install Ray locally. Make sure to use at least Ray `v2.58`.
 
 ```bash
 pip uninstall -y ray
-pip install -U "ray[default]==2.58.0"
+pip install -U "ray[default]==2.61.0"
 ```
 
 Run the `ray start` command:

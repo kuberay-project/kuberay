@@ -1405,6 +1405,9 @@ func setContainerEnvVars(pod *corev1.Pod, rayNodeType rayv1.RayNodeType, fqdnRay
 		if !utils.EnvVarExists(utils.RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_HTTP_ENDPOINT_EXPOSABLE_EVENT_TYPES, container.Env) {
 			container.Env = append(container.Env, corev1.EnvVar{Name: utils.RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_HTTP_ENDPOINT_EXPOSABLE_EVENT_TYPES, Value: utils.DEFAULT_RAY_EXPOSABLE_EVENT_TYPES})
 		}
+		if !utils.EnvVarExists(utils.RAY_ENABLE_PYTHON_RAY_EVENT_TYPES, container.Env) {
+			container.Env = append(container.Env, corev1.EnvVar{Name: utils.RAY_ENABLE_PYTHON_RAY_EVENT_TYPES, Value: utils.DEFAULT_RAY_ENABLE_PYTHON_RAY_EVENT_TYPES})
+		}
 	}
 }
 

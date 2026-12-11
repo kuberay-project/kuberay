@@ -19,6 +19,11 @@ const (
 	JOBRUNNING JobStatus = "RUNNING"
 )
 
+// Ref: https://github.com/ray-project/ray/blob/57eb4449db0fd947ffd304817e4e063bcf7adeb3/python/ray/dashboard/modules/job/common.py#L112-L121
+func (s JobStatus) IsTerminal() bool {
+	return s == STOPPED || s == SUCCEEDED || s == JOBFAILED
+}
+
 type JobStatusTransition struct {
 	Status    JobStatus
 	Timestamp time.Time

@@ -11,11 +11,12 @@ import (
 type SessionSnapshot struct {
 	SessionKey string `json:"sessionKey"`
 
-	Tasks            []types.Task                `json:"tasks"`
-	Actors           map[string]types.Actor      `json:"actors"`
-	Jobs             map[string]types.Job        `json:"jobs"`
-	Nodes            map[string]types.Node       `json:"nodes"`
-	LogEventsByJobID map[string][]types.LogEvent `json:"logEventsByJobId"`
+	Tasks            []types.Task                   `json:"tasks"`
+	Actors           map[string]types.Actor         `json:"actors"`
+	Jobs             map[string]types.Job           `json:"jobs"`
+	Nodes            map[string]types.Node          `json:"nodes"`
+	LogEventsByJobID map[string][]types.LogEvent    `json:"logEventsByJobId"`
+	SubmissionJobs   map[string]types.SubmissionJob `json:"submissionJobs"`
 }
 
 // BuildSnapshot builds a SessionSnapshot from the handler's per-session state.
@@ -28,5 +29,6 @@ func (h *EventHandler) BuildSnapshot(session utils.ClusterInfo) *SessionSnapshot
 		Jobs:             h.getJobsMap(clusterSessionKey),
 		Nodes:            h.getNodeMap(clusterSessionKey),
 		LogEventsByJobID: h.getLogEventsByJobID(clusterSessionKey),
+		SubmissionJobs:   h.getSubmissionJobsMap(clusterSessionKey),
 	}
 }
