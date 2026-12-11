@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -940,6 +941,92 @@ func TestReconcile_CreateFailureDoesNotBlockOtherWorkerGroups(t *testing.T) {
 			assert.ElementsMatch(t, []string{"pod1", "pod2", "pod5"}, podNames, "WorkersToDelete of group B should be deleted even though group A failed to create Pods")
 		})
 	}
+}
+
+func TestSlowStartBatch(t *testing.T) {
+	errCreate := errors.New("create failed")
+	tests := []struct {
+		name      string
+		count     int
+		failIndex int
+		wantCalls int32
+		wantErr   error
+	}{
+		{name: "all calls succeed", count: 20, failIndex: -1, wantCalls: 20},
+		{name: "failure in the first batch", count: 20, failIndex: 0, wantCalls: 1, wantErr: errCreate},
+		// Batches are [0], [1 2], [3 4 5 6], [7 ... 14], [15 ... 19].
+		{name: "failure in the third batch", count: 20, failIndex: 4, wantCalls: 7, wantErr: errCreate},
+		// Batches double up to 256, then stay at maxCreateBatchSize: the batch after [255 ... 510] is [511 ... 1010].
+		{name: "failure in a capped batch", count: 1100, failIndex: 600, wantCalls: 1011, wantErr: errCreate},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			err := slowStartBatch(tc.count, func(i int) error {
+				calls.Add(1)
+				if i == tc.failIndex {
+					return errCreate
+				}
+				return nil
+			})
+			assert.Equal(t, tc.wantErr, err)
+			assert.Equal(t, tc.wantCalls, calls.Load())
+		})
+	}
+}
+
+func TestSlowStartBatch_RunsBatchConcurrently(t *testing.T) {
+	// The calls of batch [1 2] meet on an unbuffered channel, which only works if they run at once.
+	met := make(chan struct{})
+	err := slowStartBatch(3, func(i int) error {
+		if i == 0 {
+			return nil
+		}
+		select {
+		case met <- struct{}{}:
+		case <-met:
+		case <-time.After(10 * time.Second):
+			return errors.New("batch [1 2] ran sequentially")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestReconcile_AssignsUniqueReplicaIndicesToNewWorkerPods(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	const numWorkers = 20
+	testRayCluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](numWorkers)
+	testRayCluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+	// An existing worker holds index 1, so the new Pods must skip it.
+	existing := testPods[1].(*corev1.Pod).DeepCopy()
+	existing.Labels[utils.RayWorkerReplicaIndexKey] = "1"
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPods[0], existing).Build()
+	ctx := context.Background()
+	testRayClusterReconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	require.NoError(t, testRayClusterReconciler.reconcilePods(ctx, testRayCluster))
+
+	podList := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &podList, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	}))
+	replicaIndices := make([]string, 0, len(podList.Items))
+	for _, pod := range podList.Items {
+		replicaIndices = append(replicaIndices, pod.Labels[utils.RayWorkerReplicaIndexKey])
+	}
+	wantIndices := make([]string, numWorkers)
+	for i := range wantIndices {
+		wantIndices[i] = strconv.Itoa(i)
+	}
+	assert.ElementsMatch(t, wantIndices, replicaIndices)
 }
 
 func TestReconcile_PodCrash_DiffLess0_OK(t *testing.T) {
