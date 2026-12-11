@@ -1,7 +1,7 @@
 ---
 name: release-notes
 description: Draft GitHub release notes for a KubeRay release (highlights, user-facing changes, breaking changes). Use when asked to write or draft release notes for a tag.
-argument-hint: [prev_tag] [new_tag]
+argument-hint: "[prev_tag] [new_tag]"
 ---
 
 # Release notes
@@ -33,10 +33,10 @@ writing the `release-note` block of a single PR.
 ### 1. Collect
 
 ```bash
-git fetch --tags
-python3 .agents/skills/release-notes/scripts/collect.py <prev_tag> <new_tag> > "$SCRATCHPAD/prs.json"
+git fetch --all --tags
+python3 .agents/skills/release-notes/scripts/collect.py <prev_tag> <new_tag> > "${TMPDIR:-/tmp}/prs.json"
 git diff <prev_tag>..<new_tag> -- ray-operator/pkg/features/features.go
-git diff <prev_tag>..<new_tag> --stat -- ray-operator/apis/ray/v1/ helm-chart/kuberay-operator/values.yaml ray-operator/config/samples/
+git diff <prev_tag>..<new_tag> --stat -- ray-operator/apis/ helm-chart/*/values.yaml ray-operator/config/samples/
 ```
 
 `prs.json` is one object per PR: `number, title, labels, release-note, breaking-change, source, already_released`.
@@ -60,7 +60,8 @@ Drop a PR when:
 - `already_released` is true. It was announced in an earlier release.
 - it only bumps the KubeRay version for the release (e.g. `update KubeRay version to 1.8.0`).
 - `release-note` and `breaking-change` are both empty and the title starts with `[CI]`, `[Test]`, `[Chore]`,
-  `[Refactor]`, `[Docs]`, `[Flaky]`, or it bumps a dependency.
+  `[Refactor]`, `[Docs]`, `[Flaky]`, or it bumps a dependency. Keep a dependency bump whose title or body mentions
+  a CVE or security fix, as one `Bumped <deps> to fix <CVE>` line under Bug fixes.
 
 ### 3. Classify (minor only)
 
@@ -82,7 +83,7 @@ for PRs whose blocks are empty: a PR that adds an API field or Helm value with a
 - bug fixes, unless users likely hit the bug: it closes a user-reported issue, the PR mentions a workaround, or the
   fix changes a default. Those go in Notable Bug Fixes as `Fixed a bug where ...`
 - internal perf, refactor, metrics, informer, event API migration, chart metadata
-- samples, docs, CI, tests, dependency bumps
+- samples, docs, CI, tests, dependency bumps that do not fix a CVE
 - alpha-stage churn of a feature that has a Highlight: fold it into the Highlight paragraph
 
 **Highlight**: a group with any of:

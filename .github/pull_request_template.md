@@ -17,6 +17,8 @@
 - [ ] If this PR has user-facing changes that require documentation updates at release time, I have added the `doc-updates-required` label.
 - [ ] If this PR contains breaking changes, I have added the `breaking-change` label.
 
+## Release notes
+
 ### User-facing changes
 
 <!--

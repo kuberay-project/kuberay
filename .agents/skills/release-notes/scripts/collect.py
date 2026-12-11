@@ -18,33 +18,41 @@ def extract_why_paragraph(body):
     text = re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S).strip()
     return text.split("\n\n")[0]
 
+# In a cherry-pick commit body, the original PRs appear as "(#N)", "- #N", ".../pull/N", or "Cherry-pick of #N".
+PICKED_PR = r"(?:\(#|^\s*[-*]\s*#|/pull/|cherry[- ]?pick(?:ed)?\s+(?:of\s+|for\s+)?#)(\d+)"
+
 def pr_numbers(rev_range):
-    """PR numbers in the commit messages of rev_range, with squashed cherry-pick commits expanded."""
+    """PR numbers in rev_range, and the cherry-pick PRs that were expanded into their original PRs."""
     log = run("git", "log", rev_range, "--format=%B%x00")
-    numbers = set()
+    numbers, cherry_picks = set(), set()
     for msg in (m.strip() for m in log.split("\0")):
-        numbers |= {int(n) for n in re.findall(r"\(#(\d+)\)", msg)}
-        # Cherry-pick PR bodies list the original PRs as "- #N", not "(#N)".
-        if "cherry" in msg.split("\n", 1)[0].lower():
-            numbers |= {int(n) for n in re.findall(r"^\s*[-*]\s*#(\d+)", msg, re.M)}
-    return numbers
+        subject, _, body = msg.partition("\n")
+        # Only the subject: a squashed body can mention unrelated or reverted PRs.
+        own = {int(n) for n in re.findall(r"\(#(\d+)\)", subject)}
+        numbers |= own
+        if "cherry" in subject.lower():
+            body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+            picked = {int(n) for n in re.findall(PICKED_PR, body, re.M | re.I)} - own
+            if picked:
+                numbers |= picked
+                cherry_picks |= own
+    return numbers, cherry_picks
 
 prev, new = sys.argv[1:3]
 # A PR cherry-picked to the previous release branch has a different commit there than on master, so
 # `prev..new` still lists it. Its number in the release branch's cherry-pick commits tells us it already shipped.
 # For a patch release, prev is an ancestor of new, the range is empty, and nothing is marked.
 merge_base = run("git", "merge-base", prev, new).strip()
-released = pr_numbers(f"{merge_base}..{prev}")
+released, _ = pr_numbers(f"{merge_base}..{prev}")
 
 out = []
-for n in sorted(pr_numbers(f"{prev}..{new}")):
+numbers, cherry_picks = pr_numbers(f"{prev}..{new}")
+for n in sorted(numbers - cherry_picks):
     try:
-        p = json.loads(run("gh", "pr", "view", str(n), "--json", "title,labels,body"))
+        p = json.loads(run("gh", "pr", "view", str(n), "--repo", "kuberay-project/kuberay", "--json", "title,labels,body"))
     except subprocess.CalledProcessError as e:
         print(f"skip #{n}: {e.stderr.strip()}", file=sys.stderr)
         continue
-    if "cherry" in p["title"].lower():
-        continue  # already expanded into its original PRs above
     body = (p["body"] or "").replace("\r\n", "\n")  # GitHub PR bodies use CRLF
     note = extract_fenced_block(body, "release-note")
     out.append({
