@@ -1205,17 +1205,17 @@ func TestRunningRayJobFailsWhenRayClusterIsDeleted(t *testing.T) {
 		clusterSelector             bool
 	}{
 		{
-			name:                        "clusterSelector mode - RayJob fails",
+			name:                        "clusterSelector mode fails the RayJob",
 			clusterSelector:             true,
 			expectedJobDeploymentStatus: rayv1.JobDeploymentStatusFailed,
 		},
 		{
-			name:                        "no backoffLimit - RayJob fails",
+			name:                        "no backoffLimit fails the RayJob",
 			backoffLimit:                nil,
 			expectedJobDeploymentStatus: rayv1.JobDeploymentStatusFailed,
 		},
 		{
-			name:                        "backoffLimit allows retry - RayJob retries",
+			name:                        "backoffLimit retries the RayJob",
 			backoffLimit:                ptr.To[int32](1),
 			expectedJobDeploymentStatus: rayv1.JobDeploymentStatusRetrying,
 		},
