@@ -349,7 +349,6 @@ func generateUpgradeSteps(stepSize, maxSurge int32) []testStep {
 	pendingCapacity := int32(0)
 	pendingTraffic := int32(0)
 	activeCapacity := int32(100)
-	activeTraffic := int32(100)
 
 	for pendingTraffic < 100 {
 		// Scale up the pending cluster's TargetCapacity.
@@ -367,7 +366,7 @@ func generateUpgradeSteps(stepSize, maxSurge int32) []testStep {
 
 		// Shift traffic over from the active to the pending cluster by StepSizePercent.
 		for pendingTraffic < pendingCapacity {
-			nextPendingTraffic := min(pendingTraffic+stepSize, 100)
+			nextPendingTraffic := min(pendingTraffic+stepSize, pendingCapacity)
 			steps = append(steps, testStep{
 				name:          fmt.Sprintf("Waiting for pending traffic to shift to %d", nextPendingTraffic),
 				getValue:      GetPendingTraffic,
@@ -375,13 +374,12 @@ func generateUpgradeSteps(stepSize, maxSurge int32) []testStep {
 			})
 			pendingTraffic = nextPendingTraffic
 
-			nextActiveTraffic := max(activeTraffic-stepSize, 0)
+			nextActiveTraffic := 100 - pendingTraffic
 			steps = append(steps, testStep{
 				name:          fmt.Sprintf("Waiting for active traffic to shift down to %d", nextActiveTraffic),
 				getValue:      GetActiveTraffic,
 				expectedValue: nextActiveTraffic,
 			})
-			activeTraffic = nextActiveTraffic
 		}
 
 		// Scale down the active cluster's target capacity. The final scale
