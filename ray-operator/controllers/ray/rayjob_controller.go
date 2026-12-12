@@ -959,7 +959,6 @@ func (r *RayJobReconciler) getRayClusterInstance(ctx context.Context, rayJobInst
 	rayClusterInstance := &rayv1.RayCluster{}
 	if err := r.Get(ctx, rayClusterNamespacedName, rayClusterInstance); err != nil {
 		if errors.IsNotFound(err) && len(rayJobInstance.Spec.ClusterSelector) != 0 {
-			r.Recorder.Eventf(rayJobInstance, nil, corev1.EventTypeWarning, string(utils.RayClusterNotFound), string(utils.ValidateAction), "RayCluster %s/%s set in the clusterSelector is not found. It must be created manually", rayClusterNamespacedName.Namespace, rayClusterNamespacedName.Name)
 			return nil, fmt.Errorf("clusterSelector mode is enabled, but RayCluster %s/%s is not found: %w", rayClusterNamespacedName.Namespace, rayClusterNamespacedName.Name, err)
 		}
 		return nil, err
@@ -979,11 +978,16 @@ func (r *RayJobReconciler) getOrCreateRayClusterInstance(ctx context.Context, ra
 		}
 		return rayClusterInstance, nil
 	}
-	if !errors.IsNotFound(err) || len(rayJobInstance.Spec.ClusterSelector) != 0 {
+	if !errors.IsNotFound(err) {
 		return nil, err
 	}
 
 	rayClusterNamespacedName := common.RayJobRayClusterNamespacedName(rayJobInstance)
+	if len(rayJobInstance.Spec.ClusterSelector) != 0 {
+		r.Recorder.Eventf(rayJobInstance, nil, corev1.EventTypeWarning, string(utils.RayClusterNotFound), string(utils.ValidateAction), "RayCluster %s/%s set in the clusterSelector is not found. It must be created manually", rayClusterNamespacedName.Namespace, rayClusterNamespacedName.Name)
+		return nil, err
+	}
+
 	logger.Info("RayCluster not found, creating RayCluster!", "RayCluster", rayClusterNamespacedName)
 	rayClusterInstance, err = r.constructRayClusterForRayJob(rayJobInstance, rayClusterNamespacedName.Name)
 	if err != nil {
