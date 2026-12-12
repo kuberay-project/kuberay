@@ -150,7 +150,7 @@ _Appears in:_
 | --- | --- |
 | `ready` |  |
 | `failed` | Failed is deprecated, but we keep it to avoid compilation errors in projects that import the KubeRay Golang module.<br /> |
-| `suspended` |  |
+| `suspended` | Suspended is set once the Pods of a suspending RayCluster are deleted. It does not<br />wait for the owned Services, so it can be reached while the RayClusterSuspended<br />condition still reports the teardown as in progress.<br /> |
 
 
 #### ClusterUpgradeOptions
@@ -777,8 +777,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `upgradeStrategy` _[RayClusterUpgradeStrategy](#rayclusterupgradestrategy)_ | UpgradeStrategy defines the scaling policy used when upgrading the RayCluster |  |  |
 | `authOptions` _[AuthOptions](#authoptions)_ | AuthOptions specifies the authentication options for the RayCluster. |  |  |
-| `suspend` _boolean_ | Suspend indicates whether a RayCluster should be suspended.<br />A suspended RayCluster will have head pods and worker pods deleted. |  |  |
-| `idleSuspend` _boolean_ | IdleSuspend indicates whether a RayCluster should be suspended due to idleness.<br />An idle-suspended RayCluster will have head pods and worker pods deleted. |  |  |
+| `suspend` _boolean_ | Suspend indicates whether a RayCluster should be suspended.<br />A suspended RayCluster has its head and worker Pods deleted, along with the<br />Kubernetes Services that expose them. Resuming the RayCluster recreates them.<br />The Services are recreated rather than preserved, so a ClusterIP, NodePort or<br />LoadBalancer address assigned to one does not survive a suspend and resume.<br />A RayCluster that was already suspended by an operator version without this<br />behavior keeps its Services until it is resumed. |  |  |
+| `idleSuspend` _boolean_ | IdleSuspend indicates whether a RayCluster should be suspended due to idleness.<br />An idle-suspended RayCluster is torn down the same way as a suspended one: its head<br />and worker Pods and the Kubernetes Services that expose them are deleted. |  |  |
 | `idleTerminationOptions` _[IdleTerminationOptions](#idleterminationoptions)_ | IdleTerminationOptions specifies optional configuration for terminating an idle RayCluster.<br />A RayCluster is considered idle when no Ray driver is connected. |  |  |
 | `managedBy` _string_ | ManagedBy is an optional configuration for the controller or entity that manages a RayCluster.<br />The value must be either 'ray.io/kuberay-operator' or 'kueue.x-k8s.io/multikueue'.<br />The kuberay-operator reconciles a RayCluster which doesn't have this field at all or<br />the field value is the reserved string 'ray.io/kuberay-operator',<br />but delegates reconciling the RayCluster with 'kueue.x-k8s.io/multikueue' to the Kueue.<br />The field is immutable. |  |  |
 | `autoscalerOptions` _[AutoscalerOptions](#autoscaleroptions)_ | AutoscalerOptions specifies optional configuration for the Ray autoscaler. |  |  |
@@ -1549,7 +1549,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `enableInTreeAutoscaling` _boolean_ | EnableInTreeAutoscaling indicates whether operator should create in tree autoscaling configs |  |  |
 | `autoscalerOptions` _[AutoscalerOptions](#autoscaleroptions)_ | AutoscalerOptions specifies optional configuration for the Ray autoscaler. |  |  |
-| `suspend` _boolean_ | Suspend indicates whether a RayCluster should be suspended.<br />A suspended RayCluster will have head pods and worker pods deleted. |  |  |
+| `suspend` _boolean_ | Suspend indicates whether a RayCluster should be suspended.<br />A suspended RayCluster has its head and worker Pods deleted, along with the<br />Kubernetes Services that expose them. Resuming the RayCluster recreates them.<br />The Services are recreated rather than preserved, so a ClusterIP, NodePort or<br />LoadBalancer address assigned to one does not survive a suspend and resume.<br />A RayCluster that was already suspended by an operator version without this<br />behavior keeps its Services until it is resumed. |  |  |
 | `headServiceAnnotations` _object (keys:string, values:string)_ |  |  |  |
 | `headGroupSpec` _[HeadGroupSpec](#headgroupspec)_ | HeadGroupSpec is the spec for the head pod |  |  |
 | `rayVersion` _string_ | RayVersion is used to determine the command for the Kubernetes Job managed by RayJob |  |  |
