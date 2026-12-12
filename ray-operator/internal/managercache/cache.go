@@ -3,6 +3,7 @@ package managercache
 import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -14,6 +15,19 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 )
+
+// DirectAPIObjects are fetched by name and must not be served from the informer cache.
+// A cached Get lazily starts a LIST+WATCH. If that LIST is forbidden, WaitForCacheSync
+// never returns, and with the default reconcile concurrency of 1 the RayCluster
+// controller stops reconciling every cluster. In-tree autoscaling reads ServiceAccount,
+// Role, and RoleBinding this way.
+func DirectAPIObjects() []client.Object {
+	return []client.Object{
+		&corev1.ServiceAccount{},
+		&rbacv1.Role{},
+		&rbacv1.RoleBinding{},
+	}
+}
 
 // K8sControllerRuntimeCacheSelectors returns a map[client.Object]cache.ByObject that scopes the manager's
 // informer cache to only watch KubeRay-managed Jobs (filtered by app.kubernetes.io/created-by=kuberay-operator)

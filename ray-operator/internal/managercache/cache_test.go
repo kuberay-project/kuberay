@@ -6,10 +6,33 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 )
+
+func TestDirectAPIObjects(t *testing.T) {
+	objs := DirectAPIObjects()
+	require.Len(t, objs, 3)
+
+	var sawServiceAccount, sawRole, sawRoleBinding bool
+	for _, obj := range objs {
+		switch obj.(type) {
+		case *corev1.ServiceAccount:
+			sawServiceAccount = true
+		case *rbacv1.Role:
+			sawRole = true
+		case *rbacv1.RoleBinding:
+			sawRoleBinding = true
+		default:
+			t.Fatalf("unexpected direct API object type %T", obj)
+		}
+	}
+	assert.True(t, sawServiceAccount, "ServiceAccount must bypass the informer cache")
+	assert.True(t, sawRole, "Role must bypass the informer cache")
+	assert.True(t, sawRoleBinding, "RoleBinding must bypass the informer cache")
+}
 
 func TestK8sControllerRuntimeCacheSelectors_StripsNodeManagedFieldsAndAnnotations(t *testing.T) {
 	selectors, err := K8sControllerRuntimeCacheSelectors()
