@@ -348,6 +348,8 @@ func routerRayClusterSet(s *ServerHandler) {
 			return
 		}
 
+		// URL.Query silently drops malformed values. Losing source would allow
+		// an invalid link to select a session from a different archive.
 		query, err := url.ParseQuery(r1.Request.URL.RawQuery)
 		if err != nil {
 			r2.WriteErrorString(http.StatusBadRequest, "invalid query parameters")
@@ -386,9 +388,8 @@ func routerRayClusterSet(s *ServerHandler) {
 				r2.WriteErrorString(http.StatusBadRequest, fmt.Sprintf("invalid session name: %q", resolvedSession))
 				return
 			}
-			// User add reload=true parameter to trigger snapshot refresh.
 			var live bool
-			if r1.QueryParameter("reload") == "true" {
+			if query.Get("reload") == "true" {
 				live, err = s.sessionLoader.Reload(r1.Request.Context(), resolvedClusterInfo)
 			} else {
 				live, err = s.sessionLoader.LoadSession(r1.Request.Context(), resolvedClusterInfo)

@@ -46,7 +46,7 @@ func TestEnterArchiveSource(t *testing.T) {
 		{"wrong configured source", "raycluster/only-in-team-b/" + session.SessionName + "?source=team-a", "", http.StatusNotFound},
 		{"unknown source", "rayjob/train?source=other", "", http.StatusBadRequest},
 		{"duplicate source", "rayjob/train?source=team-a&source=team-b", "", http.StatusBadRequest},
-		{"invalid source encoding", "rayjob/train?source=%zz", "", http.StatusBadRequest},
+		{"malformed source must not fall back to a unique match", "raycluster/only-in-team-b?source=%zz&reload=true", "", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/enter_cluster/default/"+tc.path, nil)
