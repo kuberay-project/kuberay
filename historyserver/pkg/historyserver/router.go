@@ -10,6 +10,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -34,6 +35,7 @@ const (
 	COOKIE_SESSION_NAME_KEY      = "session_name"
 	COOKIE_OWNER_KIND_KEY        = "owner_kind"
 	COOKIE_OWNER_NAME_KEY        = "owner_name"
+	COOKIE_ARCHIVE_SOURCE_KEY    = "archive_source"
 	COOKIE_DASHBOARD_VERSION_KEY = "dashboard_version"
 
 	ATTRIBUTE_SERVICE_NAME = "cluster_service_name"
@@ -346,7 +348,25 @@ func routerRayClusterSet(s *ServerHandler) {
 			return
 		}
 
-		resolvedClusterInfo, found, err := s.resolveSession(r1.Request.Context(), namespace, resourceType, resourceName, session)
+		query, err := url.ParseQuery(r1.Request.URL.RawQuery)
+		if err != nil {
+			r2.WriteErrorString(http.StatusBadRequest, "invalid query parameters")
+			return
+		}
+		var source *string
+		if values, ok := query["source"]; ok {
+			if len(values) != 1 || !s.hasSource(values[0]) {
+				r2.WriteErrorString(http.StatusBadRequest, "unknown or invalid source")
+				return
+			}
+			source = &values[0]
+		}
+
+		resolvedClusterInfo, found, err := s.resolveSession(r1.Request.Context(), namespace, resourceType, resourceName, session, source)
+		if errors.Is(err, errAmbiguousSource) {
+			r2.WriteErrorString(http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			logrus.Errorf("Failed to resolve session %s/%s/%s/%s: %v", namespace, resourceType, resourceName, session, err)
 			r2.WriteErrorString(http.StatusInternalServerError, err.Error())
@@ -397,14 +417,19 @@ func routerRayClusterSet(s *ServerHandler) {
 		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_SESSION_NAME_KEY, Value: resolvedSession})
 		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_KIND_KEY, Value: resolvedClusterInfo.OwnerKind})
 		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_NAME_KEY, Value: resolvedClusterInfo.OwnerName})
+		setArchiveSourceCookie(r1.Request, r2, resolvedClusterInfo.Source)
 
 		if accept, _, _ := mime.ParseMediaType(r1.Request.Header.Get("Accept")); accept == restful.MIME_JSON {
-			if err := r2.WriteJson(map[string]string{
+			selection := map[string]string{
 				"result":    "success",
 				"name":      resolvedName,
 				"namespace": namespace,
 				"session":   resolvedSession,
-			}, restful.MIME_JSON); err != nil {
+			}
+			if resolvedClusterInfo.Source != "" {
+				selection["source"] = resolvedClusterInfo.Source
+			}
+			if err := r2.WriteJson(selection, restful.MIME_JSON); err != nil {
 				logrus.Errorf("Failed to write the enter_cluster JSON response: %v", err)
 			}
 			return
@@ -427,6 +452,7 @@ func routerRayClusterSet(s *ServerHandler) {
 		Param(ws.PathParameter("namespace", "namespace")).
 		Param(ws.PathParameter("kind", "kind (raycluster, rayjob, or rayservice)")).
 		Param(ws.PathParameter("name", "name")).
+		Param(ws.QueryParameter("source", "archive source (empty for the original storage root)")).
 		Param(ws.QueryParameter("reload", "re-read the session from storage instead of serving the cached snapshot (true/false)")).
 		Writes(""))
 
@@ -442,6 +468,7 @@ func routerRayClusterSet(s *ServerHandler) {
 		Param(ws.PathParameter("kind", "kind (raycluster, rayjob, or rayservice)")).
 		Param(ws.PathParameter("name", "name")).
 		Param(ws.PathParameter("session", "session")).
+		Param(ws.QueryParameter("source", "archive source (empty for the original storage root)")).
 		Param(ws.QueryParameter("reload", "re-read the session from storage instead of serving the cached snapshot (true/false)")).
 		Writes(""))
 }
@@ -584,9 +611,7 @@ func (s *ServerHandler) getNodes(req *restful.Request, resp *restful.Response) {
 	// Parse query parameters.
 	viewParam := req.QueryParameter("view")
 
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -721,9 +746,7 @@ func (s *ServerHandler) getNode(req *restful.Request, resp *restful.Response) {
 		return
 	}
 
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -779,8 +802,6 @@ func (s *ServerHandler) getNode(req *restful.Request, resp *restful.Response) {
 }
 
 func (s *ServerHandler) getEvents(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 
 	// Live cluster: proxy to Ray Dashboard
@@ -789,7 +810,7 @@ func (s *ServerHandler) getEvents(req *restful.Request, resp *restful.Response) 
 		return
 	}
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -867,8 +888,6 @@ func (s *ServerHandler) getGrafanaHealth(req *restful.Request, resp *restful.Res
 }
 
 func (s *ServerHandler) getJobs(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 
 	if sessionName == "live" {
@@ -876,7 +895,7 @@ func (s *ServerHandler) getJobs(req *restful.Request, resp *restful.Response) {
 		return
 	}
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -1002,8 +1021,6 @@ func formatJobForResponse(job eventtypes.Job) map[string]any {
 }
 
 func (s *ServerHandler) getJob(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 	if sessionName == "live" {
 		s.redirectRequest(req, resp)
@@ -1012,7 +1029,7 @@ func (s *ServerHandler) getJob(req *restful.Request, resp *restful.Response) {
 
 	jobID := req.PathParameter("job_id")
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -1044,7 +1061,6 @@ func (s *ServerHandler) getClusterStatus(req *restful.Request, resp *restful.Res
 	}
 
 	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 
 	format := req.QueryParameter("format")
 
@@ -1052,7 +1068,7 @@ func (s *ServerHandler) getClusterStatus(req *restful.Request, resp *restful.Res
 	var err error
 
 	if format == "1" {
-		clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+		clusterSessionKey := requestClusterInfo(req).SessionKey()
 		snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 		if !ok {
 			s.handleMissingSnapshot(resp)
@@ -1336,20 +1352,21 @@ func ensurePlacementGroupBundles(data []byte) []byte {
 	return patched
 }
 
-// getClusterLogPathPrefix returns the cluster storage prefix:
-// e.g., cluster-history/{ownerKind}/{clusterNamespace}/{ownerName}/{clusterName}
+func requestClusterInfo(req *restful.Request) utils.ClusterInfo {
+	info := utils.ClusterInfo{}
+	info.Name, _ = req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
+	info.Namespace, _ = req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
+	info.SessionName, _ = req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
+	info.OwnerKind, _ = req.Attribute(COOKIE_OWNER_KIND_KEY).(string)
+	info.OwnerName, _ = req.Attribute(COOKIE_OWNER_NAME_KEY).(string)
+	info.Source, _ = req.Attribute(COOKIE_ARCHIVE_SOURCE_KEY).(string)
+	return info
+}
+
+// getClusterLogPathPrefix returns the reader-relative archive prefix for this session.
 func (s *ServerHandler) getClusterLogPathPrefix(req *restful.Request) string {
-	clusterName, _ := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace, _ := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
-	ownerKind, _ := req.Attribute(COOKIE_OWNER_KIND_KEY).(string)
-	ownerName, _ := req.Attribute(COOKIE_OWNER_NAME_KEY).(string)
-	clusterInfo := utils.ClusterInfo{
-		OwnerKind: ownerKind,
-		OwnerName: ownerName,
-		Name:      clusterName,
-		Namespace: clusterNamespace,
-	}
-	return clusterlogs.Prefix("", clusterInfo)
+	info := requestClusterInfo(req)
+	return clusterlogs.Prefix(info.Source, info)
 }
 
 func (s *ServerHandler) getNodeLogs(req *restful.Request, resp *restful.Response) {
@@ -1393,8 +1410,6 @@ func (s *ServerHandler) getNodeLogs(req *restful.Request, resp *restful.Response
 }
 
 func (s *ServerHandler) getLogicalActors(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 
 	if sessionName == "live" {
@@ -1402,7 +1417,7 @@ func (s *ServerHandler) getLogicalActors(req *restful.Request, resp *restful.Res
 		return
 	}
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -1475,8 +1490,6 @@ func formatActorForResponse(actor eventtypes.Actor) map[string]any {
 }
 
 func (s *ServerHandler) getLogicalActor(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 	if sessionName == "live" {
 		s.redirectRequest(req, resp)
@@ -1485,7 +1498,7 @@ func (s *ServerHandler) getLogicalActor(req *restful.Request, resp *restful.Resp
 
 	actorID := req.PathParameter("single_actor")
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -1519,8 +1532,6 @@ func (s *ServerHandler) getLogicalActor(req *restful.Request, resp *restful.Resp
 }
 
 func (s *ServerHandler) getNodeLogFile(req *restful.Request, resp *restful.Response) {
-	clusterNameID := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 
 	// Parse query parameters into GetLogFileOptions struct
@@ -1559,7 +1570,7 @@ func (s *ServerHandler) getNodeLogFile(req *restful.Request, resp *restful.Respo
 		return
 	}
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterNameID, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	if _, ok := s.sessionLoader.GetSnapshot(clusterSessionKey); !ok {
 		s.handleMissingSnapshot(resp)
 		return
@@ -1719,8 +1730,6 @@ func (s *ServerHandler) getNodeLog(req *restful.Request, resp *restful.Response)
 }
 
 func (s *ServerHandler) getTaskSummarize(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 
 	if sessionName == "live" {
@@ -1739,7 +1748,7 @@ func (s *ServerHandler) getTaskSummarize(req *restful.Request, resp *restful.Res
 	// Ref: https://github.com/ray-project/ray/blob/ad1b87448fec4db7ef11f1697f9bc02ae6a7ba09/python/ray/dashboard/state_aggregator.py#L569-L582
 	listAPIOptions.Limit = utils.RayMaxLimitFromAPIServer
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -1909,9 +1918,7 @@ func (s *ServerHandler) getTasks(req *restful.Request, resp *restful.Response) {
 		return
 	}
 
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)
@@ -2077,6 +2084,30 @@ func formatTaskForResponse(task eventtypes.Task, detail bool) map[string]any {
 	return result
 }
 
+func (s *ServerHandler) hasSource(source string) bool {
+	if source == "" {
+		return true
+	}
+	roots, ok := s.reader.(interface{ HasSource(string) bool })
+	return ok && roots.HasSource(source)
+}
+
+func setArchiveSourceCookie(req *http.Request, resp http.ResponseWriter, source string) {
+	cookie := &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_ARCHIVE_SOURCE_KEY, Value: source}
+	if source == "" {
+		if _, err := req.Cookie(COOKIE_ARCHIVE_SOURCE_KEY); err != nil {
+			return
+		}
+		// Leaving a named archive must clear its cookie before the dashboard loads.
+		cookie.MaxAge = -1
+	}
+	http.SetCookie(resp, cookie)
+}
+
+func validCookieComponent(value string) bool {
+	return value != "." && fs.ValidPath(value) && !strings.Contains(value, "/")
+}
+
 // CookieHandle is a preprocessing filter function
 func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Response, chain *restful.FilterChain) {
 	// Get cookie from request
@@ -2107,7 +2138,7 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 	}
 
 	// Validate cookie values to prevent path traversal attacks
-	if !fs.ValidPath(clusterName.Value) || !fs.ValidPath(clusterNamespace.Value) || !fs.ValidPath(sessionName.Value) {
+	if !validCookieComponent(clusterName.Value) || !validCookieComponent(clusterNamespace.Value) || !validCookieComponent(sessionName.Value) {
 		resp.WriteHeaderAndEntity(http.StatusBadRequest, fmt.Sprintf("invalid cookie values: path traversal not allowed (cluster_name=%s, cluster_namespace=%s, session_name=%s)", clusterName.Value, clusterNamespace.Value, sessionName.Value))
 		return
 	}
@@ -2118,13 +2149,28 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 			return
 		}
 	}
-	if ownerName.Value != "" && !fs.ValidPath(ownerName.Value) {
+	if ownerName.Value != "" && !validCookieComponent(ownerName.Value) {
 		resp.WriteHeaderAndEntity(http.StatusBadRequest, fmt.Sprintf("invalid cookie values: path traversal not allowed (owner_name=%s)", ownerName.Value))
 		return
 	}
 
+	source := ""
+	if c, err := req.Request.Cookie(COOKIE_ARCHIVE_SOURCE_KEY); err == nil {
+		source = c.Value
+	}
+	if !s.hasSource(source) || (source != "" && sessionName.Value == "live") {
+		resp.WriteHeaderAndEntity(http.StatusBadRequest, "invalid source for session")
+		return
+	}
+	req.SetAttribute(COOKIE_CLUSTER_NAME_KEY, clusterName.Value)
+	req.SetAttribute(COOKIE_SESSION_NAME_KEY, sessionName.Value)
+	req.SetAttribute(COOKIE_CLUSTER_NAMESPACE_KEY, clusterNamespace.Value)
+	req.SetAttribute(COOKIE_OWNER_KIND_KEY, ownerKind.Value)
+	req.SetAttribute(COOKIE_OWNER_NAME_KEY, ownerName.Value)
+	req.SetAttribute(COOKIE_ARCHIVE_SOURCE_KEY, source)
+
 	if sessionName.Value != "live" {
-		s.sessionLoader.Revalidate(utils.BuildClusterSessionKey(clusterName.Value, clusterNamespace.Value, sessionName.Value))
+		s.sessionLoader.Revalidate(requestClusterInfo(req).SessionKey())
 	}
 
 	if sessionName.Value == "live" && !s.enableLiveClusters {
@@ -2138,6 +2184,7 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_SESSION_NAME_KEY, Value: sessionName.Value})
 	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_KIND_KEY, Value: ownerKind.Value})
 	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_NAME_KEY, Value: ownerName.Value})
+	setArchiveSourceCookie(req.Request, resp, source)
 
 	if sessionName.Value == "live" {
 		// Always query K8s to get the service name to prevent SSRF attacks.
@@ -2169,11 +2216,6 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 			req.SetAttribute(ATTRIBUTE_AUTH_TOKEN, authToken)
 		}
 	}
-	req.SetAttribute(COOKIE_CLUSTER_NAME_KEY, clusterName.Value)
-	req.SetAttribute(COOKIE_SESSION_NAME_KEY, sessionName.Value)
-	req.SetAttribute(COOKIE_CLUSTER_NAMESPACE_KEY, clusterNamespace.Value)
-	req.SetAttribute(COOKIE_OWNER_KIND_KEY, ownerKind.Value)
-	req.SetAttribute(COOKIE_OWNER_NAME_KEY, ownerName.Value)
 	logrus.Infof("Request URL %s", req.Request.URL.String())
 	chain.ProcessFilter(req, resp)
 }
@@ -2455,8 +2497,6 @@ func formatMemory(memBytes float64) string {
 }
 
 func (s *ServerHandler) getTasksTimeline(req *restful.Request, resp *restful.Response) {
-	clusterName := req.Attribute(COOKIE_CLUSTER_NAME_KEY).(string)
-	clusterNamespace := req.Attribute(COOKIE_CLUSTER_NAMESPACE_KEY).(string)
 	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
 
 	if sessionName == "live" {
@@ -2467,7 +2507,7 @@ func (s *ServerHandler) getTasksTimeline(req *restful.Request, resp *restful.Res
 	jobID := req.QueryParameter("job_id")
 	download := req.QueryParameter("download")
 
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterName, clusterNamespace, sessionName)
+	clusterSessionKey := requestClusterInfo(req).SessionKey()
 	snap, ok := s.sessionLoader.GetSnapshot(clusterSessionKey)
 	if !ok {
 		s.handleMissingSnapshot(resp)

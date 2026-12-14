@@ -113,6 +113,16 @@ func TestProcessSession_ServeRunningClusters(t *testing.T) {
 	}
 }
 
+// An archived source can share a name with an unrelated, currently running RayCluster.
+func TestNamedArchiveDoesNotRedirectToLive(t *testing.T) {
+	info := utils.ClusterInfo{Source: "team-a", Namespace: "default", Name: "example", SessionName: "session_2026-04-22_10-00-00_000000_1"}
+	p := NewSessionProcessor(&mockStorageReader{}, newFakeK8sClient(t, rayCluster(info.Namespace, info.Name)), false)
+	status, snapshot, err := p.ProcessSession(t.Context(), info)
+	if err != nil || status != SessionStatusProcessedRunning || snapshot == nil {
+		t.Fatalf("named archive returned status %v, snapshot present %t, error %v", status, snapshot != nil, err)
+	}
+}
+
 // TestProcessSession_ClusterStateCheckError verifies that a failed RayCluster
 // GET fails the load only in live cluster mode. When running clusters are served
 // from storage, the session is still loaded and marked running for revalidation.
