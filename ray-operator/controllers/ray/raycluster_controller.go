@@ -168,8 +168,6 @@ func rayClusterSuspendCommitted(instance *rayv1.RayCluster) bool {
 	return !features.Enabled(features.RayClusterStatusConditions) && utils.IsRayClusterSuspendOrIdleSuspend(instance)
 }
 
-// rayClusterSuspendBlocksCreation reports whether creation of underlying resources
-// should be blocked for the RayCluster.
 func rayClusterSuspendBlocksCreation(instance *rayv1.RayCluster) bool {
 	if rayClusterSuspendCommitted(instance) {
 		return true
@@ -181,8 +179,6 @@ func rayClusterSuspendBlocksCreation(instance *rayv1.RayCluster) bool {
 		utils.IsRayClusterSuspendOrIdleSuspend(instance)
 }
 
-// deleteServicesForSuspend only issues the deletions. Whether they have finished is
-// remainingServicesForSuspend's question, and the suspend state machine's to act on.
 func (r *RayClusterReconciler) deleteServicesForSuspend(ctx context.Context, instance *rayv1.RayCluster, services []corev1.Service) error {
 	logger := ctrl.LoggerFrom(ctx)
 	for i := range services {
@@ -211,8 +207,8 @@ func (r *RayClusterReconciler) deleteServicesForSuspend(ctx context.Context, ins
 }
 
 // remainingServicesForSuspend names the Services whose teardown is still outstanding. A
-// Service that is merely terminating is still outstanding: suspension completes on the
-// objects being gone, not on the deletes having been issued.
+// terminating Service is still outstanding. Suspension completes when the objects are
+// gone, not when the deletes are issued.
 //
 // What it reports has to stay identical to what the reconcilers delete. A Service named
 // here but never deleted would hold the suspension open forever.
@@ -257,7 +253,7 @@ func (r *RayClusterReconciler) remainingServicesForSuspend(ctx context.Context, 
 // suspendAwareReconcileFuncs orders one reconcile pass. A Pod may only start once the
 // resources it references exist, which is why creation reconciles it last.
 //
-// During a teardown the order carries weight the creation order does not: the caller
+// During a teardown the order matters more than during creation. The caller
 // stops at the first error, so anything the suspend conditions wait on has to run
 // before anything that can fail for reasons of its own. Otherwise a single unrelated
 // failure leaves the Services undeleted and the cluster unable to resume.
@@ -1023,7 +1019,7 @@ func (r *RayClusterReconciler) reconcileServeService(ctx context.Context, instan
 		return nil
 	}
 
-	// The annotation gate above is load-bearing here: during an incremental upgrade the
+	// The annotation gate above is required here. During an incremental upgrade the
 	// RayService controller owns a per-cluster serve Service under this same name, and
 	// only the annotation tells the two apart.
 	if rayClusterSuspendCommitted(instance) {
@@ -1061,7 +1057,7 @@ func (r *RayClusterReconciler) reconcileServeService(ctx context.Context, instan
 
 // Return nil only when the headless service for multi-host worker groups is successfully created or already exists.
 func (r *RayClusterReconciler) reconcileHeadlessService(ctx context.Context, instance *rayv1.RayCluster) error {
-	// This sits ahead of the multi-host gate, unlike the serve Service: the label is
+	// This runs before the multi-host gate, unlike the serve Service. The label is
 	// KubeRay's own, so there is no foreign Service to confuse it with, and a group that
 	// has since shrunk to a single host still has a headless Service to collect.
 	if rayClusterSuspendCommitted(instance) {
@@ -1166,7 +1162,7 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 	}
 
 	if features.Enabled(features.RayClusterStatusConditions) && utils.FindRayClusterSuspendStatus(instance) == rayv1.RayClusterSuspended {
-		// Release here too: this is the retry path when the release above failed, and the
+		// Release here too. This is the retry path when the release above failed, and the
 		// only path for a cluster that was already Suspended when this operator started.
 		return r.cleanupBatchSchedulerResources(ctx, instance)
 	}
@@ -2349,8 +2345,8 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 		switch suspendStatus {
 		case rayv1.RayClusterSuspending:
 			if len(runtimePods.Items) == 0 {
-				// Provisioned describes the Pods, so it answers as soon as they are gone,
-				// whatever the Services are still doing.
+				// Provisioned describes the Pods, so it becomes False as soon as they are gone,
+				// even if Services remain.
 				meta.SetStatusCondition(&newInstance.Status.Conditions, metav1.Condition{
 					Type:    string(rayv1.RayClusterProvisioned),
 					Status:  metav1.ConditionFalse,
@@ -2416,14 +2412,14 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 		}
 	}
 
-	// Keep the deprecated .Status.State Pod-gated for Kueue compatibility: Kueue reads
+	// Keep the deprecated .Status.State Pod-gated for Kueue compatibility. Kueue reads
 	// Ready as the RayCluster's active signal, and nothing else writes this field back
 	// down, so delaying it for the Service teardown would delay the quota release.
 	if utils.IsRayClusterSuspendOrIdleSuspend(newInstance) && len(runtimePods.Items) == 0 {
 		newInstance.Status.State = rayv1.Suspended
 	}
 
-	// Read from what this reconcile observed, not from the status being computed: the
+	// Read from what this reconcile observed, not from the status being computed. The
 	// resume pass clears the suspend conditions above, while the head Service only comes
 	// back on the following reconcile.
 	headServiceOptional := rayClusterSuspendBlocksCreation(instance) || reconcileErr != nil
@@ -2513,7 +2509,6 @@ func (r *RayClusterReconciler) updateEndpoints(ctx context.Context, instance *ra
 			}
 		}
 	} else if headServiceOptional {
-		// Endpoints that outlive the Service they were read from are worse than none.
 		logger.Info("updateEndpoints: The head Service is absent because this RayCluster is suspended. Clearing RayCluster status.endpoints", "serviceSelectors", filterLabels)
 		instance.Status.Endpoints = nil
 	} else {

@@ -28,7 +28,7 @@ type RayClusterSpec struct {
 	// +optional
 	Suspend *bool `json:"suspend,omitempty"`
 	// IdleSuspend indicates whether a RayCluster should be suspended due to idleness.
-	// An idle-suspended RayCluster is torn down the same way as a suspended one: its head
+	// An idle-suspended RayCluster is torn down the same way as a suspended one. Its head
 	// and worker Pods and the Kubernetes Services that expose them are deleted.
 	// +optional
 	IdleSuspend *bool `json:"idleSuspend,omitempty"`

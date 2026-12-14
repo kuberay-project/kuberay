@@ -572,8 +572,8 @@ var _ = Context("Inside the default namespace", func() {
 	testSuspendRayCluster := func(withConditionDisabled bool) {
 		ctx := context.Background()
 		namespace := "default"
-		// envtest runs no garbage collector, so a deleted RayCluster's resources outlive
-		// the spec that made them. Without distinct names the second mode would inherit
+		// envtest runs no garbage collector, so a deleted RayCluster's resources remain
+		// after the RayCluster is gone. Without distinct names the second mode would inherit
 		// them and pass its assertions before doing any work.
 		clusterName := "raycluster-suspend"
 		if withConditionDisabled {
@@ -665,7 +665,6 @@ var _ = Context("Inside the default namespace", func() {
 				// rayCluster.Status.Head.PodName will be cleared.
 				// rayCluster.Status.Head.PodIP will also be cleared, but we don't test it here since we don't have IPs in tests.
 				Expect(rayCluster.Status.Head.PodName).To(BeEmpty())
-				// The status derived from the head Service goes with it.
 				Expect(rayCluster.Status.Head.ServiceName).To(BeEmpty())
 				Expect(rayCluster.Status.Endpoints).To(BeEmpty())
 			}
@@ -822,7 +821,7 @@ var _ = Context("Inside the default namespace", func() {
 				Eventually(findRayClusterSuspendStatus, time.Second*3, time.Millisecond*500).
 					WithArguments(ctx, rayCluster).Should(Equal(rayv1.RayClusterSuspending))
 
-				// Both teardowns answer to the same condition, so this one proceeds even
+				// Both teardowns are gated on the same condition, so this one proceeds even
 				// while the Pods are pinned by finalizers.
 				Eventually(numHeadServices, time.Second*3, time.Millisecond*500).
 					Should(Equal(0), fmt.Sprintf("head services %v", headServices.Items))
@@ -865,7 +864,6 @@ var _ = Context("Inside the default namespace", func() {
 				}
 				Expect(newNames).NotTo(ConsistOf(oldNames))
 
-				// The head Service comes back with them.
 				Eventually(numHeadServices, time.Second*3, time.Millisecond*500).
 					Should(Equal(1), fmt.Sprintf("head services %v", headServices.Items))
 			})

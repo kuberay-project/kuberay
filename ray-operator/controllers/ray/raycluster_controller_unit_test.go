@@ -1248,7 +1248,7 @@ func TestReconcileHeadlessService(t *testing.T) {
 	assert.Len(t, serviceList.Items, 1, "Service list len is wrong")
 }
 
-// withSuspend builds the RayCluster shapes the suspend lifecycle actually produces.
+// withSuspend builds the RayCluster shapes the suspend lifecycle produces.
 // Conditions take an explicit status instead of being removed, because that is what
 // the controller persists: a resumed RayCluster still carries a RayClusterSuspended
 // condition, only with its status flipped to False.
@@ -1318,8 +1318,6 @@ func TestRayClusterSuspendPredicates(t *testing.T) {
 			wantBlocksCreate: false,
 		},
 		{
-			// Without the status conditions there is no commit point to wait for, so
-			// .Spec.Suspend drives the deletion directly.
 			name:             "gate disabled, suspend requested",
 			suspend:          true,
 			gateEnabled:      false,
@@ -1367,10 +1365,10 @@ func TestRayClusterSuspendPredicates(t *testing.T) {
 	}
 }
 
-// TestRayClusterSuspendPredicatesIgnoreClearedConditions guards a trap: since a
-// cleared condition is kept with a False status rather than dropped, predicates that
-// looked for its presence would leave every RayCluster that has ever been suspended
-// permanently unable to rebuild itself.
+// TestRayClusterSuspendPredicatesIgnoreClearedConditions checks this case. A
+// cleared condition is kept with a False status rather than dropped. A predicate that
+// checked for its presence would match every RayCluster that has ever been suspended,
+// and the controller would never recreate its resources.
 func TestRayClusterSuspendPredicatesIgnoreClearedConditions(t *testing.T) {
 	setupTest(t)
 	features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
@@ -1385,8 +1383,6 @@ func TestRayClusterSuspendPredicatesIgnoreClearedConditions(t *testing.T) {
 	assert.False(t, rayClusterSuspendBlocksCreation(cluster))
 }
 
-// TestReconcileServicesOnSuspend covers the Service teardown that brings RayCluster
-// suspension in line with the other KubeRay CRs.
 func TestReconcileServicesOnSuspend(t *testing.T) {
 	setupTest(t)
 
@@ -1512,8 +1508,6 @@ func TestReconcileServicesOnSuspend(t *testing.T) {
 		reconcileServices(t, r, cluster)
 		require.Len(t, serviceNames(t, fakeClient, cluster.Namespace), 3)
 
-		// The spec asks for suspension but nothing has committed to it yet, so the user
-		// can still change their mind at no cost.
 		reconcileServices(t, r, withSuspend(cluster, true, nil))
 		assert.Len(t, serviceNames(t, fakeClient, cluster.Namespace), 3, "deletion must wait for the RayClusterSuspending commit point")
 	})
@@ -1547,7 +1541,6 @@ func TestReconcileServicesOnSuspend(t *testing.T) {
 		reconcileServices(t, r, withSuspend(baseCluster, false, suspended))
 		require.Empty(t, serviceNames(t, fakeClient, cluster.Namespace), "the Services must not return before the condition is cleared")
 
-		// Now that the status agrees, the Services return.
 		reconcileServices(t, r, withSuspend(baseCluster, false, resumed))
 		assert.Len(t, serviceNames(t, fakeClient, cluster.Namespace), 3)
 	})
@@ -1577,7 +1570,6 @@ func TestReconcileServicesOnSuspend(t *testing.T) {
 	t.Run("does not delete Services this RayCluster does not own", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
 
-		// Wearing KubeRay's labels is enough to be adopted, but adopting is not owning.
 		cluster := baseCluster.DeepCopy()
 		foreignHeadService := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1996,7 +1988,6 @@ func TestGetHeadServiceIPAndName(t *testing.T) {
 			returnsError: true,
 		},
 		{
-			// The absence is expected, so it must not cost the caller its status write.
 			name:                "get empty head Service info if the head Service is optional",
 			services:            []runtime.Object{},
 			expectedIP:          "",
@@ -2012,7 +2003,6 @@ func TestGetHeadServiceIPAndName(t *testing.T) {
 			returnsError: true,
 		},
 		{
-			// Ambiguity is a real problem either way.
 			name:                "get error if there's more than one head Service even when optional",
 			services:            append(testServices, extraHeadService),
 			expectedIP:          "",
@@ -5960,7 +5950,6 @@ func TestCalculateStatusSuspendWaitsForOwnedServices(t *testing.T) {
 			rayv1.RayClusterProvisioned: metav1.ConditionTrue,
 		})
 
-		// A LoadBalancer Service commonly stays terminating while its finalizer runs.
 		terminating := headService(t)
 		terminating.Finalizers = []string{"service.kubernetes.io/load-balancer-cleanup"}
 		r := newReconciler(cluster, terminating)
@@ -5972,14 +5961,12 @@ func TestCalculateStatusSuspendWaitsForOwnedServices(t *testing.T) {
 		newInstance, err := r.calculateStatus(ctx, cluster, nil)
 		require.NoError(t, err)
 		assert.False(t, meta.IsStatusConditionTrue(newInstance.Status.Conditions, string(rayv1.RayClusterSuspended)))
-		// Provisioned describes the Pods, which are already gone.
 		assert.False(t, meta.IsStatusConditionTrue(newInstance.Status.Conditions, string(rayv1.RayClusterProvisioned)))
 	})
 
 	t.Run("the blocking Services are named in the Suspending condition", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
 
-		// A stalled suspension has to say which Service it is waiting on.
 		cluster := withSuspend(baseCluster, true, suspending)
 
 		r := newReconciler(cluster, headService(t))
@@ -5994,7 +5981,6 @@ func TestCalculateStatusSuspendWaitsForOwnedServices(t *testing.T) {
 	t.Run("a missing head Service is still an error outside a suspension", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
 
-		// The head Service is only optional while the suspension explains its absence.
 		cluster := baseCluster.DeepCopy()
 
 		r := newReconciler(cluster)
@@ -6049,8 +6035,6 @@ func TestCalculateStatusSuspendWaitsForOwnedServices(t *testing.T) {
 
 		cluster := withSuspend(baseCluster, true, suspending)
 
-		// A Service that only matches the labels is adopted but not owned. Suspension
-		// does not delete it, so it must not be waited for either.
 		foreign := headService(t)
 		foreign.OwnerReferences[0].UID = "a-different-raycluster-uid"
 
@@ -6115,7 +6099,7 @@ func TestSuspendAwareReconcileFuncsOrdering(t *testing.T) {
 		funcs := r.suspendAwareReconcileFuncs(withSuspend(testRayCluster, true, suspending))
 
 		// The caller stops at the first error, so an unrelated failure placed ahead of
-		// the teardown would strand the suspension.
+		// the teardown would leave the suspension unfinished.
 		pods := indexOf(t, funcs, "reconcilePods")
 		assert.Equal(t, 0, pods, "freeing the Pods is what suspending is for")
 		for _, svc := range []string{"reconcileHeadService", "reconcileHeadlessService", "reconcileServeService"} {

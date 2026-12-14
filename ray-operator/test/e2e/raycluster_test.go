@@ -111,7 +111,7 @@ func TestRayClusterSuspend(t *testing.T) {
 
 	// Suspending releases the quota the Pods hold and takes the Services that expose
 	// them with it. This cluster is single-host and has no serve Service, so the head
-	// Service is the only one to look for - and the only one this selector would match.
+	// Service is the only one to look for. It is also the only one this selector would match.
 	g.Eventually(Pods(test, namespace.Name,
 		LabelSelector(utils.RayClusterLabelKey+"="+rayCluster.Name)), TestTimeoutMedium).
 		Should(BeEmpty())
@@ -132,7 +132,6 @@ func TestRayClusterSuspend(t *testing.T) {
 	g.Eventually(RayCluster(test, namespace.Name, rayCluster.Name), TestTimeoutMedium).
 		Should(WithTransform(StatusCondition(rayv1.RayClusterProvisioned), MatchCondition(metav1.ConditionTrue, rayv1.AllPodRunningAndReadyFirstTime)))
 
-	// Resuming re-creates the Services that were deleted during suspension.
 	g.Eventually(Services(test, namespace.Name,
 		LabelSelector(utils.RayClusterLabelKey+"="+rayCluster.Name)), TestTimeoutMedium).
 		ShouldNot(BeEmpty())
