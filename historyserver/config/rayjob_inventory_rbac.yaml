@@ -1,0 +1,25 @@
+# Opt-in RBAC for --enable-rayjob-inventory.
+#
+# Apply this only on History Servers that run with the flag set. The inventory is
+# read-only: this grants list access to RayJobs and no mutation verbs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rayjob-reader
+rules:
+- apiGroups: ["ray.io"]
+  resources: ["rayjobs"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: historyserver-rayjob-reader
+subjects:
+- kind: ServiceAccount
+  name: historyserver
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rayjob-reader

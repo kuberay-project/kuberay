@@ -81,3 +81,16 @@ type FormattedClusterStatusResponse struct {
 type FormattedClusterStatusData struct {
 	ClusterStatus string `json:"clusterStatus"`
 }
+
+// RayJobInventoryEntry is one read-only row of the opt-in RayJob inventory.
+// A RayJob can exist without a RayCluster or a collected session, so Sessions is
+// empty and HistoryAvailable false until the collector uploads one.
+type RayJobInventoryEntry struct {
+	Namespace           string   `json:"namespace"`
+	Name                string   `json:"name"`
+	JobStatus           string   `json:"jobStatus"`
+	JobDeploymentStatus string   `json:"jobDeploymentStatus"`
+	RayCluster          string   `json:"rayCluster,omitempty"`
+	Sessions            []string `json:"sessions"`
+	HistoryAvailable    bool     `json:"historyAvailable"`
+}

@@ -167,6 +167,22 @@ curl "http://localhost:8080/livez"
 curl "http://localhost:8080/clusters"
 ```
 
+### List RayJobs (opt-in)
+
+With `--enable-rayjob-inventory=true` and the RayJob RBAC in
+`config/rayjob_inventory_rbac.yaml`, the History Server lists RayJob resources, including
+jobs that have no RayCluster or collected session yet:
+
+```bash
+curl "http://localhost:8080/rayjobs"
+```
+
+Each entry carries `namespace`, `name`, `status.jobStatus`, `status.jobDeploymentStatus`,
+the associated `rayCluster`, and the stored `sessions` that belong to the job (empty with
+`historyAvailable: false` when nothing has been collected). `live` appears in `sessions`
+only when the job's RayCluster is still running and `--enable-live-clusters` is set. The
+inventory is read-only: it never submits, stops, suspends or deletes a RayJob.
+
 ### Enter a Session (Dead Cluster)
 
 ```bash

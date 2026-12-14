@@ -62,6 +62,22 @@ func (c *ClientManager) ListRayClusters(ctx context.Context, opts ...client.List
 	return list, nil
 }
 
+func (c *ClientManager) ListRayJobs(ctx context.Context, opts ...client.ListOption) ([]*rayv1.RayJob, error) {
+	list := []*rayv1.RayJob{}
+	for _, cl := range c.clients {
+		listOfRayJobs := rayv1.RayJobList{}
+		err := cl.List(ctx, &listOfRayJobs, opts...)
+		if err != nil {
+			logrus.Errorf("Failed to list RayJobs: %v", err)
+			return nil, err
+		}
+		for _, rayJob := range listOfRayJobs.Items {
+			list = append(list, &rayJob)
+		}
+	}
+	return list, nil
+}
+
 func (c *ClientManager) GetRayCluster(ctx context.Context, namespace, name string) (*rayv1.RayCluster, error) {
 	var rayCluster rayv1.RayCluster
 	if err := c.Client().Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &rayCluster); err != nil {
