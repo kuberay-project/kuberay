@@ -18,14 +18,17 @@ gives the reason.
 ## Run
 
 Work in `OUT/work/` and use its absolute path. Shell state does not carry over between calls, so
-start each call with `cd <work> && export KUBECONFIG=<work>/kubeconfig`. `kind create cluster` writes
-that file, so every cluster you use is your own.
+start each call with
+`cd <work> && export KUBECONFIG=<work>/kubeconfig HELM_CONFIG_HOME=<work>/helm/config HELM_CACHE_HOME=<work>/helm/cache`.
+`kind create cluster` writes the kubeconfig, so every cluster you use is your own. Helm keeps its
+repositories in the work folder too, so runs at the same time do not share them, and the user's own
+Helm setup stays as it is.
 
 1. Create the cluster: `kind create cluster --name CLUSTER`.
 2. Install the candidate, and wait until the operator Deployment is `Available`:
 
    ```sh
-   helm repo add kuberay https://ray-project.github.io/kuberay-helm/
+   helm repo add kuberay https://kuberay-project.github.io/kuberay-helm/
    helm repo update kuberay
    helm install kuberay-operator kuberay/kuberay-operator --version <TAG without v>
    ```

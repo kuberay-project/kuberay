@@ -254,8 +254,11 @@ See [helm-chart.md](./helm-chart.md) for the end-to-end workflow. Below are step
 
 ### Step 8: Validate the Release
 
-The [`release-test`](../../.agents/skills/release-test/SKILL.md) agent skill automates this step. Run
-`/release-test <tag>` in a coding agent, like Claude Code, at the repository root:
+The [`release-test`](../../.agents/skills/release-test/SKILL.md) agent skill automates the first four
+manual steps at the end of this section: it checks the Helm charts and installs them on a kind
+cluster. It also runs the docs and the samples. A human still does manual steps 5 and 6: the Go
+module check and the PR for the upgrade tests. Run `/release-test <tag>` in a coding agent, like
+Claude Code, at the repository root:
 
 1. It writes `release-test/results/<tag>/plan.md`. The plan marks every KubeRay page on docs.ray.io
    and every sample in `ray-operator/config/samples/` as `run`, `manual` (needs a GPU, a TPU, a cloud
@@ -277,7 +280,8 @@ The [`release-test`](../../.agents/skills/release-test/SKILL.md) agent skill aut
 
 It needs kind, kubectl, helm, git, Docker and Python 3, and about 4 CPUs per run. It runs up to
 three pages or samples at once. Don't start two runs for the same tag at the same time. `release-test/` is a local work folder that git ignores. To run some again, use
-`/release-test <tag> <page>... samples/<sample>...`. The manual steps below are still the fallback.
+`/release-test <tag> <page>... samples/<sample>...`. When the skill cannot run, do manual steps
+1 to 4.
 
 Perform basic validation to ensure the released artifacts work together.
 
@@ -352,5 +356,6 @@ Announce the new release in the [kuberay Slack channel](https://ray.slack.com/ar
 ### Step 11: Update ray.io documentation
 
 Update all references to the KubeRay version in the ray.io documentation.
-`release-test/results/<tag>/versions.md` from Step 8 lists every reference to update. `REPORT.md` lists
+`release-test/results/<tag>/versions.md` from Step 8 lists every reference to update, and the links
+that pin a file to a version and should point at `master` instead. `REPORT.md` lists
 the broken pages and the minor findings to fix at the same time.

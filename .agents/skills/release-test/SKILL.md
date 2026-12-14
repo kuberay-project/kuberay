@@ -34,12 +34,13 @@ are examples of the format, not results of a run.
 
 ## 1. Set up
 
-1. Check that the release exists. Stop if the chart is not listed:
+1. Check that the release exists. Stop unless all three charts are listed: `kuberay-operator`,
+   `ray-cluster` and `kuberay-apiserver`.
 
    ```sh
-   helm repo add kuberay https://ray-project.github.io/kuberay-helm/
+   helm repo add --force-update kuberay https://kuberay-project.github.io/kuberay-helm/
    helm repo update kuberay
-   helm search repo kuberay/kuberay-operator --devel --version <TAG without v>
+   helm search repo kuberay/ --devel --version <TAG without v>
    ```
 
 2. Get the tags: `git fetch --tags https://github.com/kuberay-project/kuberay`
@@ -59,19 +60,24 @@ are examples of the format, not results of a run.
    twice:
 
    ```sh
-   git -C RAY grep -h -o -E -- '--version [0-9]+\.[0-9]+\.[0-9]+' -- doc/source/kuberay | sort | uniq -c | sort -rn
+   git -C RAY grep -h -o -E -e '--version [0-9]+\.[0-9]+\.[0-9]+' -- doc/source/kuberay | sort | uniq -c | sort -rn
    ```
 
 5. Delete the kind clusters that an interrupted run left in `RES`. Each run deletes its own cluster at
-   the end, and a run that stops early does not. A kubeconfig in a `work/` folder still opens its
-   cluster only when that cluster was made by a run in this `RES`. So never run two release tests on
-   the same `RES` at once: this would delete the clusters of the other one.
+   the end, and a run that stops early does not. kind gives each cluster its own API server port on
+   the host. A kubeconfig in a `work/` folder has the port of the cluster that its run made, and the
+   cluster's control-plane container keeps that port, even when Docker has stopped it. So a cluster
+   whose port matches is one that a run in this `RES` made. Never run two release tests on the same
+   `RES` at once: this would delete the clusters of the other one.
 
    ```sh
    find RES -path '*/work/kubeconfig' 2>/dev/null | while read -r k; do
      for c in $(grep -o 'kind-rt-[0-9]*' "$k" | sort -u); do
-       if kubectl --kubeconfig "$k" --context "$c" --request-timeout=5s get nodes >/dev/null 2>&1; then
-         KUBECONFIG="$k" kind delete cluster --name "${c#kind-}"
+       name=${c#kind-}
+       port=$(kubectl --kubeconfig "$k" --context "$c" config view --minify -o jsonpath='{.clusters[0].cluster.server}' | sed 's/.*://')
+       bound=$(docker inspect -f '{{(index .HostConfig.PortBindings "6443/tcp" 0).HostPort}}' "$name-control-plane" 2>/dev/null)
+       if [ -n "$port" ] && [ "$port" = "$bound" ]; then
+         KUBECONFIG="$k" kind delete cluster --name "$name"
        fi
      done
    done
@@ -106,8 +112,8 @@ page runs it:
 ```sh
 for f in $(git ls-tree -r --name-only TAG -- ray-operator/config/samples | grep -E '\.ya?ml$'); do
   name=$(basename "$f" | sed 's/\./\\./g')
-  pages=$(git -C RAY grep -E -- "(^|[^A-Za-z0-9._-])$name" -- doc/source/kuberay | grep -E 'kubectl|curl|wget|helm' \
-    | cut -d: -f1 | sort -u | sed 's|^doc/source/kuberay/||' | paste -sd, - | sed 's/,/, /g')
+  pages=$(git -C RAY/doc/source/kuberay grep -l -E -e "(^|[^A-Za-z0-9._-])$name" --and -e 'kubectl|curl|wget|helm' \
+    | paste -sd, - | sed 's/,/, /g')
   echo "${f#ray-operator/config/samples/}: ${pages:--}"
 done
 ```
@@ -122,15 +128,16 @@ follows its pages: `run` when at least one of them is `run`, and `manual` otherw
 - `none`: the file has no RayCluster, RayJob, RayService or RayCronJob. It only helps another sample.
 - `manual`: the sample asks for a GPU or a TPU (`nvidia.com/gpu`, `google.com/tpu`), or it needs a
   cloud cluster, a cloud bucket, gVisor or real credentials. It is also `manual` when it needs
-  something installed first, like a scheduler or a Gateway controller, and its comments do not give
-  the commands. Find the candidates with this, then decide from the lines around each match:
+  something installed or created first, like a scheduler, a Gateway controller, or a RayCluster that
+  a RayJob selects with `clusterSelector`, and its comments do not give the commands. Find the
+  candidates with this, then decide from the lines around each match:
 
   ```sh
-  git grep -l -i -E 'nvidia\.com/gpu|google\.com/tpu|gke|gcsfuse|gs://|s3://|bucket|gvisor|hf_token|scheduler|yunikorn|volcano|kueue|gateway' TAG -- ray-operator/config/samples
+  git grep -l -i -E 'nvidia\.com/gpu|google\.com/tpu|gke|gcsfuse|gs://|s3://|bucket|gvisor|hf_token|scheduler|yunikorn|volcano|kueue|gateway|clusterSelector' TAG -- ray-operator/config/samples
   ```
 
-  A Ray resource like `num-gpus: "2"` asks for no real GPU, and a comment that names a cloud as one
-  example does not need that cloud.
+  A Ray resource like `num-gpus: "2"` asks for no real GPU, a comment that names a cloud as one
+  example does not need that cloud, and a `clusterSelector` in a comment selects nothing.
 - `run`: all other samples.
 
 ```markdown
@@ -177,46 +184,57 @@ In `RAY/doc/source/kuberay/` and `init-config.sh`, find every KubeRay version th
 
 - `--version` of the `kuberay/kuberay-operator`, `kuberay/ray-cluster` and `kuberay/kuberay-apiserver`
   charts
-- links and refs to samples: `kuberay/vX/` and `refs/tags/vX/` in raw.githubusercontent.com,
-  `blob/vX/` and `tree/vX/` URLs, release branches like `kuberay/release-1.4/`, `?ref=vX`,
-  `targetRevision`, image tags like `kuberay/operator:vX`, `releases/download/vX/`
+- the `?ref=vX` of a Kustomize install, `targetRevision`, image tags like `kuberay/operator:vX`, and
+  `releases/download/vX/`
 - text that names the version the page uses, like "This guide uses KubeRay vX"
 
 Versions used in other ways are not old: minimum versions and history ("requires KubeRay 1.6.0 or
 newer", "Starting with KubeRay 1.6.0", deprecation notes), `references/api.md` (a ray bot updates it
 from the release tag), and versions of Ray and other tools.
 
+Links to files in this repository, like the sample YAMLs, follow another rule: they point at
+`master`, so a release does not change them. A link that pins such a file to a version or a release
+branch goes to Links to unpin, whatever its version, `NEW` too: `kuberay/vX/` and `refs/tags/vX/` in
+raw.githubusercontent.com, `blob/vX/` and `tree/vX/` URLs, and release branches like
+`kuberay/release-1.4/` and `refs/heads/release-1.4/`.
+
+To fill the At master column, get KubeRay master:
+`git fetch https://github.com/kuberay-project/kuberay master`. `FETCH_HEAD` is then its newest
+commit. At master is `yes` when `git cat-file -e FETCH_HEAD:<path>` finds the path. It is `no` when
+the file moved or is gone: then a human finds the new path.
+
 Write `RES/versions.md`:
 
 ```markdown
 # KubeRay versions in the docs
 
-The docs install 1.7.0. The release is 1.8.0. 95 references in 31 files are older.
+The docs install 1.7.0. The release is 1.8.0. 95 references in 31 files are older. 6 links in 3 files
+pin a file to a version.
 
 | Page | Line | Text | Version |
 |---|---|---|---|
 | user-guides/observability.md | 51 | `helm upgrade kuberay-operator kuberay/kuberay-operator --version 1.2.2 \` | 1.2.2 |
+
+## Links to unpin
+
+| Page | Line | Link | At master |
+|---|---|---|---|
+| user-guides/gcs-persistent-ft.md | 88 | `blob/release-1.3/ray-operator/config/samples/ray-cluster.persistent-redis.yaml` | yes |
 
 ## Kept
 
 | Page | Line | Version | Why |
 |---|---|---|---|
 | user-guides/mtls.md | 29 | 1.7.0 | minimum version for the guide |
-
-## Pin candidates
-
-Links to a file at KubeRay master that exists at the tag:
-
-- examples/rayjob-agent-sandbox.md:144 `ray-operator/config/samples/agent-sandbox/sandbox.yaml`
 ```
 
 Kept lists the lines that have `OLD` but use it in another way. These are the lines a version bump
 could change by mistake. This step is done when every match of `git -C RAY grep -n -F OLD` in those
-files is a row in one of the two tables.
+files is a row in one of the three tables, and every match of this is a row in Links to unpin:
 
-Pin candidates lists every link to a file at KubeRay master, in any form (`kuberay/master/`,
-`refs/heads/master/`, `blob/master/`, `tree/master/`), whose file exists at the tag
-(`git cat-file -e TAG:<path>`). A human can pin these links to the release.
+```sh
+git -C RAY grep -n -E 'kuberay/(blob/|tree/|refs/tags/|refs/heads/)*(v[0-9]+\.[0-9]+|release-[0-9])' -- doc/source/kuberay python/ray/autoscaler/kuberay/init-config.sh
+```
 
 ## 4. Read the release's commits
 
@@ -239,7 +257,11 @@ Each page and each sample runs in its own subagent. A page follows
 the subagent runs its commands in its own work folder. Give each one a kind cluster name `rt-<n>`
 that no running subagent uses and that `kind get clusters` does not list. A cheaper model is enough.
 Each run creates its own kind cluster, so run at most 3 at once, and at most the CPU count from
-`docker info` divided by 4.
+`docker info --format '{{.NCPU}}'` divided by 4, rounded down. Always run at least 1.
+
+Pages forward ports to this host, and two runs must not use the same port. So also give each page
+subagent one of these ranges of local ports as `PORTS`, one that no running subagent has:
+`21100-21109`, `21200-21209` or `21300-21309`.
 
 Each subagent replies with its report. Save it as the `report.md` above. The `status` in its front
 matter is `pass` or `fail`. It is `manual` or `none` when the page or the sample turns out different
@@ -286,7 +308,7 @@ other 54 run with a page.
 - Unstable: 1, samples/ray-cronjob-timezone.sample: the head Pod was `OOMKilled` in the first run, and
   the rerun passed.
 - Minor findings: 20 in 14 pages and 1 sample.
-- Old versions: 95 references in 31 files.
+- Old versions: 95 references in 31 files. Links to unpin: 6 in 3 files.
 - Doc changes from the release: 1 needs an update.
 - New features without a page: 3, 2 of them not tested.
 
@@ -341,8 +363,8 @@ the samples.
 
 95 references in 31 files use a KubeRay version older than 1.8.0. [versions.md](versions.md) lists
 them all. Older than 1.7.0: user-guides/observability.md:51 (1.2.2),
-troubleshooting/troubleshooting.md:126 (1.6.0). It also lists 44 links to files at KubeRay master that
-can be pinned to the release.
+troubleshooting/troubleshooting.md:126 (1.6.0). It also lists 6 links in 3 files that pin a file to a
+version or a release branch. They should point at `master`.
 
 ## Doc changes from the release
 
@@ -363,8 +385,8 @@ human to run, has nothing to run or did not run.
 
 ## For a human to run
 
-GPU, TPU, cloud and credential pages and samples do not run here. A human runs each one on what it
-needs and records the result.
+These pages and samples need something that this run does not have, like a GPU, a cloud or
+credentials. A human runs each one on what it needs and records the result.
 
 | Page or sample | Needs | Samples the page runs |
 |---|---|---|

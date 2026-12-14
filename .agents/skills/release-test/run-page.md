@@ -1,11 +1,11 @@
 # Run one docs page
 
 You get a page (its path under `doc/source/kuberay/`), `TAG`, `OLD`, `RAY`, `RES` (see the
-release-test skill) and a kind cluster name `CLUSTER`. Run the page like a reader would, with the
-release candidate, and reply with a report of what you found. The main agent saves it as
-`OUT/report.md`. `OUT` is `RES/` plus the page path without the extension, like
-`RES/getting-started/raycluster-quick-start/`. Leave the docs as they are, and put the files your
-commands create in `OUT/work/`.
+release-test skill), a kind cluster name `CLUSTER` and local ports `PORTS`, like `21100-21109`. Run
+the page like a reader would, with the release candidate, and reply with a report of what you
+found. The main agent saves it as `OUT/report.md`. `OUT` is `RES/` plus the page path without the
+extension, like `RES/getting-started/raycluster-quick-start/`. Leave the docs as they are, and put
+the files your commands create in `OUT/work/`.
 
 ## Read
 
@@ -16,8 +16,11 @@ pages. For these two, the report is only the front matter and the Verdict, which
 ## Run the commands as written
 
 Work in `OUT/work/` and use its absolute path. Shell state does not carry over between calls, so
-start each call with `cd <work> && export KUBECONFIG=<work>/kubeconfig`. `kind create cluster` writes
-that file, so every cluster you use is your own.
+start each call with
+`cd <work> && export KUBECONFIG=<work>/kubeconfig HELM_CONFIG_HOME=<work>/helm/config HELM_CACHE_HOME=<work>/helm/cache`.
+`kind create cluster` writes the kubeconfig, so every cluster you use is your own. Helm keeps its
+repositories in the work folder too, so runs at the same time do not share them, and the user's own
+Helm setup stays as it is. The work folder starts with no Helm repositories.
 
 Run the page's commands in order, exactly as written. You may only change them in these ways. The last
 column says if the change goes under Deviations in the report:
@@ -30,6 +33,8 @@ column says if the change goes under Deviations in the report:
 | no `kind create cluster` before the first kubectl or helm command | `kind create cluster --name CLUSTER` first | no |
 | a value the reader fills in (`<your-bucket>`, `$YOUR_TOKEN`) | a value you choose | yes |
 | a command that never ends (`port-forward`, `logs -f`, `--watch`, `watch`, a server) | the same command in the background; stop it when the page is done | no |
+| `kubectl port-forward` with a local port, like `8265:8265` or `8265` | the same command with a port of `PORTS` as the local port, like `21100:8265`, and from then on that port in place of the page's local port, see below | no |
+| a chart from a Helm repository that is not added yet, like `kuberay/kuberay-operator` | first the `helm repo add` and `helm repo update` commands for it, from the page that adds it, like getting-started/operator-installation | no |
 | `kubectl exec -it` | the same command without `-t`, because there is no terminal | no |
 | a command that affects more than your run (`killall kubectl`, `pkill`) | the same command, only for the processes you started | no |
 | `pip install` | the same command in a virtualenv under `OUT/work/` | no |
@@ -37,6 +42,16 @@ column says if the change goes under Deviations in the report:
 | a download for one OS and CPU, like `kubectl-ray_v1.7.0_linux_amd64.tar.gz` | the file for this machine | yes |
 | a command that installs into your home or the system, like `cp kubectl-ray ~/.local/bin` | the same into `OUT/work/bin`, and add that folder to `PATH` | no |
 | a choice of tabs, platforms or methods | each one that works on this machine and kind, see below | yes: the ones you did not run, and why |
+
+Up to 3 runs share this host, so another run can hold the local port that a page names. Then your
+`port-forward` fails, and a later `curl localhost:8265` reaches the other run's cluster. So forward
+to your own ports: no other run has `PORTS`. Give each local port of the page one port of `PORTS`,
+and keep that pair for the whole run. Send the output of `port-forward` to a log file in
+`OUT/work/`. Before the next command, check that the process still runs and that the log has a line
+like `Forwarding from 127.0.0.1:21100 -> 8265`. If it could not listen on the port, take the next
+port of `PORTS`. If it stopped later, start it again. Use your port wherever the page later uses its
+local port: in URLs like `http://localhost:8265`, in `--address` and `RAY_ADDRESS`, and in files
+that the page has you write.
 
 A reader may take any choice that the page gives, so each one that works on this machine and kind must
 work. Follow the page to its end with the first one. Then run each other one on a new cluster: delete
