@@ -3248,6 +3248,67 @@ func Test_RedisCleanup_NamespaceTerminating(t *testing.T) {
 		assert.Equal(t, 1, createCalls, "must not attempt to create Redis cleanup Job after finalizer was removed")
 	})
 
+	t.Run("Does not mutate persisted Spec when GcsFaultToleranceOptions is set", func(t *testing.T) {
+		ctx := context.Background()
+		const otherFinalizer = "example.com/hold"
+		cluster := testRayCluster.DeepCopy()
+		cluster.Annotations = nil
+		cluster.Spec.EnableInTreeAutoscaling = nil
+		cluster.Spec.GcsFaultToleranceOptions = &rayv1.GcsFaultToleranceOptions{
+			RedisAddress: "redis:6379",
+			RedisPassword: &rayv1.RedisCredential{
+				Value: "secret",
+			},
+		}
+		controllerutil.AddFinalizer(cluster, utils.GCSFaultToleranceRedisCleanupFinalizer)
+		controllerutil.AddFinalizer(cluster, otherFinalizer)
+		now := metav1.Now()
+		cluster.DeletionTimestamp = &now
+		originalSpec := *cluster.Spec.DeepCopy()
+		createCalls := 0
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster).
+			WithStatusSubresource(cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						createCalls++
+						return newNamespaceTerminatingJobError(obj.GetNamespace(), obj.GetName())
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		recorder := events.NewFakeRecorder(10)
+		r := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: recorder,
+			Scheme:   newScheme,
+		}
+
+		res, err := r.rayClusterReconcile(ctx, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assert.Equal(t, 1, createCalls)
+		assert.Empty(t, recorder.Events)
+
+		persisted := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), persisted))
+		assert.False(t, controllerutil.ContainsFinalizer(persisted, utils.GCSFaultToleranceRedisCleanupFinalizer))
+		assert.True(t, controllerutil.ContainsFinalizer(persisted, otherFinalizer))
+		assert.Equal(t, originalSpec, persisted.Spec, "removing finalizer must not persist spec mutations from buildRedisCleanupJob")
+
+		// Subsequent reconcile must pass ValidateRayClusterSpec and remain a clean no-op with no warning events.
+		res, err = r.rayClusterReconcile(ctx, persisted)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assert.Equal(t, 1, createCalls)
+		assert.Empty(t, recorder.Events)
+	})
+
 	t.Run("Keeps finalizer and retries on non-terminating Forbidden error", func(t *testing.T) {
 		ctx := context.Background()
 		cluster := newDeletingGCSFTCluster()

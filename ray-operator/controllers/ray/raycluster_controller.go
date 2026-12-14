@@ -354,7 +354,7 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 				// the redisCleanupJob is still running
 				return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, nil
 			}
-			redisCleanupJob := r.buildRedisCleanupJob(ctx, *instance)
+			redisCleanupJob := r.buildRedisCleanupJob(ctx, *instance.DeepCopy())
 			if err := r.Create(ctx, &redisCleanupJob); err != nil {
 				if errors.IsAlreadyExists(err) {
 					logger.Info("Redis cleanup Job already exists. Requeue the RayCluster CR.")
