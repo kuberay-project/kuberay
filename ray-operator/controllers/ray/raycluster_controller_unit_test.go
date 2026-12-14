@@ -1779,6 +1779,10 @@ func TestDetectOrphanedWorkerGroups(t *testing.T) {
 			name: "terminating orphaned pods are ignored",
 			pods: []corev1.Pod{makePod("orphan1", "removed", string(rayv1.WorkerNode), true)},
 		},
+		{
+			name: "worker pods with an empty group label are ignored",
+			pods: []corev1.Pod{makePod("unlabeled", "", string(rayv1.WorkerNode), false)},
+		},
 	}
 
 	for _, tc := range tests {

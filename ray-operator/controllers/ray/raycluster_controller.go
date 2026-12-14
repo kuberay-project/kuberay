@@ -2192,7 +2192,7 @@ func (r *RayClusterReconciler) reconcileOrphanedWorkerGroupCondition(instance, n
 
 // detectOrphanedWorkerGroups returns the sorted names of worker groups that still have Pods but are no longer
 // present in spec.workerGroupSpecs, together with the total number of such orphaned Pods. Pods that are already
-// being deleted are ignored.
+// being deleted, and Pods with a missing or empty ray.io/group label, are ignored.
 func detectOrphanedWorkerGroups(instance *rayv1.RayCluster, pods []corev1.Pod) ([]string, int) {
 	specGroups := make(map[string]struct{}, len(instance.Spec.WorkerGroupSpecs))
 	for _, worker := range instance.Spec.WorkerGroupSpecs {
@@ -2208,8 +2208,8 @@ func detectOrphanedWorkerGroups(instance *rayv1.RayCluster, pods []corev1.Pod) (
 		if pod.Labels[utils.RayNodeTypeLabelKey] != string(rayv1.WorkerNode) {
 			continue
 		}
-		group, ok := pod.Labels[utils.RayNodeGroupLabelKey]
-		if !ok {
+		group := pod.Labels[utils.RayNodeGroupLabelKey]
+		if group == "" {
 			continue
 		}
 		if _, present := specGroups[group]; present {
