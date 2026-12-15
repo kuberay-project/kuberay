@@ -140,6 +140,25 @@ func TestBuildServiceForHeadPod(t *testing.T) {
 
 	// BuildServiceForHeadPod should generate a headless service for a Head Pod by default.
 	assert.Equal(t, corev1.ClusterIPNone, svc.Spec.ClusterIP)
+	assert.True(t, svc.Spec.PublishNotReadyAddresses)
+}
+
+func TestBuildNonHeadlessServiceForHeadPod(t *testing.T) {
+	for _, serviceType := range []corev1.ServiceType{corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer} {
+		t.Run(string(serviceType), func(t *testing.T) {
+			cluster := instanceWithWrongSvc.DeepCopy()
+			cluster.Spec.HeadGroupSpec.ServiceType = serviceType
+
+			svc, err := BuildServiceForHeadPod(context.Background(), *cluster, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, serviceType, svc.Spec.Type)
+			assert.True(t, svc.Spec.PublishNotReadyAddresses)
+
+			serveSvc, err := BuildServeServiceForRayCluster(context.Background(), *cluster)
+			require.NoError(t, err)
+			assert.False(t, serveSvc.Spec.PublishNotReadyAddresses)
+		})
+	}
 }
 
 // Test that default ports are applied when none are specified. The metrics
@@ -198,6 +217,7 @@ func TestBuildClusterIPServiceForHeadPod(t *testing.T) {
 	require.NoError(t, err)
 	// BuildServiceForHeadPod should not generate a headless service for a Head Pod if ENABLE_RAY_HEAD_CLUSTER_IP_SERVICE is set.
 	assert.NotEqual(t, corev1.ClusterIPNone, svc.Spec.ClusterIP)
+	assert.True(t, svc.Spec.PublishNotReadyAddresses)
 }
 
 func TestBuildServiceForHeadPodWithAppNameLabel(t *testing.T) {
@@ -329,6 +349,7 @@ func TestUserSpecifiedHeadService(t *testing.T) {
 
 	// BuildServiceForHeadPod should respect the ClusterIP specified by users.
 	assert.Equal(t, userClusterIP, headService.Spec.ClusterIP)
+	assert.False(t, headService.Spec.PublishNotReadyAddresses)
 
 	// The selector field should only use the keys from the five default labels.  The values should be updated with the values from the template labels.
 	// The user-provided HeadService labels should be ignored for the purposes of the selector field. The user-provided Selector field should be ignored.
