@@ -74,6 +74,14 @@ type multiHostReplicaKey struct {
 	replica   string
 }
 
+// incompleteMultiHostReplica tracks the creation progress of a multi-host replica group.
+type incompleteMultiHostReplica struct {
+	// createdHosts is the set of host indices known to have been created for the group.
+	createdHosts sets.Set[int]
+	// replicaIndex is the ray.io/worker-group-replica-index the group was started with.
+	replicaIndex int
+}
+
 // RayClusterReconciler reconciles a RayCluster object
 type RayClusterReconciler struct {
 	client.Client
@@ -82,12 +90,14 @@ type RayClusterReconciler struct {
 	rayClusterScaleExpectation expectations.RayClusterScaleExpectation
 	options                    RayClusterReconcilerOptions
 	// incompleteMultiHostReplicas holds the multi-host replica groups whose Pods this process is still creating,
-	// mapped to the hostIndex -> Pod UID entries already created for that group. A group in the map is backfilled
-	// only if every previously created host Pod is still present with the same UID; if an already-created Pod was
+	// mapped to the host indices already created for that group and its assigned replica index. A group in the map
+	// is backfilled only if every previously created host Pod is still present; if an already-created Pod was
 	// externally deleted while the group was waiting to finish creation, Step 2 tears the group down atomically.
+	// A group is in the map from its first Create attempt on, even if that Create returned an error: the Pod may
+	// exist anyway, so the group is retried under the same replica name instead of starting a second group.
 	// Like rayClusterScaleExpectation the map is process-local on purpose: after an operator restart a partially
 	// created group is wiped once and recreated under a new replica name, so the cluster still converges.
-	incompleteMultiHostReplicas   map[multiHostReplicaKey]map[int]types.UID
+	incompleteMultiHostReplicas   map[multiHostReplicaKey]*incompleteMultiHostReplica
 	incompleteMultiHostReplicasMu sync.Mutex
 }
 
@@ -1365,54 +1375,45 @@ func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.R
 }
 
 // markIncompleteMultiHostReplica records that this process is creating the Pods of the replica group.
-func (r *RayClusterReconciler) markIncompleteMultiHostReplica(namespace, clusterName, groupName, replicaName string) {
+func (r *RayClusterReconciler) markIncompleteMultiHostReplica(namespace, clusterName, groupName, replicaName string, replicaIndex int) {
 	r.incompleteMultiHostReplicasMu.Lock()
 	defer r.incompleteMultiHostReplicasMu.Unlock()
 	if r.incompleteMultiHostReplicas == nil {
-		r.incompleteMultiHostReplicas = make(map[multiHostReplicaKey]map[int]types.UID)
+		r.incompleteMultiHostReplicas = make(map[multiHostReplicaKey]*incompleteMultiHostReplica)
 	}
 	key := multiHostReplicaKey{namespace: namespace, cluster: clusterName, group: groupName, replica: replicaName}
 	if _, exists := r.incompleteMultiHostReplicas[key]; !exists {
-		r.incompleteMultiHostReplicas[key] = make(map[int]types.UID)
+		r.incompleteMultiHostReplicas[key] = &incompleteMultiHostReplica{createdHosts: sets.New[int](), replicaIndex: replicaIndex}
 	}
 }
 
-// recordIncompleteMultiHostPod records the UID of a host Pod created for an in-progress replica group.
-func (r *RayClusterReconciler) recordIncompleteMultiHostPod(namespace, clusterName, groupName, replicaName string, hostIndex int, uid types.UID) {
+// recordIncompleteMultiHostPod records that hostIndex was created for an in-progress replica group.
+func (r *RayClusterReconciler) recordIncompleteMultiHostPod(namespace, clusterName, groupName, replicaName string, hostIndex int) {
 	r.incompleteMultiHostReplicasMu.Lock()
 	defer r.incompleteMultiHostReplicasMu.Unlock()
 	key := multiHostReplicaKey{namespace: namespace, cluster: clusterName, group: groupName, replica: replicaName}
-	if createdHosts, ok := r.incompleteMultiHostReplicas[key]; ok {
-		createdHosts[hostIndex] = uid
+	if replica, ok := r.incompleteMultiHostReplicas[key]; ok {
+		replica.createdHosts.Insert(hostIndex)
 	}
 }
 
-// canBackfillIncompleteMultiHostReplica reports whether this process is still creating the Pods of the replica group,
-// every existing Pod in byHost is healthy and non-terminating, and every host Pod previously created for that group
-// is still present with the same UID.
-func (r *RayClusterReconciler) canBackfillIncompleteMultiHostReplica(ctx context.Context, namespace, clusterName string, worker *rayv1.WorkerGroupSpec, replicaName string, byHost map[int]corev1.Pod) bool {
-	for _, pod := range byHost {
-		if !pod.DeletionTimestamp.IsZero() {
-			return false
-		}
-		if shouldDelete, _ := r.shouldDeleteWorkerPod(ctx, pod, worker); shouldDelete {
-			return false
-		}
-	}
+// canBackfillIncompleteMultiHostReplica reports whether this process is still creating the Pods of the replica group
+// and every host Pod previously created for that group is still present. Step 3 checks Pod health and termination on
+// all remaining Pods and cancels backfill if any Pod is unhealthy or terminating.
+func (r *RayClusterReconciler) canBackfillIncompleteMultiHostReplica(namespace, clusterName, groupName, replicaName string, byHost map[int]corev1.Pod) bool {
 	r.incompleteMultiHostReplicasMu.Lock()
 	defer r.incompleteMultiHostReplicasMu.Unlock()
-	createdHosts, ok := r.incompleteMultiHostReplicas[multiHostReplicaKey{namespace: namespace, cluster: clusterName, group: worker.GroupName, replica: replicaName}]
+	replica, ok := r.incompleteMultiHostReplicas[multiHostReplicaKey{namespace: namespace, cluster: clusterName, group: groupName, replica: replicaName}]
 	if !ok {
 		return false
 	}
-	for hostIdx, uid := range createdHosts {
-		pod, exists := byHost[hostIdx]
-		if !exists || pod.UID != uid {
+	for hostIdx := range replica.createdHosts {
+		if _, exists := byHost[hostIdx]; !exists {
 			return false
 		}
 	}
-	for hostIdx, pod := range byHost {
-		createdHosts[hostIdx] = pod.UID
+	for hostIdx := range byHost {
+		replica.createdHosts.Insert(hostIdx)
 	}
 	return true
 }
@@ -1423,23 +1424,33 @@ func (r *RayClusterReconciler) clearIncompleteMultiHostReplica(namespace, cluste
 	delete(r.incompleteMultiHostReplicas, multiHostReplicaKey{namespace: namespace, cluster: clusterName, group: groupName, replica: replicaName})
 }
 
-// pruneIncompleteMultiHostReplicas forgets the replica groups of the worker group that are complete or gone.
-func (r *RayClusterReconciler) pruneIncompleteMultiHostReplicas(namespace, clusterName, groupName string, replicaMap map[string][]corev1.Pod, numOfHosts int) {
+// pruneAndCollectUnconfirmedMultiHostReplicas forgets replica groups of the worker group that are complete or whose
+// known Pods are all gone, and returns the replica index of every tracked group started without a confirmed Create
+// that has no Pod in replicaMap. The first Create of such a group may have persisted its Pod before the cache observed
+// it, so retrying under the same deterministic Pod name turns the retry into AlreadyExists instead of creating a
+// second group with the same replica index.
+func (r *RayClusterReconciler) pruneAndCollectUnconfirmedMultiHostReplicas(namespace, clusterName, groupName string, replicaMap map[string][]corev1.Pod, numOfHosts int) map[string]int {
 	r.incompleteMultiHostReplicasMu.Lock()
 	defer r.incompleteMultiHostReplicasMu.Unlock()
-	for key := range r.incompleteMultiHostReplicas {
+	unconfirmed := make(map[string]int)
+	for key, replica := range r.incompleteMultiHostReplicas {
 		if key.namespace != namespace || key.cluster != clusterName || key.group != groupName {
 			continue
 		}
 		pods := replicaMap[key.replica]
 		if len(pods) == 0 {
-			delete(r.incompleteMultiHostReplicas, key)
+			if replica.createdHosts.Len() > 0 {
+				delete(r.incompleteMultiHostReplicas, key)
+			} else {
+				unconfirmed[key.replica] = replica.replicaIndex
+			}
 			continue
 		}
 		if byHost, ok := validMultiHostPodsByHostIndex(pods, numOfHosts); ok && len(byHost) == numOfHosts {
 			delete(r.incompleteMultiHostReplicas, key)
 		}
 	}
+	return unconfirmed
 }
 
 func (r *RayClusterReconciler) clearClusterIncompleteMultiHostReplicas(namespace, clusterName string) {
@@ -1543,32 +1554,26 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 		replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
 		replicaMap[replicaName] = append(replicaMap[replicaName], pod)
 	}
-	r.pruneIncompleteMultiHostReplicas(instance.Namespace, instance.Name, worker.GroupName, replicaMap, int(worker.NumOfHosts))
-
+	incompleteReplicasToBackfill := r.pruneAndCollectUnconfirmedMultiHostReplicas(instance.Namespace, instance.Name, worker.GroupName, replicaMap, int(worker.NumOfHosts))
 	terminatingReplicaGroups := make(map[string]struct{})
-	deletedPods := make(map[string]struct{})
 
 	// 2. Clean up incomplete replica groups with deleted Pods caused by external deletion,
 	// while preserving in-progress replica groups whose initial creation loop failed partway through.
 	// Delete is only sent to Pods that are not terminating yet. A group whose remaining Pods are terminating keeps its
 	// replica slot and replicaIndex occupied until its last Pod is removed from etcd, when the owned-Pod Delete watch
 	// event triggers a reconcile to create the replacement group.
-	incompleteReplicasToBackfill := make(map[string]int)
 	numCleanedUpIncompletePods := 0
 	for replicaName, podList := range replicaMap {
 		byHost, validSlots := validMultiHostPodsByHostIndex(podList, int(worker.NumOfHosts))
 		if !validSlots || len(byHost) < int(worker.NumOfHosts) {
 			replicaIndex := getMultiHostReplicaIndex(podList)
-			if validSlots && replicaIndex >= 0 && r.canBackfillIncompleteMultiHostReplica(ctx, instance.Namespace, instance.Name, worker, replicaName, byHost) {
+			if validSlots && replicaIndex >= 0 && r.canBackfillIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName, byHost) {
 				incompleteReplicasToBackfill[replicaName] = replicaIndex
-				logger.Info("Found in-progress multi-host replica group, will backfill missing host slots.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
+				logger.Info("Preserving in-progress multi-host replica group for health check and backfill.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
 				continue
 			}
 			r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
 			terminatingReplicaGroups[replicaName] = struct{}{}
-			for _, p := range podList {
-				deletedPods[p.Name] = struct{}{}
-			}
 			podsToDelete := nonTerminatingPods(podList)
 			if len(podsToDelete) == 0 {
 				continue
@@ -1586,7 +1591,8 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// are gone from etcd.
 	numDeletedPods := 0
 	for _, pod := range workerPods {
-		if _, alreadyDeleted := deletedPods[pod.Name]; alreadyDeleted {
+		replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
+		if _, alreadyTerminating := terminatingReplicaGroups[replicaName]; alreadyTerminating {
 			continue
 		}
 		shouldDelete, reason := r.shouldDeleteWorkerPod(ctx, pod, worker)
@@ -1595,25 +1601,15 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 			reason = fmt.Sprintf("Pod %s is terminating", pod.Name)
 		}
 		if shouldDelete {
-			replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-			replicaPods, ok := replicaMap[replicaName]
-			if !ok {
-				continue
-			}
 			r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
 			delete(incompleteReplicasToBackfill, replicaName)
 			terminatingReplicaGroups[replicaName] = struct{}{}
-			podsToDelete := nonTerminatingPods(replicaPods)
-			if len(podsToDelete) > 0 {
+			if podsToDelete := nonTerminatingPods(replicaMap[replicaName]); len(podsToDelete) > 0 {
 				logger.Info("Deleting unhealthy replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
 				if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
 					return err
 				}
 				numDeletedPods += len(podsToDelete)
-			}
-			// All Pods in the group have been deleted.
-			for _, p := range replicaPods {
-				deletedPods[p.Name] = struct{}{}
 			}
 		}
 	}
@@ -1625,13 +1621,12 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// and 3; step 3 has already recorded their groups in terminatingReplicaGroups.
 	if len(worker.ScaleStrategy.WorkersToDelete) > 0 {
 		podsToDeleteFromStrategy := make(map[string]corev1.Pod)
+		replicasToDelete := make(map[string]struct{})
 		for _, podName := range worker.ScaleStrategy.WorkersToDelete {
 			for _, pod := range workerPods {
 				if pod.Name == podName {
 					replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-					r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
-					delete(incompleteReplicasToBackfill, replicaName)
-					terminatingReplicaGroups[replicaName] = struct{}{}
+					replicasToDelete[replicaName] = struct{}{}
 					for _, p := range replicaMap[replicaName] {
 						podsToDeleteFromStrategy[p.Name] = p
 					}
@@ -1642,30 +1637,27 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 
 		if podsToDel := nonTerminatingPods(slices.Collect(maps.Values(podsToDeleteFromStrategy))); len(podsToDel) > 0 {
 			logger.Info("removing the pods in the scaleStrategy of", "group", worker.GroupName, "podsToDelete", len(podsToDel))
-			return r.deletePods(ctx, instance, podsToDel, worker.GroupName, "autoscaler scale-down request")
+			if err := r.deletePods(ctx, instance, podsToDel, worker.GroupName, "autoscaler scale-down request"); err != nil {
+				return err
+			}
+			for replicaName := range replicasToDelete {
+				r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
+			}
+			return nil
 		}
 	}
 
 	// 5. Calculate Pod diff for scaling up or down by NumOfHosts.
 
 	validReplicaGroups := make(map[string]struct{})
-	for replicaName, podList := range replicaMap {
+	for replicaName := range replicaMap {
 		if _, isIncomplete := incompleteReplicasToBackfill[replicaName]; isIncomplete {
 			continue
 		}
 		if _, isTerminating := terminatingReplicaGroups[replicaName]; isTerminating {
 			continue
 		}
-		isHealthyAndComplete := true
-		for _, pod := range podList {
-			if _, isDeleted := deletedPods[pod.Name]; isDeleted {
-				isHealthyAndComplete = false
-				break
-			}
-		}
-		if isHealthyAndComplete {
-			validReplicaGroups[replicaName] = struct{}{}
-		}
+		validReplicaGroups[replicaName] = struct{}{}
 	}
 	numExpectedWorkerPods := int(utils.GetWorkerGroupDesiredReplicas(*worker))
 
@@ -1695,9 +1687,10 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	var createErrs []error
 	numInProgressReplicas := 0
 
-	// Backfill any in-progress replica groups needed to satisfy numExpectedReplicas.
-	if len(incompleteReplicasToBackfill) > 0 && len(validReplicaGroups)+len(terminatingReplicaGroups) < numExpectedReplicas {
-		if utils.IsTLSEnabled(&instance.Spec) {
+	// Backfill in-progress replica groups when free slots are available, keep additional wanted in-progress
+	// groups paused while terminating groups occupy slots, and delete only genuinely surplus groups below.
+	if len(incompleteReplicasToBackfill) > 0 && len(validReplicaGroups) < numExpectedReplicas {
+		if len(validReplicaGroups)+len(terminatingReplicaGroups) < numExpectedReplicas && utils.IsTLSEnabled(&instance.Spec) {
 			if err := r.checkMTLSSecretsReady(ctx, instance); err != nil {
 				logger.Info("mTLS secrets not ready, requeuing before multi-host worker pod backfill", "error", err.Error())
 				return fmt.Errorf("mTLS secrets not ready: %w", err)
@@ -1711,10 +1704,15 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 			return cmp.Compare(a, b)
 		})
 		for _, replicaName := range incompleteNames {
-			if len(validReplicaGroups)+len(terminatingReplicaGroups)+numInProgressReplicas >= numExpectedReplicas {
+			if len(validReplicaGroups)+numInProgressReplicas >= numExpectedReplicas {
 				break
 			}
 			replicaIndex := incompleteReplicasToBackfill[replicaName]
+			delete(incompleteReplicasToBackfill, replicaName)
+			if len(validReplicaGroups)+len(terminatingReplicaGroups)+numInProgressReplicas >= numExpectedReplicas {
+				numInProgressReplicas++
+				continue
+			}
 			existingHosts, _ := validMultiHostPodsByHostIndex(replicaMap[replicaName], int(worker.NumOfHosts))
 			logger.Info("Backfilling in-progress multi-host replica group", "group", worker.GroupName, "replicaName", replicaName, "replicaIndex", replicaIndex, "existingHosts", len(existingHosts), "numOfHosts", worker.NumOfHosts)
 			backfillFailed := false
@@ -1728,7 +1726,6 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 					break
 				}
 			}
-			delete(incompleteReplicasToBackfill, replicaName)
 			if backfillFailed {
 				numInProgressReplicas++
 			} else {
@@ -1741,13 +1738,16 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// them, so they are deleted regardless of how scale-down is decided for complete groups.
 	for _, replicaName := range slices.Sorted(maps.Keys(incompleteReplicasToBackfill)) {
 		logger.Info("Deleting surplus in-progress multi-host replica group", "group", worker.GroupName, "replicaName", replicaName)
-		r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
-		terminatingReplicaGroups[replicaName] = struct{}{}
-		if podsToDelete := nonTerminatingPods(replicaMap[replicaName]); len(podsToDelete) > 0 {
+		if podsToDelete := replicaMap[replicaName]; len(podsToDelete) > 0 {
+			// Step 3 already evicted any group with a terminating Pod from incompleteReplicasToBackfill.
 			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, "cleanup of surplus in-progress multi-host group"); err != nil {
 				return err
 			}
+			terminatingReplicaGroups[replicaName] = struct{}{}
 		}
+		// Forget the group only once its Pods are being deleted: after a failed Delete it can still be backfilled if
+		// it is needed again before the deletion is retried.
+		r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
 	}
 
 	numRunningReplicas := len(validReplicaGroups)
@@ -1770,7 +1770,7 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 			}
 			validReplicaIndices[newReplicaIndex] = true
 			replicaName := utils.GenerateRayWorkerReplicaGroupName(worker.GroupName)
-			r.markIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
+			r.markIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName, newReplicaIndex)
 			logger.Info("Creating new replica group", "group", worker.GroupName, "replicaName", replicaName, "replicaIndex", newReplicaIndex)
 			createFailed := false
 			createdAnyPod := false
@@ -1782,7 +1782,7 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 				}
 				createdAnyPod = true
 			}
-			if !createFailed || !createdAnyPod {
+			if !createFailed {
 				r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaName)
 			}
 			if createFailed && !createdAnyPod {
@@ -2146,17 +2146,24 @@ func (r *RayClusterReconciler) createWorkerPodWithIndex(ctx context.Context, ins
 		if errors.IsAlreadyExists(err) && replica.GenerateName == "" {
 			// Multi-host Pods have deterministic names, so a retried Create can find the Pod of a previous attempt.
 			// The Pod is only ours if it is not terminating and fills the same host slot of the same replica group.
-			if existing, ok := r.ownedMultiHostWorkerPod(ctx, &instance, &worker, &replica); ok {
+			existing, ok := r.ownedMultiHostWorkerPod(ctx, &instance, &worker, &replica)
+			if ok {
 				logger.Info("Worker Pod already exists, no need to create", "pod", replica.Name)
-				r.recordIncompleteMultiHostPod(instance.Namespace, instance.Name, worker.GroupName, replicaGrpName, hostIndex, existing.UID)
+				r.recordIncompleteMultiHostPod(instance.Namespace, instance.Name, worker.GroupName, replicaGrpName, hostIndex)
 				return nil
+			}
+			if existing != nil {
+				// The name is taken by a Pod the replica group cannot adopt, such as a Pod of another RayCluster with the
+				// same truncated name prefix and replica suffix. Forget the group so that it is started over under a new
+				// replica name instead of being retried under this one.
+				r.clearIncompleteMultiHostReplica(instance.Namespace, instance.Name, worker.GroupName, replicaGrpName)
 			}
 			err = fmt.Errorf("worker Pod %s exists but is terminating, not yet in cache, or belongs to another replica group: %w", replica.Name, err)
 		}
 		r.Recorder.Eventf(&instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateWorkerPod), string(utils.CreateAction), "Failed to create worker Pod for the cluster %s/%s, %v", instance.Namespace, instance.Name, err)
 		return err
 	}
-	r.recordIncompleteMultiHostPod(instance.Namespace, instance.Name, worker.GroupName, replicaGrpName, hostIndex, replica.UID)
+	r.recordIncompleteMultiHostPod(instance.Namespace, instance.Name, worker.GroupName, replicaGrpName, hostIndex)
 	r.rayClusterScaleExpectation.ExpectScalePod(replica.Namespace, instance.Name, worker.GroupName, replica.Name, expectations.Create)
 	logger.Info("Created worker Pod for RayCluster", "name", replica.Name)
 	r.Recorder.Eventf(&instance, nil, corev1.EventTypeNormal, string(utils.CreatedWorkerPod), string(utils.CreateAction), "Created worker Pod %s/%s", replica.Namespace, replica.Name)

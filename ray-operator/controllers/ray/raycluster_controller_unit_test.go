@@ -5634,10 +5634,20 @@ func TestReconcileMultiHostWorkerGroup_AlreadyExistsOnRetry(t *testing.T) {
 		return nil
 	})
 	require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated timeout")
-	require.Len(t, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace), 3)
+	allPods := listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)
+	require.Len(t, allPods, 3)
 
-	// The backfill retries hostIndex=2, gets AlreadyExists for our own pod and continues with hostIndex=3.
-	require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)))
+	// Simulate a stale informer cache that has not observed hostIndex=2 yet so backfill retries it,
+	// hits AlreadyExists for our own pod, adopts it, and continues with hostIndex=3.
+	var stalePods []corev1.Pod
+	for _, p := range allPods {
+		if p.Labels[utils.RayHostIndexKey] != "2" {
+			stalePods = append(stalePods, p)
+		}
+	}
+	require.Len(t, stalePods, 2)
+	require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, stalePods))
+	assert.Equal(t, 5, createCalls, "retry must attempt hostIndex=2 (AlreadyExists) and hostIndex=3")
 	pods := listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)
 	require.Len(t, pods, 4)
 	for _, p := range pods {
@@ -6007,7 +6017,7 @@ func TestReconcileMultiHostWorkerGroup_InProgressExternalLossAndParallelMultiSli
 		pods := listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)
 		require.Len(t, pods, 3)
 
-		// Reconcile 2 sees hostIndex 0, 1, 2 in the cache (syncing hostIndex=2's UID into createdHosts) and fails on hostIndex 3.
+		// Reconcile 2 sees hostIndex 0, 1, 2 in the cache (recording hostIndex=2 in createdHosts) and fails on hostIndex 3.
 		require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, pods), "simulated quota error on hostIndex=3")
 
 		// Externally delete hostIndex=2 before Reconcile 3 runs.
@@ -6115,4 +6125,584 @@ func TestReconcileMultiHostWorkerGroup_InProgressExternalLossAndParallelMultiSli
 		require.Len(t, pods, 8)
 		assert.Empty(t, r.incompleteMultiHostReplicas)
 	})
+}
+
+// newMultiHostTestReconcilerWithInterceptors returns a reconciler over a fake client with the given interceptors.
+func newMultiHostTestReconcilerWithInterceptors(funcs interceptor.Funcs) (*RayClusterReconciler, client.WithWatch) {
+	fakeClient := clientFake.NewClientBuilder().WithInterceptorFuncs(funcs).Build()
+	return &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}, fakeClient
+}
+
+// requireCompleteMultiHostReplicaGroups requires pods to be exactly numGroups complete replica groups that use the
+// replica indices 0 to numGroups-1 once each.
+func requireCompleteMultiHostReplicaGroups(t *testing.T, pods []corev1.Pod, numOfHosts, numGroups int) {
+	t.Helper()
+	hostsByReplica := make(map[string]map[string]bool)
+	replicaByIndex := make(map[string]string)
+	for _, p := range pods {
+		replica, index := p.Labels[utils.RayWorkerReplicaNameKey], p.Labels[utils.RayWorkerReplicaIndexKey]
+		if other, ok := replicaByIndex[index]; ok {
+			require.Equal(t, other, replica, "replica index %s is used by 2 replica groups", index)
+		}
+		replicaByIndex[index] = replica
+		if hostsByReplica[replica] == nil {
+			hostsByReplica[replica] = make(map[string]bool)
+		}
+		hostsByReplica[replica][p.Labels[utils.RayHostIndexKey]] = true
+	}
+	require.Len(t, pods, numGroups*numOfHosts)
+	require.Len(t, hostsByReplica, numGroups)
+	require.Len(t, replicaByIndex, numGroups)
+	for i := range numGroups {
+		replica, ok := replicaByIndex[strconv.Itoa(i)]
+		require.True(t, ok, "no replica group has replica index %d", i)
+		require.Len(t, hostsByReplica[replica], numOfHosts)
+	}
+}
+
+func TestReconcileMultiHostWorkerGroup_UnconfirmedFirstHostCreate(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+
+	// The 5th pod Create is hostIndex=0 of the second replica group (replica index 1) of a 4-host worker group.
+	const firstHostOfSecondGroup = 5
+	// firstHostFailure configures how that Create fails.
+	type firstHostFailure struct {
+		// mutate changes the pod that persist creates.
+		mutate func(pod *corev1.Pod)
+		// attempted collects the names of all pods the reconciler tried to create.
+		attempted []string
+		// persist creates the pod before the Create reports its error, as a timed-out API call does.
+		persist bool
+		// hidePods makes cached pod reads return NotFound, as an informer cache does that has not seen a pod yet.
+		hidePods bool
+	}
+	setup := func(f *firstHostFailure) (*RayClusterReconciler, client.WithWatch, *rayv1.RayCluster, *rayv1.WorkerGroupSpec) {
+		cluster, workerSpec := newMultiHostTestCluster()
+		workerSpec.Replicas = ptr.To[int32](2)
+		createCalls := 0
+		r, fakeClient := newMultiHostTestReconcilerWithInterceptors(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				pod, ok := obj.(*corev1.Pod)
+				if !ok {
+					return c.Create(ctx, obj, opts...)
+				}
+				createCalls++
+				f.attempted = append(f.attempted, pod.Name)
+				if createCalls != firstHostOfSecondGroup {
+					return c.Create(ctx, pod, opts...)
+				}
+				if f.persist {
+					persisted := pod.DeepCopy()
+					if f.mutate != nil {
+						f.mutate(persisted)
+					}
+					if err := c.Create(ctx, persisted, opts...); err != nil {
+						return err
+					}
+				}
+				return errors.New("simulated timeout on the first host")
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok && f.hidePods {
+					return k8serrors.NewNotFound(corev1.Resource("pods"), key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		return r, fakeClient, cluster, workerSpec
+	}
+	// ownPods returns the pods of the cluster, and only those of replica index 0 if firstGroupOnly is set: the pod
+	// list of a reconcile that does not show the second replica group yet.
+	ownPods := func(t *testing.T, c client.Client, cluster *rayv1.RayCluster, firstGroupOnly bool) []corev1.Pod {
+		t.Helper()
+		var pods []corev1.Pod
+		for _, p := range listMultiHostTestPods(ctx, t, c, cluster.Namespace) {
+			if p.Labels[utils.RayClusterLabelKey] == cluster.Name && (!firstGroupOnly || p.Labels[utils.RayWorkerReplicaIndexKey] == "0") {
+				pods = append(pods, p)
+			}
+		}
+		return pods
+	}
+
+	t.Run("a duplicate reconcile with a stale pod list adopts the persisted first host", func(t *testing.T) {
+		f := &firstHostFailure{persist: true}
+		r, fakeClient, cluster, workerSpec := setup(f)
+
+		require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated timeout")
+		require.Len(t, ownPods(t, fakeClient, cluster, false), 5)
+
+		require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, true)))
+		requireCompleteMultiHostReplicaGroups(t, ownPods(t, fakeClient, cluster, false), 4, 2)
+		assert.Empty(t, r.incompleteMultiHostReplicas)
+	})
+
+	t.Run("a persisted first host that is not in the cache yet holds its slot and replica index", func(t *testing.T) {
+		f := &firstHostFailure{persist: true, hidePods: true}
+		r, fakeClient, cluster, workerSpec := setup(f)
+
+		require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated timeout")
+
+		// Neither the pod list nor the cached read shows hostIndex=0 of replica index 1: no other replica group may
+		// be started next to it.
+		err := r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, true))
+		require.ErrorIs(t, err, utils.ErrFailedCreateWorkerPod)
+		require.ErrorContains(t, err, "not yet in cache")
+		require.Len(t, ownPods(t, fakeClient, cluster, false), 5)
+
+		// Once the cache shows the pod, the remaining hosts are backfilled into the same replica group.
+		f.hidePods = false
+		require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, false)))
+		requireCompleteMultiHostReplicaGroups(t, ownPods(t, fakeClient, cluster, false), 4, 2)
+		assert.Empty(t, r.incompleteMultiHostReplicas)
+	})
+
+	t.Run("a first host that was not created is retried under the same replica name", func(t *testing.T) {
+		f := &firstHostFailure{}
+		r, fakeClient, cluster, workerSpec := setup(f)
+
+		require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated timeout")
+		require.Len(t, ownPods(t, fakeClient, cluster, false), 4)
+
+		require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, true)))
+		requireCompleteMultiHostReplicaGroups(t, ownPods(t, fakeClient, cluster, false), 4, 2)
+		require.Len(t, f.attempted, 9)
+		assert.Equal(t, f.attempted[4], f.attempted[5], "the retry must reuse the pod name of the failed attempt")
+		assert.Empty(t, r.incompleteMultiHostReplicas)
+	})
+
+	t.Run("an unconfirmed replica group that is not needed anymore is forgotten", func(t *testing.T) {
+		f := &firstHostFailure{}
+		r, fakeClient, cluster, workerSpec := setup(f)
+
+		require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated timeout")
+		require.Len(t, r.incompleteMultiHostReplicas, 1)
+
+		workerSpec.Replicas = ptr.To[int32](1)
+		require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, true)))
+		requireCompleteMultiHostReplicaGroups(t, ownPods(t, fakeClient, cluster, false), 4, 1)
+		assert.Empty(t, r.incompleteMultiHostReplicas)
+		assert.Len(t, f.attempted, 5, "a replica group that is not needed anymore must not be retried")
+	})
+
+	t.Run("a pod name taken by a pod that cannot be adopted is given up", func(t *testing.T) {
+		// The persisted pod carries the name of hostIndex=0 but belongs to another RayCluster.
+		f := &firstHostFailure{persist: true}
+		r, fakeClient, cluster, workerSpec := setup(f)
+		f.mutate = func(pod *corev1.Pod) {
+			pod.Labels[utils.RayClusterLabelKey] = cluster.Name + "-other"
+		}
+
+		require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated timeout")
+		err := r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, true))
+		require.ErrorContains(t, err, "belongs to another replica group")
+		assert.Empty(t, r.incompleteMultiHostReplicas, "a pod name that can never be adopted must not be retried forever")
+
+		// The next reconcile starts the replica group over under a new replica name.
+		require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, ownPods(t, fakeClient, cluster, true)))
+		requireCompleteMultiHostReplicaGroups(t, ownPods(t, fakeClient, cluster, false), 4, 2)
+		require.Len(t, f.attempted, 10)
+		assert.Equal(t, f.attempted[4], f.attempted[5])
+		assert.NotContains(t, f.attempted[6:], f.attempted[4])
+	})
+}
+
+func TestReconcileMultiHostWorkerGroup_SurplusDeleteFailure(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+
+	type fixture struct {
+		r          *RayClusterReconciler
+		client     client.WithWatch
+		cluster    *rayv1.RayCluster
+		workerSpec *rayv1.WorkerGroupSpec
+		// inProgress is the replica name of the group that has hostIndex 0 and 1 only.
+		inProgress string
+		// failDeleteFrom makes every pod Delete fail from that call on; 0 disables the failure.
+		failDeleteFrom int
+	}
+	pods := func(f *fixture) []corev1.Pod {
+		return listMultiHostTestPods(ctx, t, f.client, f.cluster.Namespace)
+	}
+	reconcile := func(f *fixture) error {
+		return f.r.reconcileMultiHostWorkerGroup(ctx, f.cluster, f.workerSpec, pods(f))
+	}
+	// podsPerReplica counts the pods of every replica group.
+	podsPerReplica := func(f *fixture) map[string]int {
+		counts := make(map[string]int)
+		for _, p := range pods(f) {
+			counts[p.Labels[utils.RayWorkerReplicaNameKey]]++
+		}
+		return counts
+	}
+	// setup returns a complete replica group (replica index 0) and an in-progress replica group (replica index 1).
+	setup := func(t *testing.T, failDeleteFrom int) *fixture {
+		t.Helper()
+		f := &fixture{failDeleteFrom: failDeleteFrom}
+		f.cluster, f.workerSpec = newMultiHostTestCluster()
+		createCalls, failCreate, deleteCalls := 0, 0, 0
+		f.r, f.client = newMultiHostTestReconcilerWithInterceptors(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					if createCalls++; createCalls == failCreate {
+						return errors.New("simulated API error on hostIndex=2")
+					}
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					if deleteCalls++; f.failDeleteFrom > 0 && deleteCalls >= f.failDeleteFrom {
+						return errors.New("simulated API error on delete")
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+		require.NoError(t, reconcile(f))
+		f.workerSpec.Replicas = ptr.To[int32](2)
+		failCreate = createCalls + 3
+		require.ErrorContains(t, reconcile(f), "simulated API error on hostIndex=2")
+		for _, p := range pods(f) {
+			if p.Labels[utils.RayWorkerReplicaIndexKey] == "1" {
+				f.inProgress = p.Labels[utils.RayWorkerReplicaNameKey]
+			}
+		}
+		require.Equal(t, 2, podsPerReplica(f)[f.inProgress])
+		require.Len(t, pods(f), 6)
+		return f
+	}
+
+	t.Run("a surplus group whose Delete failed is backfilled when it is needed again", func(t *testing.T) {
+		f := setup(t, 1)
+
+		// The in-progress group becomes surplus, but none of its pods can be deleted.
+		f.workerSpec.Replicas = ptr.To[int32](1)
+		require.ErrorIs(t, reconcile(f), utils.ErrFailedDeleteWorkerPod)
+		require.Len(t, pods(f), 6)
+
+		// The group is needed again before the deletion is retried: its 2 pods are kept and hostIndex 2 and 3 are added.
+		f.failDeleteFrom = 0
+		f.workerSpec.Replicas = ptr.To[int32](2)
+		require.NoError(t, reconcile(f))
+		requireCompleteMultiHostReplicaGroups(t, pods(f), 4, 2)
+		assert.Equal(t, 4, podsPerReplica(f)[f.inProgress], "the in-progress group must be backfilled instead of being wiped")
+		assert.Empty(t, f.r.incompleteMultiHostReplicas)
+	})
+
+	t.Run("a surplus group whose Delete failed is deleted on the retry", func(t *testing.T) {
+		f := setup(t, 1)
+
+		f.workerSpec.Replicas = ptr.To[int32](1)
+		require.ErrorIs(t, reconcile(f), utils.ErrFailedDeleteWorkerPod)
+
+		f.failDeleteFrom = 0
+		require.NoError(t, reconcile(f))
+		requireCompleteMultiHostReplicaGroups(t, pods(f), 4, 1)
+		assert.NotContains(t, podsPerReplica(f), f.inProgress)
+		assert.Empty(t, f.r.incompleteMultiHostReplicas)
+	})
+
+	t.Run("a surplus group that lost a pod before Delete failed is torn down instead of being backfilled", func(t *testing.T) {
+		f := setup(t, 2)
+
+		// The first pod of the surplus group is deleted, the second Delete fails.
+		f.workerSpec.Replicas = ptr.To[int32](1)
+		require.ErrorIs(t, reconcile(f), utils.ErrFailedDeleteWorkerPod)
+		require.Equal(t, 1, podsPerReplica(f)[f.inProgress])
+
+		// The group is needed again, but it lost a pod: the rest of it is deleted and a new group is created.
+		f.failDeleteFrom = 0
+		f.workerSpec.Replicas = ptr.To[int32](2)
+		require.NoError(t, reconcile(f))
+		require.NotContains(t, podsPerReplica(f), f.inProgress)
+		require.NoError(t, reconcile(f))
+		requireCompleteMultiHostReplicaGroups(t, pods(f), 4, 2)
+		assert.NotContains(t, podsPerReplica(f), f.inProgress)
+		assert.Empty(t, f.r.incompleteMultiHostReplicas)
+	})
+}
+
+func TestReconcileMultiHostWorkerGroup_BackfillsLowestReplicaIndexFirst(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+	cluster, workerSpec := newMultiHostTestCluster()
+	workerSpec.Replicas = ptr.To[int32](2)
+
+	// Both replica groups stop after hostIndex 0 and 1.
+	failHostIndex2 := true
+	r, fakeClient := newMultiHostTestReconciler(func(ctx context.Context, c client.WithWatch, pod *corev1.Pod, opts ...client.CreateOption) error {
+		if failHostIndex2 && pod.Labels[utils.RayHostIndexKey] == "2" {
+			return errors.New("simulated API error on hostIndex=2")
+		}
+		return c.Create(ctx, pod, opts...)
+	})
+	require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated API error on hostIndex=2")
+	require.Len(t, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace), 4)
+
+	// Only 1 of the 2 in-progress groups is still needed: replica index 0 is completed and replica index 1 is deleted.
+	failHostIndex2 = false
+	workerSpec.Replicas = ptr.To[int32](1)
+	require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)))
+	requireCompleteMultiHostReplicaGroups(t, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace), 4, 1)
+	assert.Empty(t, r.incompleteMultiHostReplicas)
+}
+
+func TestReconcileMultiHostWorkerGroup_TerminatingInProgressGroupIsNotBackfilled(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+	cluster, workerSpec := newMultiHostTestCluster()
+	workerSpec.Replicas = ptr.To[int32](2)
+
+	// Both replica groups stop after hostIndex 0 and 1.
+	failHostIndex2 := true
+	podDeletes := 0
+	r, fakeClient := newMultiHostTestReconcilerWithInterceptors(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pod, ok := obj.(*corev1.Pod); ok && failHostIndex2 && pod.Labels[utils.RayHostIndexKey] == "2" {
+				return errors.New("simulated API error on hostIndex=2")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				podDeletes++
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	require.ErrorContains(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, nil), "simulated API error on hostIndex=2")
+
+	// The 2 pods of replica index 0 start terminating before the group is complete.
+	var terminating []corev1.Pod
+	for _, p := range listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace) {
+		if p.Labels[utils.RayWorkerReplicaIndexKey] == "0" {
+			terminating = append(terminating, p)
+		}
+	}
+	require.Len(t, terminating, 2)
+	terminateMultiHostTestPods(ctx, t, fakeClient, terminating)
+
+	failHostIndex2 = false
+	podDeletes = 0
+	require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)))
+	assert.Zero(t, podDeletes, "Delete must not be sent again to pods that are terminating already")
+	podsPerReplicaIndex := make(map[string]int)
+	for _, p := range listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace) {
+		podsPerReplicaIndex[p.Labels[utils.RayWorkerReplicaIndexKey]]++
+		assert.Equal(t, p.Labels[utils.RayWorkerReplicaIndexKey] == "0", !p.DeletionTimestamp.IsZero(), p.Name)
+	}
+	assert.Equal(t, map[string]int{"0": 2, "1": 4}, podsPerReplicaIndex, "only the group without terminating pods may be backfilled")
+}
+
+func TestReconcileMultiHostWorkerGroup_InProgressGroupPausesWhileScaledDownGroupTerminates(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+
+	setupScenario := func(t *testing.T) (*RayClusterReconciler, client.WithWatch, *rayv1.RayCluster, *rayv1.WorkerGroupSpec, []corev1.Pod, []corev1.Pod) {
+		t.Helper()
+		cluster, workerSpec := newMultiHostTestCluster()
+		cluster.Spec.EnableInTreeAutoscaling = new(true)
+		workerSpec.Replicas = ptr.To[int32](2)
+
+		createCalls, failOn := 0, 0
+		r, fakeClient := newMultiHostTestReconciler(func(ctx context.Context, c client.WithWatch, pod *corev1.Pod, opts ...client.CreateOption) error {
+			createCalls++
+			if createCalls == failOn {
+				return errors.New("simulated API error on hostIndex=2")
+			}
+			return c.Create(ctx, pod, opts...)
+		})
+		reconcile := func() error {
+			return r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace))
+		}
+		podsByIndex := func() map[string][]corev1.Pod {
+			byIndex := make(map[string][]corev1.Pod)
+			for _, p := range listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace) {
+				idx := p.Labels[utils.RayWorkerReplicaIndexKey]
+				byIndex[idx] = append(byIndex[idx], p)
+			}
+			return byIndex
+		}
+
+		// Replica index 0 and 1 are complete; replica index 2 stops after hostIndex 0 and 1.
+		require.NoError(t, reconcile())
+		workerSpec.Replicas = ptr.To[int32](3)
+		failOn = createCalls + 3
+		require.ErrorContains(t, reconcile(), "simulated API error on hostIndex=2")
+		failOn = 0
+		byIndex := podsByIndex()
+		require.Len(t, byIndex["2"], 2)
+
+		// Replica index 1 is terminating with finalizers while scaled down in workersToDelete.
+		scaledDown := byIndex["1"]
+		terminateMultiHostTestPods(ctx, t, fakeClient, scaledDown)
+		for _, p := range scaledDown {
+			workerSpec.ScaleStrategy.WorkersToDelete = append(workerSpec.ScaleStrategy.WorkersToDelete, p.Name)
+		}
+		return r, fakeClient, cluster, workerSpec, scaledDown, byIndex["2"]
+	}
+
+	t.Run("wanted in-progress group is kept paused while terminating slot clears then backfilled", func(t *testing.T) {
+		r, fakeClient, cluster, workerSpec, scaledDown, inProgress := setupScenario(t)
+		reconcile := func() error {
+			return r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace))
+		}
+		podsByIndex := func() map[string][]corev1.Pod {
+			byIndex := make(map[string][]corev1.Pod)
+			for _, p := range listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace) {
+				idx := p.Labels[utils.RayWorkerReplicaIndexKey]
+				byIndex[idx] = append(byIndex[idx], p)
+			}
+			return byIndex
+		}
+
+		// Replicas drops from 3 to 2: replica index 0 and 2 are wanted while index 1 still terminates.
+		// Index 2 must not be deleted as surplus and must not create new pods until index 1 leaves etcd.
+		workerSpec.Replicas = ptr.To[int32](2)
+		require.NoError(t, reconcile())
+		pausedPods := podsByIndex()["2"]
+		require.Len(t, pausedPods, 2, "wanted in-progress group must stay paused without adding or deleting pods while terminating group holds the slot")
+		for _, p := range pausedPods {
+			assert.True(t, p.DeletionTimestamp.IsZero(), "pod %s of wanted in-progress group must not be deleted", p.Name)
+		}
+
+		// Once the terminating group leaves etcd, the paused group is backfilled under its original replica name.
+		clearMultiHostTestPodFinalizers(ctx, t, fakeClient, scaledDown)
+		workerSpec.ScaleStrategy.WorkersToDelete = nil
+		require.NoError(t, reconcile())
+		byIndex := podsByIndex()
+		require.Len(t, byIndex, 2)
+		require.Len(t, byIndex["0"], 4)
+		require.Len(t, byIndex["2"], 4)
+		for _, p := range byIndex["2"] {
+			assert.Equal(t, inProgress[0].Labels[utils.RayWorkerReplicaNameKey], p.Labels[utils.RayWorkerReplicaNameKey])
+		}
+		assert.Empty(t, r.incompleteMultiHostReplicas)
+	})
+
+	t.Run("genuinely surplus in-progress group is deleted even while another group terminates", func(t *testing.T) {
+		r, fakeClient, cluster, workerSpec, _, _ := setupScenario(t)
+
+		// Replicas drops to 1: complete group 0 alone satisfies desired replicas, so in-progress group 2 is surplus.
+		workerSpec.Replicas = ptr.To[int32](1)
+		require.NoError(t, r.reconcileMultiHostWorkerGroup(ctx, cluster, workerSpec, listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace)))
+		for _, p := range listMultiHostTestPods(ctx, t, fakeClient, cluster.Namespace) {
+			assert.NotEqual(t, "2", p.Labels[utils.RayWorkerReplicaIndexKey], "surplus in-progress group must be deleted")
+		}
+		assert.Empty(t, r.incompleteMultiHostReplicas)
+	})
+}
+
+// TestReconcilePods_MultiHostScaleDownAndReplace drives 3 two-host replica groups through reconcilePods, including
+// the scale expectations, the way the Ray autoscaler scales them down and up again.
+func TestReconcilePods_MultiHostScaleDownAndReplace(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+	ctx := context.Background()
+
+	cluster, _ := newMultiHostTestCluster()
+	cluster.Spec.EnableInTreeAutoscaling = new(true)
+	workerSpec := &cluster.Spec.WorkerGroupSpecs[0]
+	workerSpec.NumOfHosts = 2
+	workerSpec.Replicas = ptr.To[int32](3)
+
+	// podWrites counts the worker pod Creates and the pod Deletes that reach the API server.
+	podWrites := 0
+	r, fakeClient := newMultiHostTestReconcilerWithInterceptors(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[utils.RayNodeGroupLabelKey] == workerSpec.GroupName {
+				podWrites++
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				podWrites++
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	workerPods := func() []corev1.Pod {
+		podList := corev1.PodList{}
+		require.NoError(t, fakeClient.List(ctx, &podList, client.InNamespace(cluster.Namespace), client.MatchingLabels{utils.RayNodeGroupLabelKey: workerSpec.GroupName}))
+		return podList.Items
+	}
+	// replicaGroup returns the pod names and the replica name of the replica group with the given replica index.
+	replicaGroup := func(index string) ([]string, string) {
+		var podNames []string
+		replicaName := ""
+		for _, p := range workerPods() {
+			if p.Labels[utils.RayWorkerReplicaIndexKey] == index {
+				podNames = append(podNames, p.Name)
+				replicaName = p.Labels[utils.RayWorkerReplicaNameKey]
+			}
+		}
+		return podNames, replicaName
+	}
+
+	require.NoError(t, r.reconcilePods(ctx, cluster))
+	requireCompleteMultiHostReplicaGroups(t, workerPods(), 2, 3)
+	for _, p := range workerPods() {
+		p.Finalizers = []string{"test.ray.io/keep-terminating"}
+		require.NoError(t, fakeClient.Update(ctx, &p))
+	}
+
+	// Duplicate reconcile events change nothing.
+	podWrites = 0
+	for range 3 {
+		require.NoError(t, r.reconcilePods(ctx, cluster))
+	}
+	require.Zero(t, podWrites)
+
+	// The autoscaler removes the replica group in the middle: it names every pod of the group and lowers replicas.
+	removedPods, removedReplica := replicaGroup("1")
+	workerSpec.ScaleStrategy.WorkersToDelete = removedPods
+	workerSpec.Replicas = ptr.To[int32](2)
+	require.NoError(t, r.reconcilePods(ctx, cluster))
+	require.Equal(t, 2, podWrites, "only the 2 pods of replica index 1 may be deleted")
+	for _, p := range workerPods() {
+		assert.Equal(t, p.Labels[utils.RayWorkerReplicaIndexKey] == "1", !p.DeletionTimestamp.IsZero(), p.Name)
+	}
+
+	// The autoscaler scales up again while the pods of replica index 1 are still terminating. Neither the same
+	// operator nor a restarted one, which has no scale expectations, may delete those pods again or create a
+	// replica group next to them.
+	workerSpec.Replicas = ptr.To[int32](3)
+	restarted := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+	podWrites = 0
+	for _, reconciler := range []*RayClusterReconciler{r, r, restarted, restarted} {
+		require.NoError(t, reconciler.reconcilePods(ctx, cluster))
+	}
+	require.Zero(t, podWrites, "a terminating replica group holds its slot and replica index")
+	require.Len(t, workerPods(), 6)
+
+	// Once the terminating pods are gone, the replacement takes the freed replica index under a new replica name.
+	for _, p := range workerPods() {
+		if !p.DeletionTimestamp.IsZero() {
+			p.Finalizers = nil
+			require.NoError(t, fakeClient.Update(ctx, &p))
+		}
+	}
+	workerSpec.ScaleStrategy.WorkersToDelete = nil
+	require.NoError(t, restarted.reconcilePods(ctx, cluster))
+	require.Equal(t, 2, podWrites)
+	requireCompleteMultiHostReplicaGroups(t, workerPods(), 2, 3)
+	_, replacementReplica := replicaGroup("1")
+	assert.NotEqual(t, removedReplica, replacementReplica)
 }
