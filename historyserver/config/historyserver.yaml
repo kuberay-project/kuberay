@@ -63,6 +63,11 @@ spec:
         # Enable access to live RayClusters through the History Server.
         # - --enable-live-clusters=true
         #
+        # Serve a read-only inventory of RayJob resources at /rayjobs, including
+        # jobs that have no RayCluster or collected session yet. Requires the
+        # rayjob list RBAC in rayjob_inventory_rbac.yaml.
+        # - --enable-rayjob-inventory=true
+        #
         # Enable proxying to live RayClusters with token authentication enabled.
         # The history server reads the auth Secret and forwards requests with the
         # appropriate authorization header. Requires the RBAC in

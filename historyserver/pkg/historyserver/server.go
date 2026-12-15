@@ -24,9 +24,10 @@ type ServerHandler struct {
 	sessionLoader *SessionLoader
 	httpClient    *http.Client
 
-	useKubernetesProxy bool
-	useAuthTokenMode   bool
-	enableLiveClusters bool
+	useKubernetesProxy    bool
+	useAuthTokenMode      bool
+	enableLiveClusters    bool
+	enableRayJobInventory bool
 }
 
 func NewServerHandler(
@@ -38,6 +39,7 @@ func NewServerHandler(
 	useKubernetesProxy bool,
 	useAuthTokenMode bool,
 	enableLiveClusters bool,
+	enableRayJobInventory bool,
 ) (*ServerHandler, error) {
 	handler := &ServerHandler{
 		reader:        reader,
@@ -49,8 +51,9 @@ func NewServerHandler(
 		// TODO: make this configurable
 		maxClusters: 100,
 
-		useAuthTokenMode:   useAuthTokenMode,
-		enableLiveClusters: enableLiveClusters,
+		useAuthTokenMode:      useAuthTokenMode,
+		enableLiveClusters:    enableLiveClusters,
+		enableRayJobInventory: enableRayJobInventory,
 	}
 
 	if len(clientManager.configs) > 0 {

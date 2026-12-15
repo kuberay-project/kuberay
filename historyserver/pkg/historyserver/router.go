@@ -79,6 +79,17 @@ func routerClusters(s *ServerHandler) {
 		Writes([]string{}))
 }
 
+// routerRayJobs registers the opt-in, read-only RayJob inventory.
+func routerRayJobs(s *ServerHandler) {
+	ws := new(restful.WebService)
+	defer restful.Add(ws)
+
+	ws.Path("/rayjobs").Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON)
+	ws.Route(ws.GET("/").To(s.getRayJobInventory).
+		Doc("list RayJob resources and the stored sessions that belong to them").
+		Writes([]RayJobInventoryEntry{}))
+}
+
 func routerTimezone(s *ServerHandler) {
 	ws := new(restful.WebService)
 	defer restful.Add(ws)
@@ -449,6 +460,7 @@ func routerRayClusterSet(s *ServerHandler) {
 func (s *ServerHandler) RegisterRouter() {
 	routerRayClusterSet(s)
 	routerClusters(s)
+	registerRayJobInventory(s)
 	routerTimezone(s)
 	routerNodes(s)
 	routerEvents(s)
@@ -458,6 +470,14 @@ func (s *ServerHandler) RegisterRouter() {
 	// routerHomepage(s)
 	routerHealthz(s)
 	routerLogical(s)
+}
+
+// registerRayJobInventory keeps the inventory route absent unless it is opted into.
+// Deployments without RayJob RBAC therefore keep serving only session discovery.
+func registerRayJobInventory(s *ServerHandler) {
+	if s.enableRayJobInventory {
+		routerRayJobs(s)
+	}
 }
 
 func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Response) {
@@ -564,6 +584,77 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 func (s *ServerHandler) getClusters(_ *restful.Request, resp *restful.Response) {
 	clusters := s.listClusters(s.maxClusters)
 	resp.WriteAsJson(clusters)
+}
+
+// getRayJobInventory lists RayJob resources and the stored sessions that belong to them.
+// Read-only: it never submits, stops, suspends or deletes a RayJob.
+func (s *ServerHandler) getRayJobInventory(req *restful.Request, resp *restful.Response) {
+	ctx := req.Request.Context()
+	rayJobs, err := s.clientManager.ListRayJobs(ctx)
+	if err != nil {
+		logrus.Errorf("Failed to list RayJobs: %v", err)
+		resp.WriteErrorString(http.StatusInternalServerError,
+			"failed to list RayJobs; grant the History Server list access to rayjobs")
+		return
+	}
+	entries := s.buildRayJobInventory(ctx, rayJobs, s.reader.List())
+	resp.WriteAsJson(entries)
+}
+
+// buildRayJobInventory matches stored sessions to RayJobs by owner. Matching by the
+// associated RayCluster name would credit every session of a cluster a RayJob merely
+// borrowed through clusterSelector, so a session belongs to a job only when the
+// collector recorded that job as the cluster's owner. Older retries' clusters keep
+// pointing at the job, so their sessions are included too.
+func (s *ServerHandler) buildRayJobInventory(ctx context.Context, rayJobs []*rayv1.RayJob, sessions []utils.ClusterInfo) []RayJobInventoryEntry {
+	storedSessions := map[string][]string{}
+	for _, session := range sessions {
+		if !strings.EqualFold(session.OwnerKind, utils.RayJobKind) || session.OwnerName == "" {
+			continue
+		}
+		key := session.Namespace + "/" + session.OwnerName
+		storedSessions[key] = append(storedSessions[key], session.SessionName)
+	}
+
+	// Only a live entry when live access is enabled, since /enter_cluster rejects
+	// session "live" otherwise.
+	liveClusters := map[string]bool{}
+	if s.enableLiveClusters {
+		clusters, err := s.clientManager.ListRayClusters(ctx)
+		if err != nil {
+			logrus.Errorf("Failed to list live RayClusters: %v", err)
+		} else {
+			for _, cluster := range clusters {
+				liveClusters[cluster.Namespace+"/"+cluster.Name] = true
+			}
+		}
+	}
+
+	entries := make([]RayJobInventoryEntry, 0, len(rayJobs))
+	for _, rayJob := range rayJobs {
+		jobSessions := append([]string{}, storedSessions[rayJob.Namespace+"/"+rayJob.Name]...)
+		if rayJob.Status.RayClusterName != "" &&
+			liveClusters[rayJob.Namespace+"/"+rayJob.Status.RayClusterName] {
+			jobSessions = append(jobSessions, "live")
+		}
+		sort.Strings(jobSessions)
+		entries = append(entries, RayJobInventoryEntry{
+			Namespace:           rayJob.Namespace,
+			Name:                rayJob.Name,
+			JobStatus:           string(rayJob.Status.JobStatus),
+			JobDeploymentStatus: string(rayJob.Status.JobDeploymentStatus),
+			RayCluster:          rayJob.Status.RayClusterName,
+			Sessions:            jobSessions,
+			HistoryAvailable:    len(jobSessions) > 0,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Namespace != entries[j].Namespace {
+			return entries[i].Namespace < entries[j].Namespace
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	return entries
 }
 
 // getNodes retrieves all node summaries and resource usage information for a specific cluster session.

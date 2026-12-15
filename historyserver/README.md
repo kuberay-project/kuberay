@@ -73,6 +73,12 @@ The history server can be configured using command-line flags:
   using whatever the collector has uploaded so far. The cached snapshot does not refresh on its
   own; use the reload button on the cluster selector page (or enter the cluster with
   `?reload=true`) to re-read it.
+- `--enable-rayjob-inventory`: Serve a read-only list of RayJob resources at `/rayjobs`
+  (default: `false`). The list includes RayJobs that have no RayCluster or collected session
+  yet, with the job status, the associated RayCluster and any matching stored sessions.
+  Requires `list` access to `rayjobs` (see
+  `config/rayjob_inventory_rbac.yaml`); without the flag the endpoint stays unregistered
+  and the History Server needs no RayJob RBAC.
 
 > [!WARNING]
 > The history server does not authenticate its own callers, and the RayCluster it proxies to is
