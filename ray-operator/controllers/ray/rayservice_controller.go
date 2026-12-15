@@ -1175,8 +1175,6 @@ func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceIn
 		},
 	}
 
-	// HTTPRouteTemplate provides the base labels, annotations, and spec. KubeRay always manages
-	// parentRefs and the backendRefs of every rule, and keeps the default rule when none is set.
 	if opts := utils.GetRayServiceClusterUpgradeOptions(&rayServiceInstance.Spec); opts != nil && opts.HTTPRouteTemplate != nil {
 		templateHash, err := utils.GenerateJsonHash(opts.HTTPRouteTemplate)
 		if err != nil {
@@ -1238,18 +1236,12 @@ func (r *RayServiceReconciler) reconcileHTTPRoute(ctx context.Context, rayServic
 	if !utils.IsHTTPRouteEqual(existingHTTPRoute, desiredHTTPRoute) {
 		logger.Info("Updating existing HTTPRoute", "name", desiredHTTPRoute.Name)
 		existingHTTPRoute.Spec = desiredHTTPRoute.Spec
-		// Delete the keys that the previous template set and the current one does not, then merge labels and
-		// annotations so that keys set by other controllers are preserved.
+		// Delete the keys set by the previous template, then merge so that keys set by other controllers are kept.
 		for k := range strings.SplitSeq(existingHTTPRoute.Annotations[utils.HTTPRouteTemplateLabelsKey], ",") {
-			if _, ok := desiredHTTPRoute.Labels[k]; !ok {
-				delete(existingHTTPRoute.Labels, k)
-			}
+			delete(existingHTTPRoute.Labels, k)
 		}
-		for _, k := range append(strings.Split(existingHTTPRoute.Annotations[utils.HTTPRouteTemplateAnnotationsKey], ","),
-			utils.HTTPRouteTemplateHashKey, utils.HTTPRouteTemplateLabelsKey, utils.HTTPRouteTemplateAnnotationsKey) {
-			if _, ok := desiredHTTPRoute.Annotations[k]; !ok {
-				delete(existingHTTPRoute.Annotations, k)
-			}
+		for _, k := range append(strings.Split(existingHTTPRoute.Annotations[utils.HTTPRouteTemplateAnnotationsKey], ","), utils.HTTPRouteTemplateHashKey, utils.HTTPRouteTemplateLabelsKey, utils.HTTPRouteTemplateAnnotationsKey) {
+			delete(existingHTTPRoute.Annotations, k)
 		}
 		for k, v := range desiredHTTPRoute.Labels {
 			metav1.SetMetaDataLabel(&existingHTTPRoute.ObjectMeta, k, v)
