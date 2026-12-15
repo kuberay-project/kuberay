@@ -1,6 +1,7 @@
 package ray
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -1307,15 +1308,9 @@ func (r *RayClusterReconciler) reconcilePodsWithResult(ctx context.Context, inst
 		logger.Info("reconcilePods", "workerReplicas", numExpectedWorkerPods, "NumOfHosts", worker.NumOfHosts, "runningPods", len(runningPods.Items), "diff", diff)
 
 		// Support replica indices for single-host, multi-slice environments.
-		validReplicaIndices := make(map[int]bool)
+		var validReplicaIndices map[int]bool
 		if features.Enabled(features.RayMultiHostIndexing) {
-			for _, pod := range runningPods.Items {
-				if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
-					if index, err := strconv.Atoi(indexStr); err == nil {
-						validReplicaIndices[index] = true
-					}
-				}
-			}
+			validReplicaIndices = collectSingleHostReplicaIndices(workerPods, worker.GroupName)
 			logger.Info("reconcilePods: found existing replica indices", "group", worker.GroupName, "indices", validReplicaIndices)
 		}
 		if diff > 0 {
@@ -1377,6 +1372,9 @@ func (r *RayClusterReconciler) reconcilePodsWithResult(ctx context.Context, inst
 				// diff < 0 means that we need to delete some Pods to meet the desired number of replicas.
 				randomlyRemovedWorkers := -diff
 				logger.Info("reconcilePods", "Number workers to delete randomly", randomlyRemovedWorkers, "Worker group", worker.GroupName)
+				if features.Enabled(features.RayMultiHostIndexing) {
+					sortSingleHostPodsForScaleDown(runningPods.Items)
+				}
 				for i := range randomlyRemovedWorkers {
 					randomPodToDelete := runningPods.Items[i]
 					logger.Info("Randomly deleting Pod", "progress", fmt.Sprintf("%d / %d", i+1, randomlyRemovedWorkers), "with name", randomPodToDelete.Name)
@@ -1396,6 +1394,89 @@ func (r *RayClusterReconciler) reconcilePodsWithResult(ctx context.Context, inst
 		}
 	}
 	return result, errstd.Join(errs...)
+}
+
+// parseLegacyTPUWebhookReplicaIndex parses a legacy kuberay-tpu-webhook "replicaIndex" label
+// of the form "<groupName>-<index>" safely for hyphenated group names.
+func parseLegacyTPUWebhookReplicaIndex(labelVal, groupName string) (int, bool) {
+	if groupName == "" {
+		return 0, false
+	}
+	prefix := groupName + "-"
+	if !strings.HasPrefix(labelVal, prefix) {
+		return 0, false
+	}
+	suffix := strings.TrimPrefix(labelVal, prefix)
+	if suffix == "" || strings.HasPrefix(suffix, "+") {
+		return 0, false
+	}
+	index, err := strconv.Atoi(suffix)
+	if err != nil || index < 0 {
+		return 0, false
+	}
+	return index, true
+}
+
+// collectSingleHostReplicaIndices gathers all occupied replica indices across every Pod in the
+// worker group (including terminating and just-deleted Pods) from both ray.io/worker-group-replica-index
+// and legacy kuberay-tpu-webhook replicaIndex labels.
+func collectSingleHostReplicaIndices(workerPods []corev1.Pod, groupName string) map[int]bool {
+	validReplicaIndices := make(map[int]bool)
+	for _, pod := range workerPods {
+		if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
+			if index, err := strconv.Atoi(indexStr); err == nil && index >= 0 {
+				validReplicaIndices[index] = true
+			}
+		}
+		if legacyVal, ok := pod.Labels[utils.LegacyTPUWebhookReplicaIndexKey]; ok {
+			if index, ok := parseLegacyTPUWebhookReplicaIndex(legacyVal, groupName); ok {
+				validReplicaIndices[index] = true
+			}
+		}
+	}
+	return validReplicaIndices
+}
+
+// sortSingleHostPodsForScaleDown orders single-host worker Pods for static scale-down when
+// RayMultiHostIndexing is enabled:
+//  1. Already-terminating Pods (!DeletionTimestamp.IsZero()) first so scale-down counts/re-targets
+//     in-flight deletions before evicting healthy active Pods.
+//  2. Unlabeled or legacy-labeled Pods next (Pod.Name descending tie-breaker). Legacy
+//     kuberay-tpu-webhook "replicaIndex" Pods intentionally fall in this tier so live-upgraded
+//     clusters drain legacy Pods before newly ray.io/worker-group-replica-index-labeled Pods.
+//  3. Labeled active Pods in descending ray.io/worker-group-replica-index order (preserving index 0,
+//     Pod.Name descending tie-breaker).
+func sortSingleHostPodsForScaleDown(pods []corev1.Pod) {
+	parseIndex := func(pod corev1.Pod) (int, bool) {
+		if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
+			if index, err := strconv.Atoi(indexStr); err == nil && index >= 0 {
+				return index, true
+			}
+		}
+		return 0, false
+	}
+	slices.SortFunc(pods, func(a, b corev1.Pod) int {
+		termA := !a.DeletionTimestamp.IsZero()
+		termB := !b.DeletionTimestamp.IsZero()
+		if termA && !termB {
+			return -1
+		}
+		if !termA && termB {
+			return 1
+		}
+		idxA, okA := parseIndex(a)
+		idxB, okB := parseIndex(b)
+		if !okA && okB {
+			return -1
+		}
+		if okA && !okB {
+			return 1
+		}
+		if okA && okB && idxA != idxB {
+			return cmp.Compare(idxB, idxA)
+		}
+		return cmp.Compare(b.Name, a.Name)
+	})
 }
 
 // deletePods is a helper function to handle the deletion of a list of Pods, setting scale expectations
