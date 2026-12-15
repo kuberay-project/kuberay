@@ -48,6 +48,11 @@ const (
 	// RayHostIndexKey label represents the index of the host within the replica group.
 	RayHostIndexKey = "ray.io/replica-host-index"
 
+	// LegacyTPUWebhookReplicaIndexKey is the legacy replica index label ("<groupName>-<index>")
+	// injected by kuberay-tpu-webhook prior to native RayMultiHostIndexing support. It is inspected
+	// during live upgrades so newly created single-host Pods do not collide with legacy indices.
+	LegacyTPUWebhookReplicaIndexKey = "replicaIndex"
+
 	// In KubeRay, the Ray container must be the first application container in a head or worker Pod.
 	RayContainerIndex = 0
 
