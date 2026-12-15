@@ -2018,12 +2018,21 @@ func TestReconcileHTTPRouteWithTemplate(t *testing.T) {
 		assert.Equal(t, gwv1.ObjectName(utils.GenerateServeServiceName(activeCluster.Name)), rule.BackendRefs[0].Name)
 	}
 
-	// Removing the template restores the default spec and removes the template hash.
+	// Keys removed from the template are deleted from the HTTPRoute.
+	rayService.Spec.UpgradeStrategy.ClusterUpgradeOptions.HTTPRouteTemplate.ObjectMeta = metav1.ObjectMeta{Labels: map[string]string{"tier": "prod"}}
+	_, err = reconciler.reconcileHTTPRoute(ctx, rayService, false)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, routeKey, route))
+	assert.Equal(t, map[string]string{"other": "label", "tier": "prod"}, route.Labels)
+	assert.NotContains(t, route.Annotations, "owner")
+
+	// Removing the template restores the default spec and removes every template key.
 	rayService.Spec.UpgradeStrategy.ClusterUpgradeOptions.HTTPRouteTemplate = nil
 	_, err = reconciler.reconcileHTTPRoute(ctx, rayService, false)
 	require.NoError(t, err)
 	require.NoError(t, fakeClient.Get(ctx, routeKey, route))
-	assert.NotContains(t, route.Annotations, utils.HTTPRouteTemplateHashKey)
+	assert.Equal(t, map[string]string{"other": "label"}, route.Labels)
+	assert.Empty(t, route.Annotations)
 	assert.Empty(t, route.Spec.Hostnames)
 	require.Len(t, route.Spec.Rules, 1)
 	assert.Equal(t, "/", *route.Spec.Rules[0].Matches[0].Path.Value)

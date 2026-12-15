@@ -121,6 +121,9 @@ const (
 
 	// Hash of clusterUpgradeOptions.httpRouteTemplate, set on the HTTPRoute so template changes trigger an update.
 	HTTPRouteTemplateHashKey = "ray.io/httproute-template-hash"
+	// Comma-separated label and annotation keys set on the HTTPRoute from the template, so keys removed from the template are deleted.
+	HTTPRouteTemplateLabelsKey      = "ray.io/httproute-template-labels"
+	HTTPRouteTemplateAnnotationsKey = "ray.io/httproute-template-annotations"
 
 	// The default AppProtocol for Kubernetes service
 	DefaultServiceAppProtocol = "tcp"

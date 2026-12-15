@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1184,6 +1185,8 @@ func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceIn
 		desiredHTTPRoute.Labels = maps.Clone(opts.HTTPRouteTemplate.Labels)
 		desiredHTTPRoute.Annotations = maps.Clone(opts.HTTPRouteTemplate.Annotations)
 		metav1.SetMetaDataAnnotation(&desiredHTTPRoute.ObjectMeta, utils.HTTPRouteTemplateHashKey, templateHash)
+		metav1.SetMetaDataAnnotation(&desiredHTTPRoute.ObjectMeta, utils.HTTPRouteTemplateLabelsKey, strings.Join(slices.Sorted(maps.Keys(opts.HTTPRouteTemplate.Labels)), ","))
+		metav1.SetMetaDataAnnotation(&desiredHTTPRoute.ObjectMeta, utils.HTTPRouteTemplateAnnotationsKey, strings.Join(slices.Sorted(maps.Keys(opts.HTTPRouteTemplate.Annotations)), ","))
 		spec := opts.HTTPRouteTemplate.Spec.DeepCopy()
 		spec.ParentRefs = desiredHTTPRoute.Spec.ParentRefs
 		if len(spec.Rules) == 0 {
@@ -1235,15 +1238,24 @@ func (r *RayServiceReconciler) reconcileHTTPRoute(ctx context.Context, rayServic
 	if !utils.IsHTTPRouteEqual(existingHTTPRoute, desiredHTTPRoute) {
 		logger.Info("Updating existing HTTPRoute", "name", desiredHTTPRoute.Name)
 		existingHTTPRoute.Spec = desiredHTTPRoute.Spec
-		// Merge labels and annotations so that keys set by other controllers are preserved.
+		// Delete the keys that the previous template set and the current one does not, then merge labels and
+		// annotations so that keys set by other controllers are preserved.
+		for k := range strings.SplitSeq(existingHTTPRoute.Annotations[utils.HTTPRouteTemplateLabelsKey], ",") {
+			if _, ok := desiredHTTPRoute.Labels[k]; !ok {
+				delete(existingHTTPRoute.Labels, k)
+			}
+		}
+		for _, k := range append(strings.Split(existingHTTPRoute.Annotations[utils.HTTPRouteTemplateAnnotationsKey], ","),
+			utils.HTTPRouteTemplateHashKey, utils.HTTPRouteTemplateLabelsKey, utils.HTTPRouteTemplateAnnotationsKey) {
+			if _, ok := desiredHTTPRoute.Annotations[k]; !ok {
+				delete(existingHTTPRoute.Annotations, k)
+			}
+		}
 		for k, v := range desiredHTTPRoute.Labels {
 			metav1.SetMetaDataLabel(&existingHTTPRoute.ObjectMeta, k, v)
 		}
 		for k, v := range desiredHTTPRoute.Annotations {
 			metav1.SetMetaDataAnnotation(&existingHTTPRoute.ObjectMeta, k, v)
-		}
-		if _, ok := desiredHTTPRoute.Annotations[utils.HTTPRouteTemplateHashKey]; !ok {
-			delete(existingHTTPRoute.Annotations, utils.HTTPRouteTemplateHashKey)
 		}
 		if err := r.Update(ctx, existingHTTPRoute); err != nil {
 			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToUpdateHTTPRoute), string(utils.UpdateAction), "Failed to update the HTTPRoute %s/%s: %v", existingHTTPRoute.Namespace, existingHTTPRoute.Name, err)
