@@ -9,6 +9,7 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/localtest"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/oci"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/s3"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/tos"
 )
 
 type WriterRegistry map[string]func(globalData *types.RayCollectorConfig, data map[string]any) (storage.StorageWriter, error)
@@ -18,6 +19,7 @@ func GetWriterRegistry() WriterRegistry {
 }
 
 var writerRegistry = WriterRegistry{
+	"tos":       tos.NewWriter,
 	"aliyunoss": ray.NewWriter,
 	"azureblob": azureblob.NewWriter,
 	"s3":        s3.NewWriter,
@@ -32,6 +34,7 @@ func GetReaderRegistry() ReaderRegistry {
 }
 
 var readerRegistry = ReaderRegistry{
+	"tos":       tos.NewReader,
 	"aliyunoss": ray.NewReader,
 	"azureblob": azureblob.NewReader,
 	"localtest": localtest.NewReader,
