@@ -251,6 +251,116 @@ func TestRayJobHeadFailurePolicy(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 	})
 
+	test.T().Run("Fail policy fails InteractiveMode RayJob with HeadPodFailed when head dies in Waiting", func(_ *testing.T) {
+		rayJobAC := rayv1ac.RayJob("head-fail-interactive", namespace.Name).
+			WithSpec(rayv1ac.RayJobSpec().
+				WithSubmissionMode(rayv1.InteractiveMode).
+				WithHeadFailurePolicy(rayv1.HeadFailurePolicyFail).
+				WithBackoffLimit(0).
+				WithShutdownAfterJobFinishes(false).
+				WithRayClusterSpec(stableFailPolicyClusterSpec()))
+
+		rayJob, err := test.Client().Ray().RayV1().RayJobs(namespace.Name).Apply(test.Ctx(), rayJobAC, TestApplyOptions)
+		g.Expect(err).NotTo(HaveOccurred())
+		LogWithTimestamp(test.T(), "Created InteractiveMode RayJob %s/%s successfully", rayJob.Namespace, rayJob.Name)
+
+		// InteractiveMode has no submitter: the RayJob stays in Waiting once the RayCluster is up.
+		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutLong).
+			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusWaiting)))
+		rayJob, err = GetRayJob(test, rayJob.Namespace, rayJob.Name)
+		g.Expect(err).NotTo(HaveOccurred())
+		rayCluster, err := GetRayCluster(test, namespace.Name, rayJob.Status.RayClusterName)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		g.Eventually(HeadPod(test, rayCluster), TestTimeoutLong).
+			Should(WithTransform(IsPodRunningAndReady, BeTrue()))
+		headPod, err := GetHeadPod(test, rayCluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		firstUID := headPod.UID
+		LogWithTimestamp(test.T(), "Killing Ray processes in head Pod %s/%s", headPod.Namespace, headPod.Name)
+		_, _, _ = ExecPodCmdWithError(test, headPod, common.RayHeadContainer, []string{"bash", "-c", "ray stop --force"})
+
+		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutLong).
+			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusFailed)))
+		rayJob, err = GetRayJob(test, rayJob.Namespace, rayJob.Name)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(rayJob.Status.Reason).To(Equal(rayv1.HeadPodFailed))
+
+		rayCluster, err = GetRayCluster(test, namespace.Name, rayJob.Status.RayClusterName)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(meta.IsStatusConditionTrue(rayCluster.Status.Conditions, string(rayv1.RayClusterHeadPodFailed))).To(BeTrue())
+
+		headPod, err = GetHeadPod(test, rayCluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(headPod.UID).To(Equal(firstUID), "head Pod should be retained under Fail policy")
+		g.Expect(headPod.DeletionTimestamp).To(BeNil())
+
+		err = test.Client().Ray().RayV1().RayJobs(namespace.Name).Delete(test.Ctx(), rayJob.Name, metav1.DeleteOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+	})
+
+	test.T().Run("Fail policy does not affect worker Pods: a killed worker is recreated and the RayJob keeps running", func(_ *testing.T) {
+		clusterSpec := stableFailPolicyClusterSpec()
+		clusterSpec.WorkerGroupSpecs[0].WithReplicas(1).WithMinReplicas(1)
+
+		rayJobAC := rayv1ac.RayJob("head-fail-worker", namespace.Name).
+			WithSpec(rayv1ac.RayJobSpec().
+				WithHeadFailurePolicy(rayv1.HeadFailurePolicyFail).
+				WithBackoffLimit(0).
+				WithEntrypoint("python -c \"import time; time.sleep(300)\"").
+				WithShutdownAfterJobFinishes(false).
+				WithSubmitterPodTemplate(JobSubmitterPodTemplateApplyConfiguration()).
+				WithRayClusterSpec(clusterSpec))
+
+		rayJob, err := test.Client().Ray().RayV1().RayJobs(namespace.Name).Apply(test.Ctx(), rayJobAC, TestApplyOptions)
+		g.Expect(err).NotTo(HaveOccurred())
+		LogWithTimestamp(test.T(), "Created RayJob %s/%s successfully", rayJob.Namespace, rayJob.Name)
+
+		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutLong).
+			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusRunning)))
+		rayJob, err = GetRayJob(test, rayJob.Namespace, rayJob.Name)
+		g.Expect(err).NotTo(HaveOccurred())
+		rayCluster, err := GetRayCluster(test, namespace.Name, rayJob.Status.RayClusterName)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		g.Eventually(HeadPod(test, rayCluster), TestTimeoutLong).
+			Should(WithTransform(IsPodRunningAndReady, BeTrue()))
+		g.Eventually(func(gomega Gomega) {
+			pods, err := GetWorkerPods(test, rayCluster)
+			gomega.Expect(err).NotTo(HaveOccurred())
+			gomega.Expect(pods).To(HaveLen(1))
+			gomega.Expect(IsPodRunningAndReady(&pods[0])).To(BeTrue())
+		}, TestTimeoutLong, 2*time.Second).Should(Succeed())
+
+		workerPods, err := GetWorkerPods(test, rayCluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		firstWorkerUID := workerPods[0].UID
+		LogWithTimestamp(test.T(), "Deleting worker Pod %s/%s", workerPods[0].Namespace, workerPods[0].Name)
+		err = test.Client().Core().CoreV1().Pods(namespace.Name).Delete(test.Ctx(), workerPods[0].Name, metav1.DeleteOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+
+		// The worker is recreated by the RayCluster controller.
+		g.Eventually(func(gomega Gomega) {
+			pods, err := GetWorkerPods(test, rayCluster)
+			gomega.Expect(err).NotTo(HaveOccurred())
+			gomega.Expect(pods).To(HaveLen(1))
+			gomega.Expect(pods[0].UID).NotTo(Equal(firstWorkerUID), "worker Pod should be recreated")
+			gomega.Expect(IsPodRunningAndReady(&pods[0])).To(BeTrue())
+		}, TestTimeoutLong, 2*time.Second).Should(Succeed())
+
+		// A worker failure must not be treated as a head failure.
+		g.Consistently(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutShort, 2*time.Second).
+			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusRunning)))
+		g.Consistently(func(gomega Gomega) {
+			rc, err := GetRayCluster(test, namespace.Name, rayJob.Status.RayClusterName)
+			gomega.Expect(err).NotTo(HaveOccurred())
+			gomega.Expect(meta.IsStatusConditionTrue(rc.Status.Conditions, string(rayv1.RayClusterHeadPodFailed))).To(BeFalse())
+		}, TestTimeoutShort, 2*time.Second).Should(Succeed())
+
+		err = test.Client().Ray().RayV1().RayJobs(namespace.Name).Delete(test.Ctx(), rayJob.Name, metav1.DeleteOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+	})
+
 	test.T().Run("unset headFailurePolicy recreates failed head Pod", func(_ *testing.T) {
 		clusterSpec := failingHeadClusterSpec()
 		rayJobAC := rayv1ac.RayJob("head-recreate-unset", namespace.Name).
