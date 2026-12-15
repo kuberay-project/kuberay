@@ -623,8 +623,15 @@ func ValidateRayJobMetadata(metadata metav1.ObjectMeta) error {
 }
 
 func ValidateRayJobSpec(rayJob *rayv1.RayJob) error {
-	if rayJob.Spec.Suspend && !rayJob.Spec.ShutdownAfterJobFinishes {
-		return fmt.Errorf("The RayJob spec is invalid: a RayJob with shutdownAfterJobFinishes set to false is not allowed to be suspended")
+	// KubeRay only allows suspending a RayJob whose RayCluster is guaranteed to be deleted once the RayJob
+	// reaches a terminal state, so that a suspendable RayJob never holds compute resources after it finishes.
+	// The guarantee is given either by shutdownAfterJobFinishes or by deletionRules that delete the RayCluster
+	// on every terminal state. The feature gate and the other deletion rules checks are done by
+	// validateDeletionConfiguration below.
+	if rayJob.Spec.Suspend && !rayJob.Spec.ShutdownAfterJobFinishes && !DeletionRulesGuaranteeClusterCleanup(rayJob.Spec.DeletionStrategy) {
+		return fmt.Errorf("The RayJob spec is invalid: a RayJob is allowed to be suspended only if shutdownAfterJobFinishes is set to true, " +
+			"or if deletionStrategy.deletionRules delete the RayCluster (DeleteCluster or DeleteSelf) on every terminal state: " +
+			"jobStatus SUCCEEDED, FAILED, and STOPPED, and jobDeploymentStatus Failed")
 	}
 
 	if rayJob.Spec.TTLSecondsAfterFinished < 0 {
@@ -871,6 +878,43 @@ func validateDeletionConfiguration(rayJob *rayv1.RayJob) error {
 	}
 
 	return nil
+}
+
+// DeletionRulesGuaranteeClusterCleanup reports whether the deletion rules of a RayJob guarantee that its RayCluster
+// is deleted on every terminal state of the RayJob. It returns true only if, for each of jobStatus SUCCEEDED, FAILED,
+// and STOPPED, and for jobDeploymentStatus Failed, there is a rule whose policy deletes the RayCluster: DeleteCluster,
+// or DeleteSelf, which deletes the RayCluster through its owner reference. DeleteWorkers doesn't count because the
+// head Pod keeps running. Any TTLSeconds is accepted, as TTLSecondsAfterFinished is with shutdownAfterJobFinishes.
+//
+// The jobDeploymentStatus Failed rule is required because a RayJob can fail without a terminal jobStatus, for
+// example when activeDeadlineSeconds is exceeded or the submission fails; then no jobStatus rule matches.
+// Legacy onSuccess/onFailure policies don't count because they can't match a STOPPED job.
+//
+// This function only inspects the rules. The other constraints on deletion rules, such as the RayJobDeletionPolicy
+// feature gate, are checked by ValidateRayJobSpec.
+func DeletionRulesGuaranteeClusterCleanup(deletionStrategy *rayv1.DeletionStrategy) bool {
+	if deletionStrategy == nil {
+		return false
+	}
+
+	coveredJobStatuses := map[rayv1.JobStatus]bool{}
+	coveredJobDeploymentStatuses := map[rayv1.JobDeploymentStatus]bool{}
+	for _, rule := range deletionStrategy.DeletionRules {
+		if rule.Policy != rayv1.DeleteCluster && rule.Policy != rayv1.DeleteSelf {
+			continue
+		}
+		if rule.Condition.JobStatus != nil {
+			coveredJobStatuses[*rule.Condition.JobStatus] = true
+		}
+		if rule.Condition.JobDeploymentStatus != nil {
+			coveredJobDeploymentStatuses[*rule.Condition.JobDeploymentStatus] = true
+		}
+	}
+
+	return coveredJobStatuses[rayv1.JobStatusSucceeded] &&
+		coveredJobStatuses[rayv1.JobStatusFailed] &&
+		coveredJobStatuses[rayv1.JobStatusStopped] &&
+		coveredJobDeploymentStatuses[rayv1.JobDeploymentStatusFailed]
 }
 
 // validateDeletionRules validates the deletion rules in the RayJob spec.

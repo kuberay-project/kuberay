@@ -147,8 +147,8 @@ type DeletionRule struct {
 // +kubebuilder:validation:XValidation:rule="has(self.jobStatus) || has(self.jobDeploymentStatus)",message="the deletion condition requires either the JobStatus or the JobDeploymentStatus field."
 type DeletionCondition struct {
 	// JobStatus is the terminal status of the RayJob that triggers this condition.
-	// For the initial implementation, only "SUCCEEDED" and "FAILED" are supported.
-	// +kubebuilder:validation:Enum=SUCCEEDED;FAILED
+	// Only the terminal statuses "SUCCEEDED", "FAILED", and "STOPPED" are supported.
+	// +kubebuilder:validation:Enum=SUCCEEDED;FAILED;STOPPED
 	// +optional
 	JobStatus *JobStatus `json:"jobStatus,omitempty"`
 
