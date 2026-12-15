@@ -68,9 +68,12 @@ func (v *VolcanoBatchScheduler) handleRayCluster(ctx context.Context, raycluster
 	}
 
 	minMember, totalResource := v.calculatePodGroupParams(&raycluster.Spec)
-	subGroupPolicy := calculateSubGroupPolicy(raycluster, &raycluster.Spec)
+	subGroupPolicy, err := v.calculateSubGroupPolicyForCluster(ctx, raycluster, raycluster.Name, &raycluster.Spec)
+	if err != nil {
+		return err
+	}
 
-	_, err := v.syncPodGroup(ctx, raycluster, minMember, totalResource, subGroupPolicy)
+	_, err = v.syncPodGroup(ctx, raycluster, minMember, totalResource, subGroupPolicy)
 	return err
 }
 
@@ -82,7 +85,10 @@ func (v *VolcanoBatchScheduler) handleRayJob(ctx context.Context, rayJob *rayv1.
 
 	var totalResourceList []corev1.ResourceList
 	minMember, totalResource := v.calculatePodGroupParams(rayJob.Spec.RayClusterSpec)
-	subGroupPolicy := calculateSubGroupPolicy(rayJob, rayJob.Spec.RayClusterSpec)
+	subGroupPolicy, err := v.calculateSubGroupPolicyForCluster(ctx, rayJob, rayJob.Status.RayClusterName, rayJob.Spec.RayClusterSpec)
+	if err != nil {
+		return err
+	}
 	totalResourceList = append(totalResourceList, totalResource)
 
 	// MinMember intentionally excludes the submitter pod to avoid a startup deadlock
@@ -90,7 +96,7 @@ func (v *VolcanoBatchScheduler) handleRayJob(ctx context.Context, rayJob *rayv1.
 	// submitter's resource requests into MinResources so capacity is reserved.
 	submitterResource := getSubmitterResource(rayJob)
 	totalResourceList = append(totalResourceList, submitterResource)
-	_, err := v.syncPodGroup(ctx, rayJob, minMember, utils.SumResourceList(totalResourceList), subGroupPolicy)
+	_, err = v.syncPodGroup(ctx, rayJob, minMember, utils.SumResourceList(totalResourceList), subGroupPolicy)
 	return err
 }
 
@@ -218,6 +224,83 @@ func (v *VolcanoBatchScheduler) calculatePodGroupParams(rayClusterSpec *rayv1.Ra
 		return utils.CalculateDesiredReplicas(rayCluster) + 1, utils.CalculateDesiredResources(rayCluster)
 	}
 	return utils.CalculateMinReplicas(rayCluster) + 1, utils.CalculateMinResources(rayCluster)
+}
+
+// calculateSubGroupPolicyForCluster computes the Volcano SubGroupPolicy for a cluster.
+// When RayMultiHostIndexing is enabled and clusterName is non-empty, it lists cached
+// worker Pods for the cluster and skips SubGroupPolicy if any non-terminal worker Pod
+// in a non-suspended worker group lacks its expected multi-host indexing label.
+func (v *VolcanoBatchScheduler) calculateSubGroupPolicyForCluster(
+	ctx context.Context,
+	owner metav1.Object,
+	clusterName string,
+	spec *rayv1.RayClusterSpec,
+) ([]volcanoschedulingv1beta1.SubGroupPolicySpec, error) {
+	// Short-circuit before listing Pods whenever calculateSubGroupPolicy would return nil anyway.
+	if !features.Enabled(features.RayMultiHostIndexing) {
+		return nil, nil
+	}
+
+	if _, topologyConfigured := owner.GetLabels()[NetworkTopologyModeLabelKey]; topologyConfigured {
+		return nil, nil
+	}
+
+	if clusterName != "" {
+		activeWorkerGroups := make(map[string]rayv1.WorkerGroupSpec, len(spec.WorkerGroupSpecs))
+		for _, workerGroupSpec := range spec.WorkerGroupSpecs {
+			if workerGroupSpec.Suspend != nil && *workerGroupSpec.Suspend {
+				continue
+			}
+			if workerGroupSpec.NumOfHosts < 1 {
+				continue
+			}
+			activeWorkerGroups[workerGroupSpec.GroupName] = workerGroupSpec
+		}
+
+		if len(activeWorkerGroups) > 0 {
+			podList := &corev1.PodList{}
+			if err := v.cli.List(
+				ctx,
+				podList,
+				client.InNamespace(owner.GetNamespace()),
+				client.MatchingLabels{
+					utils.RayClusterLabelKey:  clusterName,
+					utils.RayNodeTypeLabelKey: string(rayv1.WorkerNode),
+				},
+			); err != nil {
+				return nil, fmt.Errorf("failed to list Pods for RayCluster %s/%s: %w", owner.GetNamespace(), clusterName, err)
+			}
+
+			logger := ctrl.LoggerFrom(ctx).WithName(pluginName)
+			for i := range podList.Items {
+				pod := &podList.Items[i]
+				// Volcano ignores terminal Pods for gang scheduling, so completed/failed legacy Pods
+				// should not suppress SubGroupPolicy.
+				if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+					continue
+				}
+				group, ok := activeWorkerGroups[pod.Labels[utils.RayNodeGroupLabelKey]]
+				if !ok {
+					continue
+				}
+				if group.NumOfHosts > 1 {
+					if pod.Labels[utils.RayWorkerReplicaNameKey] == "" {
+						logger.V(1).Info("Skipping Volcano SubGroupPolicy because an unlabeled multi-host worker Pod exists",
+							"namespace", owner.GetNamespace(), "cluster", clusterName, "group", group.GroupName, "pod", pod.Name)
+						return nil, nil
+					}
+				} else {
+					if pod.Labels[utils.RayWorkerReplicaIndexKey] == "" {
+						logger.V(1).Info("Skipping Volcano SubGroupPolicy because an unlabeled single-host worker Pod exists",
+							"namespace", owner.GetNamespace(), "cluster", clusterName, "group", group.GroupName, "pod", pod.Name)
+						return nil, nil
+					}
+				}
+			}
+		}
+	}
+
+	return calculateSubGroupPolicy(owner, spec), nil
 }
 
 // calculateSubGroupPolicy maps every required logical Ray replica to a Volcano subgroup.
@@ -431,7 +514,11 @@ func (v *VolcanoBatchScheduler) cleanupRayJobPodGroup(ctx context.Context, rayJo
 		clusterMinMembers, clusterMinResources := v.calculatePodGroupParams(&cluster.Spec)
 		minMembers = clusterMinMembers
 		totalResourceList = append(totalResourceList, clusterMinResources)
-		subGroupPolicy = calculateSubGroupPolicy(rayJob, &cluster.Spec)
+		var err error
+		subGroupPolicy, err = v.calculateSubGroupPolicyForCluster(ctx, rayJob, rayJob.Status.RayClusterName, &cluster.Spec)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	didUpdate, err := v.syncPodGroup(ctx, rayJob, minMembers, utils.SumResourceList(totalResourceList), subGroupPolicy)
