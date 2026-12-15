@@ -66,12 +66,15 @@ key prefix, such as `ray-history`, rather than a `tos://` URI.
 Listings follow all continuation tokens, including listings with common
 prefixes. Directory markers do not become sessions or files. A failed page
 discards the partial listing; invalid pagination tokens terminate the listing.
-The existing `StorageReader` interface returns an empty list or nil content on
-failure and records the error in the service log. Writer errors are returned to
-the Collector. Downloads are read and closed before returning and retain SDK CRC
+On failure, `StorageReader` returns an empty list or nil content. When reading
+objects, the History Server logs `NoSuchKey` at debug level because some files
+are optional. It logs other read failures at error level. The Collector receives
+writer errors directly.
+
+The backend reads and closes each download before returning and retains SDK CRC
 verification. Each operation has a 30-second deadline, including the full object
 download. Each list page gets its own 30-second deadline so healthy large archives
-can be enumerated completely; connection establishment has a 5-second timeout.
+can be enumerated completely. Connection establishment has a 5-second timeout.
 
 ## Build and deploy
 
@@ -115,9 +118,10 @@ envsubst '${COLLECTOR_IMAGE} ${RAY_HISTORY_TOS_BUCKET} ${RAY_HISTORY_TOS_REGION}
   < historyserver/config/raycluster-tos.yaml | kubectl -n "$NAMESPACE" apply -f -
 ```
 
-The RayCluster example shares `/tmp/ray`, runs Ray and the Collector with the
-same UID, and writes the raylet node ID in a postStart hook. These are needed for
-the Collector to access local logs, the event socket, and the node identity.
+The RayCluster example shares `/tmp/ray` and runs Ray and the Collector with the
+same UID so the Collector can access local logs and the event socket.
+Each Collector queries the Ray Dashboard at `FQ_RAY_IP` and matches `POD_IP`
+against the live nodes returned by `/api/v0/nodes` to discover its Ray node ID.
 
 Use the cluster, wait for Collector uploads, then delete the RayCluster to test
 historical replay. Port-forward the History Server and discover archived sessions:

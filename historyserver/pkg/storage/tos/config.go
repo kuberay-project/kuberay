@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -59,10 +60,16 @@ func loadConfig(data map[string]any) (*config, error) {
 		c.Endpoint = "https://" + c.Endpoint
 	}
 	endpoint, err := url.Parse(c.Endpoint)
-	if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.Host == "" ||
+	if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.Hostname() == "" ||
 		endpoint.User != nil || (endpoint.Path != "" && endpoint.Path != "/") || endpoint.RawQuery != "" || endpoint.Fragment != "" {
 		return nil, fmt.Errorf("TOS endpoint must be an HTTP(S) host without credentials, path, query, or fragment")
 	}
-	c.Endpoint = strings.TrimSuffix(c.Endpoint, "/")
+	if port := endpoint.Port(); port != "" || strings.HasSuffix(endpoint.Host, ":") {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil, fmt.Errorf("TOS endpoint port must be between 1 and 65535")
+		}
+	}
+	c.Endpoint = endpoint.Scheme + "://" + endpoint.Host
 	return c, nil
 }

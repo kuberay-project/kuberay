@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,9 @@ func TestLiveTOSArchiveRoundTrip(t *testing.T) {
 		t.Skip("set TOS_LIVE_TEST=1 and TOS_LIVE_ROOT to test a real bucket")
 	}
 	root := os.Getenv("TOS_LIVE_ROOT")
-	require.NotEmpty(t, root, "select a new isolated prefix before writing live test objects")
+	require.NotContains(t, strings.Split(root, "/"), "..", "live test prefix must not contain parent directory segments")
+	root = path.Clean(root)
+	require.True(t, root != "." && root != "/", "select a new isolated prefix before writing live test objects")
 	writer := collector.GetWriterRegistry()["tos"]
 	reader := collector.GetReaderRegistry()["tos"]
 	require.NotNil(t, writer)
@@ -30,16 +33,16 @@ func TestLiveTOSArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	now := time.Now().UTC()
 	session := fmt.Sprintf("session_%s_%06d_1", now.Format("2006-01-02_15-04-05"), now.Nanosecond()/1000)
-	metadataDir := root + "/cluster-metadata/raycluster/default_native-tos"
+	metadataDir := path.Join(root, "cluster-metadata/raycluster/default_native-tos")
 	require.NoError(t, w.CreateDirectory(metadataDir))
-	require.NoError(t, w.WriteFile(metadataDir+"/"+session, strings.NewReader("")))
+	require.NoError(t, w.WriteFile(path.Join(metadataDir, session), strings.NewReader("")))
 	clusterID := "cluster-history/raycluster/default/native-tos"
 	objects := map[string]string{
-		session + "/node-1/logs/worker.log":          "native TOS archive test\n",
-		session + "/node-1/node_events/events.jsonl": "{\"test\":\"native-tos\"}\n",
+		path.Join(session, "node-1/logs/worker.log"):          "native TOS archive test\n",
+		path.Join(session, "node-1/node_events/events.jsonl"): "{\"test\":\"native-tos\"}\n",
 	}
 	for file, content := range objects {
-		require.NoError(t, w.WriteFile(root+"/"+clusterID+"/"+file, strings.NewReader(content)))
+		require.NoError(t, w.WriteFile(path.Join(root, clusterID, file), strings.NewReader(content)))
 	}
 	clusters := r.List()
 	require.Len(t, clusters, 1)
@@ -47,7 +50,7 @@ func TestLiveTOSArchiveRoundTrip(t *testing.T) {
 	require.Equal(t, "default", clusters[0].Namespace)
 	require.Equal(t, session, clusters[0].SessionName)
 	require.Equal(t, []string{"node-1/"}, r.ListFiles(clusterID, session))
-	require.Equal(t, []string{"worker.log"}, r.ListFiles(clusterID, session+"/node-1/logs"))
+	require.Equal(t, []string{"worker.log"}, r.ListFiles(clusterID, path.Join(session, "node-1/logs")))
 	for file, content := range objects {
 		body := r.GetContent(clusterID, file)
 		require.NotNil(t, body)

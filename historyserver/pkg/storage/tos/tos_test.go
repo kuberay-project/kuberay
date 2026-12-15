@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -233,12 +235,50 @@ func TestWriteFilePropagatesFailure(t *testing.T) {
 }
 
 func TestGetContentFailureReturnsNil(t *testing.T) {
-	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			_, reader := newBackend(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+	logger := logrus.StandardLogger()
+	oldHooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+	defer logger.ReplaceHooks(oldHooks)
+	defer logger.SetLevel(logger.GetLevel())
+	logger.SetLevel(logrus.DebugLevel)
+	hook := logtest.NewGlobal()
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+		level  logrus.Level
+	}{
+		{"missing object", http.StatusNotFound, "NoSuchKey", logrus.DebugLevel},
+		{"missing bucket", http.StatusNotFound, "NoSuchBucket", logrus.ErrorLevel},
+		{"unclassified 404", http.StatusNotFound, "", logrus.ErrorLevel},
+		{"forbidden", http.StatusForbidden, "AccessDenied", logrus.ErrorLevel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, reader := newBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				if tc.code != "" {
+					assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"Code": tc.code}))
+				}
+			})
+			hook.Reset()
 			assert.Nil(t, reader.GetContent("default_test", "missing.log"))
+			entries := hook.AllEntries()
+			require.Len(t, entries, 1)
+			assert.Equal(t, tc.level, entries[0].Level)
 		})
 	}
+}
+
+func TestGetContentEmptyObject(t *testing.T) {
+	_, reader := newBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeContent(t, w, []byte{})
+	})
+	content := reader.GetContent("default_test", "empty.log")
+	require.NotNil(t, content)
+	data, err := io.ReadAll(content)
+	require.NoError(t, err)
+	assert.Empty(t, data)
 }
 
 func TestGetContentRejectsChecksumMismatch(t *testing.T) {
@@ -267,6 +307,7 @@ func TestConfigurationValidation(t *testing.T) {
 		{"wrong type", map[string]any{"tosBucket": 123}},
 		{"missing region", map[string]any{"tosBucket": "history-test"}},
 		{"missing endpoint", map[string]any{"tosBucket": "history-test", "tosRegion": "cn-beijing"}},
+		{"endpoint without hostname", map[string]any{"tosBucket": "history-test", "tosRegion": "cn-beijing", "tosEndpoint": "http://:9876"}},
 		{"endpoint with path", map[string]any{"tosBucket": "history-test", "tosRegion": "cn-beijing", "tosEndpoint": "https://example.com/bucket"}},
 		{"endpoint with userinfo", map[string]any{"tosBucket": "history-test", "tosRegion": "cn-beijing", "tosEndpoint": "https://test-user@example.com"}},
 	}

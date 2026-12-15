@@ -63,6 +63,14 @@ func TestHistoryEnvironmentPriority(t *testing.T) {
 			},
 		},
 		{
+			name:    "normalize mixed-case scheme and preserve port",
+			history: map[string]string{"TOS_ENDPOINT": "HtTp://127.0.0.1:9876/"},
+			want: config{
+				Bucket: "legacy-bucket", Region: "cn-shanghai", Endpoint: "http://127.0.0.1:9876",
+				AccessKey: "legacy-access", SecretKey: "legacy-secret", SecurityToken: "legacy-token",
+			},
+		},
+		{
 			name:    "explicit empty JSON field does not fall back",
 			history: map[string]string{"TOS_BUCKET": "history-bucket"}, data: map[string]any{"tosBucket": ""}, wantErr: true,
 		},
@@ -89,6 +97,37 @@ func TestHistoryEnvironmentPriority(t *testing.T) {
 			for name, value := range legacy {
 				require.Equal(t, value, os.Getenv(name), "reading History configuration must not rewrite business environment variables")
 			}
+		})
+	}
+}
+
+func TestEndpointPort(t *testing.T) {
+	t.Setenv("RAY_HISTORY_TOS_ACCESS_KEY", "test-access")
+	t.Setenv("RAY_HISTORY_TOS_SECRET_KEY", "test-secret")
+	for _, tc := range []struct {
+		endpoint string
+		valid    bool
+	}{
+		{"https://example.com", true},
+		{"http://example.com:1", true},
+		{"https://example.com:65535", true},
+		{"http://[::1]", true},
+		{"http://[::1]:8080", true},
+		{"https://example.com:", false},
+		{"https://example.com:0", false},
+		{"https://example.com:65536", false},
+		{"example.com:99999", false},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			c, err := loadConfig(map[string]any{
+				"tosBucket": "history-test", "tosRegion": "cn-beijing", "tosEndpoint": tc.endpoint,
+			})
+			if !tc.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.endpoint, c.Endpoint)
 		})
 	}
 }

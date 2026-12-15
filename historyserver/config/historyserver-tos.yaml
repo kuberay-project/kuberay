@@ -20,7 +20,7 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: historyserver-tos
-  namespace: ${NAMESPACE}
+  namespace: "${NAMESPACE}"
 roleRef:
   kind: ClusterRole
   name: historyserver-tos-reader
@@ -55,7 +55,7 @@ spec:
       serviceAccountName: historyserver-tos
       containers:
       - name: historyserver
-        image: ${HISTORY_SERVER_IMAGE}
+        image: "${HISTORY_SERVER_IMAGE}"
         imagePullPolicy: IfNotPresent
         args:
         - --storage-backend=tos

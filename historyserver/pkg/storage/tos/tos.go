@@ -14,6 +14,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/volcengine/ve-tos-golang-sdk/v2/tos"
+	"github.com/volcengine/ve-tos-golang-sdk/v2/tos/codes"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
@@ -169,7 +170,15 @@ func (r *RayLogsHandler) GetContent(clusterID, fileName string) io.Reader {
 	key := path.Join(r.rootDir, clusterID, fileName)
 	object, err := r.client.GetObjectV2(ctx, &tos.GetObjectV2Input{Bucket: r.bucket, Key: key})
 	if err != nil {
-		logrus.Errorf("Get TOS object %s: %v", key, err)
+		if tos.StatusCode(err) == http.StatusNotFound && tos.Code(err) == codes.NoSuchKey {
+			logrus.Debugf("TOS object %s not found", key)
+		} else {
+			logrus.Errorf("Get TOS object %s: %v", key, err)
+		}
+		return nil
+	}
+	if object == nil || object.Content == nil {
+		logrus.Errorf("Get TOS object %s: missing response body", key)
 		return nil
 	}
 	defer object.Content.Close()
