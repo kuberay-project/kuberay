@@ -250,7 +250,7 @@ func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force 
 		return false, err
 	}
 
-	clusterSessionKey := utils.BuildClusterSessionKey(info.Name, info.Namespace, info.SessionName)
+	clusterSessionKey := info.SessionKey()
 	if !force {
 		if _, ok := s.cache.Get(clusterSessionKey); ok {
 			return false, nil
