@@ -3540,3 +3540,93 @@ func TestHandleSuspendObservedGeneration(t *testing.T) {
 		assert.Equal(t, int64(4), rayService.Status.ObservedGeneration)
 	})
 }
+
+func TestRayServiceCalculateStatusSanitizesEmbeddedRayClusterStatus(t *testing.T) {
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, discoveryv1.AddToScheme(newScheme))
+
+	t0 := metav1.NewTime(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	activeCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "active-cluster",
+			Namespace: "default",
+		},
+		Status: rayv1.RayClusterStatus{
+			State:                 rayv1.Ready,
+			DesiredWorkerReplicas: 4,
+			Head:                  rayv1.HeadInfo{ServiceName: "active-head-svc"},
+			MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{
+				{
+					GroupName:     "tpu-group",
+					ReplicaName:   "tpu-group-active",
+					ReplicaIndex:  0,
+					Phase:         rayv1.MultiHostReplicaActive,
+					ExpectedHosts: 4,
+					StartTime:     &t0,
+				},
+			},
+		},
+	}
+	pendingCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pending-cluster",
+			Namespace: "default",
+		},
+		Status: rayv1.RayClusterStatus{
+			State:                 rayv1.Ready,
+			DesiredWorkerReplicas: 8,
+			Head:                  rayv1.HeadInfo{ServiceName: "pending-head-svc"},
+			MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{
+				{
+					GroupName:     "tpu-group",
+					ReplicaName:   "tpu-group-pending",
+					ReplicaIndex:  0,
+					Phase:         rayv1.MultiHostReplicaProvisioning,
+					ExpectedHosts: 8,
+					StartTime:     &t0,
+				},
+			},
+		},
+	}
+	rayService := &rayv1.RayService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-rayservice",
+			Namespace:  "default",
+			Generation: 2,
+		},
+		Status: rayv1.RayServiceStatuses{
+			ActiveServiceStatus: rayv1.RayServiceStatus{
+				RayClusterName: activeCluster.Name,
+			},
+			PendingServiceStatus: rayv1.RayServiceStatus{
+				RayClusterName: pendingCluster.Name,
+			},
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).Build()
+	reconciler := &RayServiceReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+
+	err := reconciler.calculateStatus(ctx, rayService, nil, nil, activeCluster, pendingCluster, nil, nil, nil)
+	require.NoError(t, err)
+
+	assert.Nil(t, rayService.Status.ActiveServiceStatus.RayClusterStatus.MultiHostReplicaStatuses)
+	assert.Equal(t, rayv1.Ready, rayService.Status.ActiveServiceStatus.RayClusterStatus.State)
+	assert.Equal(t, int32(4), rayService.Status.ActiveServiceStatus.RayClusterStatus.DesiredWorkerReplicas)
+	assert.Equal(t, "active-head-svc", rayService.Status.ActiveServiceStatus.RayClusterStatus.Head.ServiceName)
+
+	assert.Nil(t, rayService.Status.PendingServiceStatus.RayClusterStatus.MultiHostReplicaStatuses)
+	assert.Equal(t, rayv1.Ready, rayService.Status.PendingServiceStatus.RayClusterStatus.State)
+	assert.Equal(t, int32(8), rayService.Status.PendingServiceStatus.RayClusterStatus.DesiredWorkerReplicas)
+	assert.Equal(t, "pending-head-svc", rayService.Status.PendingServiceStatus.RayClusterStatus.Head.ServiceName)
+
+	assert.Len(t, activeCluster.Status.MultiHostReplicaStatuses, 1)
+	assert.Len(t, pendingCluster.Status.MultiHostReplicaStatuses, 1)
+}

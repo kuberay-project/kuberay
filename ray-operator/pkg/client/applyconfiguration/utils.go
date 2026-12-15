@@ -56,6 +56,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &rayv1.LabelRefApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("LabelRefSource"):
 		return &rayv1.LabelRefSourceApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("MultiHostReplicaStatus"):
+		return &rayv1.MultiHostReplicaStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NetworkPolicyConfig"):
 		return &rayv1.NetworkPolicyConfigApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NetworkPolicyRules"):
