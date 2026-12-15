@@ -588,15 +588,16 @@ func (s *ServerHandler) getClusters(_ *restful.Request, resp *restful.Response) 
 
 // getRayJobInventory lists RayJob resources and the stored sessions that belong to them.
 // Read-only: it never submits, stops, suspends or deletes a RayJob.
-func (s *ServerHandler) getRayJobInventory(_ *restful.Request, resp *restful.Response) {
-	rayJobs, err := s.clientManager.ListRayJobs(context.Background())
+func (s *ServerHandler) getRayJobInventory(req *restful.Request, resp *restful.Response) {
+	ctx := req.Request.Context()
+	rayJobs, err := s.clientManager.ListRayJobs(ctx)
 	if err != nil {
 		logrus.Errorf("Failed to list RayJobs: %v", err)
 		resp.WriteErrorString(http.StatusInternalServerError,
 			"failed to list RayJobs; grant the History Server list access to rayjobs")
 		return
 	}
-	entries := s.buildRayJobInventory(rayJobs, s.reader.List())
+	entries := s.buildRayJobInventory(ctx, rayJobs, s.reader.List())
 	resp.WriteAsJson(entries)
 }
 
@@ -605,7 +606,7 @@ func (s *ServerHandler) getRayJobInventory(_ *restful.Request, resp *restful.Res
 // borrowed through clusterSelector, so a session belongs to a job only when the
 // collector recorded that job as the cluster's owner. Older retries' clusters keep
 // pointing at the job, so their sessions are included too.
-func (s *ServerHandler) buildRayJobInventory(rayJobs []*rayv1.RayJob, sessions []utils.ClusterInfo) []RayJobInventoryEntry {
+func (s *ServerHandler) buildRayJobInventory(ctx context.Context, rayJobs []*rayv1.RayJob, sessions []utils.ClusterInfo) []RayJobInventoryEntry {
 	storedSessions := map[string][]string{}
 	for _, session := range sessions {
 		if !strings.EqualFold(session.OwnerKind, utils.RayJobKind) || session.OwnerName == "" {
@@ -619,7 +620,7 @@ func (s *ServerHandler) buildRayJobInventory(rayJobs []*rayv1.RayJob, sessions [
 	// session "live" otherwise.
 	liveClusters := map[string]bool{}
 	if s.enableLiveClusters {
-		clusters, err := s.clientManager.ListRayClusters(context.Background())
+		clusters, err := s.clientManager.ListRayClusters(ctx)
 		if err != nil {
 			logrus.Errorf("Failed to list live RayClusters: %v", err)
 		} else {

@@ -71,8 +71,8 @@ func (c *ClientManager) ListRayJobs(ctx context.Context, opts ...client.ListOpti
 			logrus.Errorf("Failed to list RayJobs: %v", err)
 			return nil, err
 		}
-		for _, rayJob := range listOfRayJobs.Items {
-			list = append(list, &rayJob)
+		for i := range listOfRayJobs.Items {
+			list = append(list, &listOfRayJobs.Items[i])
 		}
 	}
 	return list, nil
