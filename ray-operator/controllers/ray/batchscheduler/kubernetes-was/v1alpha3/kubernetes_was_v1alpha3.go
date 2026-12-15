@@ -256,6 +256,12 @@ func clusterGangMinCount(rayCluster *rayv1.RayCluster) int32 {
 
 func (k *KubernetesWASV1Alpha3Scheduler) buildSchedulingResources(rayCluster *rayv1.RayCluster) (*schedulingv1alpha3.Workload, *schedulingv1alpha3.PodGroup, error) {
 	policy := buildClusterSchedulingPolicy(rayCluster)
+	// kube-scheduler requires the PodGroup's priority and preemptionPolicy to match its pods'.
+	priorityClassName := rayCluster.Spec.HeadGroupSpec.Template.Spec.PriorityClassName
+	var preemptionPolicy *schedulingv1alpha3.PreemptionPolicy
+	if p := rayCluster.Spec.HeadGroupSpec.Template.Spec.PreemptionPolicy; p != nil {
+		preemptionPolicy = new(schedulingv1alpha3.PreemptionPolicy(*p))
+	}
 	workload := &schedulingv1alpha3.Workload{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      rayCluster.Name,
@@ -273,8 +279,10 @@ func (k *KubernetesWASV1Alpha3Scheduler) buildSchedulingResources(rayCluster *ra
 				Name:     rayCluster.Name,
 			},
 			PodGroupTemplates: []schedulingv1alpha3.PodGroupTemplate{{
-				Name:             clusterPodGroupTemplateName,
-				SchedulingPolicy: policy,
+				Name:              clusterPodGroupTemplateName,
+				PriorityClassName: priorityClassName,
+				PreemptionPolicy:  preemptionPolicy,
+				SchedulingPolicy:  policy,
 			}},
 		},
 	}
@@ -291,7 +299,9 @@ func (k *KubernetesWASV1Alpha3Scheduler) buildSchedulingResources(rayCluster *ra
 				WorkloadName: rayCluster.Name,
 				TemplateName: clusterPodGroupTemplateName,
 			},
-			SchedulingPolicy: policy,
+			PriorityClassName: priorityClassName,
+			PreemptionPolicy:  preemptionPolicy,
+			SchedulingPolicy:  policy,
 		},
 	}
 
