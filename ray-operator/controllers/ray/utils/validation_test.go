@@ -990,6 +990,14 @@ func TestValidateRayClusterSpecAutoscaler(t *testing.T) {
 			},
 			expectedErr: "autoscalerOptions.gcsForwarding has no effect when autoscalerOptions.standalone is false",
 		},
+		"should return error if gcsForwarding is set while standalone is omitted": {
+			spec: rayv1.RayClusterSpec{
+				EnableInTreeAutoscaling: new(true),
+				AutoscalerOptions:       &rayv1.AutoscalerOptions{GCSForwarding: new(true)},
+				HeadGroupSpec:           rayv1.HeadGroupSpec{Template: podTemplateSpec(nil, nil)},
+			},
+			expectedErr: "autoscalerOptions.gcsForwarding has no effect when autoscalerOptions.standalone is false",
+		},
 		"should not return error for standalone autoscaler with explicit gcsForwarding": {
 			spec: rayv1.RayClusterSpec{
 				EnableInTreeAutoscaling: new(true),
@@ -1051,6 +1059,9 @@ func TestValidateRayClusterSpecGCSForwardingWithTLS(t *testing.T) {
 
 	err := ValidateRayClusterSpec(&spec, nil)
 	require.ErrorContains(t, err, "autoscalerOptions.gcsForwarding is incompatible with tlsOptions")
+	spec.AutoscalerOptions.Standalone = nil
+	require.ErrorContains(t, ValidateRayClusterSpec(&spec, nil), "gcsForwarding has no effect")
+	spec.AutoscalerOptions.Standalone = new(true)
 
 	// With TLS enabled and gcsForwarding unset, the standalone autoscaler falls back to
 	// --gcs-address, which is a valid combination.

@@ -247,7 +247,7 @@ func ValidateRayClusterSpec(spec *rayv1.RayClusterSpec, annotations map[string]s
 		}
 
 		if spec.AutoscalerOptions != nil && spec.AutoscalerOptions.GCSForwarding != nil {
-			if spec.AutoscalerOptions.Standalone != nil && !*spec.AutoscalerOptions.Standalone {
+			if !IsAutoscalerStandalone(spec) {
 				return fmt.Errorf("autoscalerOptions.gcsForwarding has no effect when autoscalerOptions.standalone is false")
 			}
 			if *spec.AutoscalerOptions.GCSForwarding && IsTLSEnabled(spec) {

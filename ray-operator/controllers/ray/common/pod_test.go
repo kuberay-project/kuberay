@@ -1645,6 +1645,36 @@ func TestBuildAutoscalerPod(t *testing.T) {
 		return cluster
 	}
 
+	t.Run("custom log volume and authentication defaults", func(t *testing.T) {
+		cluster := newStandaloneCluster()
+		cluster.Spec.HeadGroupSpec.Template.Spec.Volumes = []corev1.Volume{{Name: "custom-logs", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		cluster.Spec.AutoscalerOptions.VolumeMounts = []corev1.VolumeMount{{Name: "custom-logs", MountPath: RayLogVolumeMountPath}}
+		pod := BuildAutoscalerPod(ctx, *cluster, "6379")
+		assert.Equal(t, []corev1.VolumeMount{{Name: "custom-logs", MountPath: RayLogVolumeMountPath}}, pod.Spec.Containers[0].VolumeMounts)
+		assert.True(t, utils.VolumeExists("custom-logs", pod.Spec.Volumes))
+		assert.False(t, utils.VolumeExists(RayLogVolumeName, pod.Spec.Volumes))
+		assert.Equal(t, "disabled", getEnvVar(pod.Spec.Containers[0], utils.RAY_AUTH_MODE_ENV_VAR).Value)
+		cluster.Spec.AutoscalerOptions.Env = []corev1.EnvVar{{Name: utils.RAY_AUTH_MODE_ENV_VAR, Value: "token"}}
+		pod = BuildAutoscalerPod(ctx, *cluster, "6379")
+		assert.Equal(t, "token", getEnvVar(pod.Spec.Containers[0], utils.RAY_AUTH_MODE_ENV_VAR).Value)
+		cluster.Spec.AutoscalerOptions.Env = nil
+		cluster.Spec.AuthOptions = &rayv1.AuthOptions{Mode: rayv1.AuthModeToken}
+		pod = BuildAutoscalerPod(ctx, *cluster, "6379")
+		assert.Equal(t, "token", getEnvVar(pod.Spec.Containers[0], utils.RAY_AUTH_MODE_ENV_VAR).Value)
+		assert.True(t, utils.EnvVarExists(utils.RAY_AUTH_TOKEN_ENV_VAR, pod.Spec.Containers[0].Env))
+	})
+
+	t.Run("forwarder respects pod non-root identity", func(t *testing.T) {
+		cluster := newStandaloneCluster()
+		cluster.Spec.HeadGroupSpec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: new(true)}
+		pod := BuildAutoscalerPod(ctx, *cluster, "6379")
+		require.NotNil(t, pod.Spec.Containers[1].SecurityContext)
+		assert.EqualValues(t, 65534, *pod.Spec.Containers[1].SecurityContext.RunAsUser)
+		cluster.Spec.HeadGroupSpec.Template.Spec.SecurityContext.RunAsUser = new(int64(1000))
+		pod = BuildAutoscalerPod(ctx, *cluster, "6379")
+		assert.Nil(t, pod.Spec.Containers[1].SecurityContext)
+	})
+
 	t.Run("default layout forwards GCS on the pod IP", func(t *testing.T) {
 		cluster := newStandaloneCluster()
 		fqdnRayIP := utils.GenerateFQDNServiceName(ctx, *cluster, cluster.Namespace)

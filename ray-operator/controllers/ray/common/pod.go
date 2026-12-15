@@ -1144,18 +1144,6 @@ func BuildAutoscalerPod(ctx context.Context, instance rayv1.RayCluster, headPort
 	}
 	autoscalerContainer.Env = filteredEnv
 
-	// Mount a dedicated log volume so monitor logs survive container restarts. Ray derives
-	// the monitor log dir from the head's temp dir (/tmp/ray), matching this path.
-	autoscalerContainer.VolumeMounts = append(autoscalerContainer.VolumeMounts, corev1.VolumeMount{
-		Name:      RayLogVolumeName,
-		MountPath: RayLogVolumeMountPath,
-	})
-
-	// Configure RAY_AUTH_TOKEN and RAY_AUTH_MODE if auth is enabled.
-	if utils.IsAuthEnabled(&instance.Spec) {
-		SetContainerTokenAuthEnvVars(instance.Name, &autoscalerContainer, instance.Spec.AuthOptions)
-	}
-
 	// Configure mTLS env vars and volume mount. The autoscaler acts as a TLS client of the
 	// head GCS and connects via the head service FQDN, which is a DNS SAN of the head
 	// certificate; its own dedicated client certificate needs no SANs.
@@ -1165,6 +1153,13 @@ func BuildAutoscalerPod(ctx context.Context, instance rayv1.RayCluster, headPort
 
 	// Merge the user overrides from autoscalerOptions into the autoscaler container config.
 	mergeAutoscalerOverrides(&autoscalerContainer, instance.Spec.AutoscalerOptions)
+	SetContainerTokenAuthEnvVars(instance.Name, &autoscalerContainer, instance.Spec.AuthOptions)
+	useDefaultLogVolume := !checkIfVolumeMounted(&autoscalerContainer, RayLogVolumeMountPath)
+	if useDefaultLogVolume {
+		autoscalerContainer.VolumeMounts = append(autoscalerContainer.VolumeMounts, corev1.VolumeMount{
+			Name: RayLogVolumeName, MountPath: RayLogVolumeMountPath,
+		})
+	}
 
 	headPodSpec := instance.Spec.HeadGroupSpec.Template.Spec
 	pod := corev1.Pod{
@@ -1200,13 +1195,12 @@ func BuildAutoscalerPod(ctx context.Context, instance rayv1.RayCluster, headPort
 			TopologySpreadConstraints:     headPodSpec.TopologySpreadConstraints,
 			SecurityContext:               headPodSpec.SecurityContext,
 			TerminationGracePeriodSeconds: headPodSpec.TerminationGracePeriodSeconds,
-			Volumes: []corev1.Volume{
-				{
-					Name:         RayLogVolumeName,
-					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-				},
-			},
 		},
+	}
+	if useDefaultLogVolume {
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: RayLogVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		})
 	}
 
 	if utils.IsTLSEnabled(&instance.Spec) {
@@ -1256,6 +1250,9 @@ func BuildAutoscalerPod(ctx context.Context, instance rayv1.RayCluster, headPort
 				},
 			},
 		})
+		if headPodSpec.SecurityContext != nil && headPodSpec.SecurityContext.RunAsNonRoot != nil && *headPodSpec.SecurityContext.RunAsNonRoot && headPodSpec.SecurityContext.RunAsUser == nil {
+			pod.Spec.Containers[len(pod.Spec.Containers)-1].SecurityContext = &corev1.SecurityContext{RunAsUser: new(int64(65534))}
+		}
 	}
 
 	// Give user-provided autoscalerOptions.volumeMounts (merged above) their volumes from

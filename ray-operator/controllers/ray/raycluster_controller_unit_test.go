@@ -2132,6 +2132,69 @@ func TestRayClusterProvisionedCondition(t *testing.T) {
 	assert.Equal(t, rayv1.AllPodRunningAndReadyFirstTime, rayClusterProvisionedCondition.Reason)
 }
 
+func TestStandaloneAutoscalerReadiness(t *testing.T) {
+	setupTest(t)
+	testScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(testScheme))
+	require.NoError(t, corev1.AddToScheme(testScheme))
+	cluster := testRayCluster.DeepCopy()
+	cluster.UID = types.UID("cluster-uid")
+	cluster.Spec.WorkerGroupSpecs = nil
+	cluster.Spec.EnableInTreeAutoscaling = new(true)
+	cluster.Spec.AutoscalerOptions = &rayv1.AutoscalerOptions{Standalone: new(true)}
+	ready := corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+	for _, tc := range []struct {
+		name, autoscaler   string
+		sidecar, wantReady bool
+	}{
+		{name: "missing"},
+		{name: "foreign", autoscaler: "foreign"},
+		{name: "owned", autoscaler: "owned", wantReady: true},
+		{name: "owned not ready", autoscaler: "not-ready"},
+		{name: "existing sidecar", sidecar: true, wantReady: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "head", Namespace: cluster.Namespace, Labels: map[string]string{utils.RayClusterLabelKey: cluster.Name, utils.RayNodeTypeLabelKey: string(rayv1.HeadNode)}}, Status: ready}
+			if tc.sidecar {
+				head.Spec.Containers = []corev1.Container{{Name: common.AutoscalerContainerName}}
+			}
+			objects := append([]runtime.Object{head}, testServices...)
+			if tc.autoscaler != "" {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "autoscaler", Namespace: cluster.Namespace, Labels: map[string]string{utils.RayClusterLabelKey: cluster.Name, utils.RayNodeTypeLabelKey: string(rayv1.AutoscalerNode)}}, Status: ready}
+				if tc.autoscaler != "foreign" {
+					require.NoError(t, controllerutil.SetControllerReference(cluster, pod, testScheme))
+				}
+				if tc.autoscaler == "not-ready" {
+					pod.Status = *ready.DeepCopy()
+					pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				}
+				objects = append(objects, pod)
+			}
+			r := &RayClusterReconciler{Client: clientFake.NewClientBuilder().WithScheme(testScheme).WithRuntimeObjects(objects...).Build(), Recorder: &events.FakeRecorder{}, Scheme: testScheme}
+			status, err := r.calculateStatus(context.Background(), cluster, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantReady, status.Status.State == rayv1.Ready)
+			assert.Equal(t, tc.wantReady, meta.IsStatusConditionTrue(status.Status.Conditions, string(rayv1.RayClusterProvisioned)))
+		})
+	}
+}
+
+func TestCreateAutoscalerPodNameCollision(t *testing.T) {
+	setupTest(t)
+	testScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(testScheme))
+	require.NoError(t, corev1.AddToScheme(testScheme))
+	cluster := testRayCluster.DeepCopy()
+	cluster.UID = types.UID("cluster-uid")
+	cluster.Spec.AutoscalerOptions = &rayv1.AutoscalerOptions{Standalone: new(true)}
+	foreign := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: utils.PodName(cluster.Name, rayv1.AutoscalerNode, false), Namespace: cluster.Namespace}}
+	recorder := events.NewFakeRecorder(1)
+	r := &RayClusterReconciler{Client: clientFake.NewClientBuilder().WithScheme(testScheme).WithObjects(foreign).Build(), Recorder: recorder, Scheme: testScheme}
+	err := r.createAutoscalerPod(context.Background(), *cluster)
+	require.True(t, k8serrors.IsAlreadyExists(err))
+	assert.Contains(t, <-recorder.Events, "Warning "+string(utils.FailedToCreateAutoscalerPod))
+}
+
 func TestStateTransitionTimes_NoStateChange(t *testing.T) {
 	setupTest(t)
 

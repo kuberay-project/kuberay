@@ -1878,11 +1878,11 @@ func (r *RayClusterReconciler) createAutoscalerPod(ctx context.Context, instance
 
 	if err := r.Create(ctx, &pod); err != nil {
 		if errors.IsAlreadyExists(err) {
-			// The autoscaler Pod has a deterministic name, so a conflict means the previous Pod
-			// is still terminating (or a foreign Pod holds the name). Its deletion re-triggers
-			// reconciliation through the Pod watch, so there is nothing to retry now.
-			logger.Info("Autoscaler Pod already exists; waiting for it to be deleted before recreating it", "name", pod.Name)
-			return nil
+			existing := &corev1.Pod{}
+			if getErr := r.Get(ctx, client.ObjectKeyFromObject(&pod), existing); getErr == nil && metav1.IsControlledBy(existing, &instance) && existing.DeletionTimestamp != nil {
+				logger.Info("Autoscaler Pod is terminating; waiting for deletion", "name", pod.Name)
+				return nil
+			}
 		}
 		r.Recorder.Eventf(&instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateAutoscalerPod), string(utils.CreateAction),
 			"Failed to create autoscaler Pod for the cluster %s/%s, %v", instance.Namespace, instance.Name, err)
@@ -2284,16 +2284,23 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 	newInstance.Status.DesiredGPU = sumGPUs(totalResources)
 	newInstance.Status.DesiredTPU = totalResources[corev1.ResourceName("google.com/tpu")]
 
-	// Count dedicated autoscaler Pods so the Ready check below accounts for them; a
-	// crashing autoscaler Pod makes the cluster not Ready, which surfaces the failure.
 	autoscalerPodCount := 0
+	headHasAutoscaler := false
 	for _, pod := range runtimePods.Items {
-		if pod.Labels[utils.RayNodeTypeLabelKey] == string(rayv1.AutoscalerNode) {
+		if pod.Labels[utils.RayNodeTypeLabelKey] == string(rayv1.HeadNode) && common.HasAutoscalerContainer(&pod) {
+			headHasAutoscaler = true
+		}
+		if pod.Labels[utils.RayNodeTypeLabelKey] == string(rayv1.AutoscalerNode) && metav1.IsControlledBy(&pod, newInstance) && pod.DeletionTimestamp == nil {
 			autoscalerPodCount++
 		}
 	}
+	expectedAutoscalerPods := 0
+	if utils.IsAutoscalingEnabled(&newInstance.Spec) && utils.IsAutoscalerStandalone(&newInstance.Spec) && !headHasAutoscaler {
+		expectedAutoscalerPods = 1
+	}
+	autoscalerPodsPresent := autoscalerPodCount == expectedAutoscalerPods
 
-	if reconcileErr == nil && len(runtimePods.Items) == int(newInstance.Status.DesiredWorkerReplicas)+1+autoscalerPodCount { // workers + 1 head + autoscaler Pods
+	if reconcileErr == nil && autoscalerPodsPresent && len(runtimePods.Items) == int(newInstance.Status.DesiredWorkerReplicas)+1+expectedAutoscalerPods {
 		if utils.CheckAllPodsRunning(ctx, runtimePods) {
 			newInstance.Status.State = rayv1.Ready
 			newInstance.Status.Reason = ""
@@ -2323,7 +2330,7 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 		if !meta.IsStatusConditionTrue(newInstance.Status.Conditions, string(rayv1.RayClusterProvisioned)) && suspendStatus != rayv1.RayClusterSuspended {
 			// RayClusterProvisioned indicates whether all Ray Pods are ready when the RayCluster is first created.
 			// Note RayClusterProvisioned StatusCondition will not be updated after all Ray Pods are ready for the first time. Unless the cluster has been suspended.
-			if utils.CheckAllPodsRunning(ctx, runtimePods) {
+			if autoscalerPodsPresent && utils.CheckAllPodsRunning(ctx, runtimePods) {
 				meta.SetStatusCondition(&newInstance.Status.Conditions, metav1.Condition{
 					Type:    string(rayv1.RayClusterProvisioned),
 					Status:  metav1.ConditionTrue,
