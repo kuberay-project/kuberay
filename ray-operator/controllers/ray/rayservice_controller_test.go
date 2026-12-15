@@ -30,9 +30,12 @@ import (
 	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -655,6 +658,39 @@ var _ = Context("RayService env tests", func() {
 			rayService := withIncrementalUpgradeOptions(rayServiceTemplate("cel-ref-empty-class", namespace, serveAppName), opts)
 			Expect(k8sClient.Create(ctx, rayService)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, rayService)).To(Succeed())
+		})
+
+		It("accepts an httpRouteTemplate with a valid HTTPRoute spec", func() {
+			opts := baseOpts()
+			opts.GatewayClassName = "istio"
+			opts.HTTPRouteTemplate = &rayv1.HTTPRouteTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"team": "ml"}},
+				Spec: gwv1.HTTPRouteSpec{
+					Hostnames: []gwv1.Hostname{"serve.example.com"},
+					Rules: []gwv1.HTTPRouteRule{{
+						Matches:  []gwv1.HTTPRouteMatch{{Path: &gwv1.HTTPPathMatch{Value: new("/api")}}},
+						Timeouts: &gwv1.HTTPRouteTimeouts{Request: new(gwv1.Duration("30s"))},
+					}},
+				},
+			}
+			rayService := withIncrementalUpgradeOptions(rayServiceTemplate("valid-route-template", namespace, serveAppName), opts)
+			Expect(k8sClient.Create(ctx, rayService)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, rayService)).To(Succeed())
+		})
+
+		It("rejects an httpRouteTemplate spec that is not a valid HTTPRoute spec", func() {
+			opts := baseOpts()
+			opts.GatewayClassName = "istio"
+			opts.HTTPRouteTemplate = &rayv1.HTTPRouteTemplateSpec{}
+			rayService := withIncrementalUpgradeOptions(rayServiceTemplate("invalid-route-template", namespace, serveAppName), opts)
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(rayService)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(unstructured.SetNestedField(obj, "serve.example.com", "spec", "upgradeStrategy", "clusterUpgradeOptions", "httpRouteTemplate", "spec", "hostnames")).To(Succeed())
+			u := &unstructured.Unstructured{Object: obj}
+			u.SetGroupVersionKind(rayv1.GroupVersion.WithKind("RayService"))
+			err = k8sClient.Create(ctx, u)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("httpRouteTemplate.spec.hostnames"))
 		})
 	})
 })

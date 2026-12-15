@@ -127,11 +127,7 @@ type GatewayReference struct {
 type HTTPRouteTemplateSpec struct {
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	// Spec is validated by the HTTPRoute CRD installed in the cluster rather than by the RayService CRD.
 	// +optional
-	// +kubebuilder:validation:Schemaless
-	// +kubebuilder:validation:Type=object
-	// +kubebuilder:pruning:PreserveUnknownFields
 	Spec gwv1.HTTPRouteSpec `json:"spec,omitempty"`
 }
 

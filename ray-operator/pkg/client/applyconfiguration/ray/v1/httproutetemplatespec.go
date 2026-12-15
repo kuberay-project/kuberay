@@ -16,8 +16,7 @@ import (
 // annotations are used. KubeRay always sets spec.parentRefs and the backendRefs of every rule.
 type HTTPRouteTemplateSpecApplyConfiguration struct {
 	*metav1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
-	// Spec is validated by the HTTPRoute CRD installed in the cluster rather than by the RayService CRD.
-	Spec *apisv1.HTTPRouteSpecApplyConfiguration `json:"spec,omitempty"`
+	Spec                                 *apisv1.HTTPRouteSpecApplyConfiguration `json:"spec,omitempty"`
 }
 
 // HTTPRouteTemplateSpecApplyConfiguration constructs a declarative configuration of the HTTPRouteTemplateSpec type for use with

@@ -388,7 +388,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[HTTPRouteSpec](https://gateway-api.sigs.k8s.io/reference/spec/#httproutespec)_ | Spec is validated by the HTTPRoute CRD installed in the cluster rather than by the RayService CRD. |  | Schemaless: \{\} <br />Type: object <br /> |
+| `spec` _[HTTPRouteSpec](https://gateway-api.sigs.k8s.io/reference/spec/#httproutespec)_ |  |  |  |
 
 
 #### HeadGroupSpec
