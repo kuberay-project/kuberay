@@ -1280,10 +1280,11 @@ func checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(ctx context.Context, r
 
 	suspended := ptr.Deref(rayCluster.Spec.Suspend, false)
 	idleSuspended := ptr.Deref(rayCluster.Spec.IdleSuspend, false)
+	queued := rayCluster.Labels[utils.KueueQueueNameLabelKey] != ""
 
 	// Kueue holds a queued RayCluster with spec.suspend=true until it admits the RayCluster, so the
 	// RayJob waits instead of failing.
-	if _, queued := rayCluster.Labels[utils.KueueQueueNameLabelKey]; queued && suspended && !idleSuspended {
+	if queued && suspended && !idleSuspended {
 		logger.Info("The RayCluster selected by clusterSelector is waiting for Kueue admission.", "RayCluster", rayCluster.Namespace+"/"+rayCluster.Name)
 		rayJob.Status.RayClusterStatus = rayCluster.Status
 		return true
@@ -1298,7 +1299,7 @@ func checkSelectedClusterSuspendedAndUpdateStatusIfNeeded(ctx context.Context, r
 	}
 
 	message := fmt.Sprintf("The RayCluster %s/%s selected by clusterSelector is suspended because %s, so it cannot run the RayJob. Resubmit the RayJob after the RayCluster is resumed.", rayCluster.Namespace, rayCluster.Name, strings.Join(suspendFields, " and "))
-	if suspended {
+	if suspended && !queued {
 		// Kueue can also hold a RayCluster without the queue label, for example with manageJobsWithoutQueueName.
 		// Setting spec.suspend=false on such a RayCluster does not help, because Kueue suspends it again.
 		message += fmt.Sprintf(" If Kueue manages this RayCluster, set the %s label on it so that RayJobs wait for admission instead of failing.", utils.KueueQueueNameLabelKey)

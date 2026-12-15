@@ -1363,6 +1363,16 @@ func TestCheckSelectedClusterSuspendedAndUpdateStatusIfNeeded(t *testing.T) {
 			clusterIdleSuspend: new(true),
 			expectShouldFail:   true,
 			expectMsgContains:  []string{"default/test-raycluster", "spec.suspend", "spec.idleSuspend"},
+			expectMsgMissing:   []string{utils.KueueQueueNameLabelKey},
+		},
+		{
+			// Kueue does not admit a RayCluster whose queue-name label is empty, so waiting would never end.
+			name:              "clusterSelector and cluster with empty Kueue queue-name label and spec.suspend",
+			clusterSelector:   map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+			clusterLabels:     map[string]string{utils.KueueQueueNameLabelKey: ""},
+			clusterSuspend:    new(true),
+			expectShouldFail:  true,
+			expectMsgContains: []string{"default/test-raycluster", "spec.suspend", utils.KueueQueueNameLabelKey},
 		},
 	}
 
