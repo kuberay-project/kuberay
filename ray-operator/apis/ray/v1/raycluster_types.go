@@ -758,6 +758,48 @@ type RayClusterStatus struct {
 	// RayCluster's generation, which is updated on mutation by the API Server.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// MultiHostReplicaStatuses is controller-managed and tracks lifecycle phases for multi-host
+	// worker replicas (NumOfHosts > 1) when the RayMultiHostIndexing feature gate is enabled.
+	// It is intentionally omitted when RayClusterStatus is embedded in RayJob or RayService status.
+	// +optional
+	// +listType=map
+	// +listMapKey=replicaName
+	MultiHostReplicaStatuses []MultiHostReplicaStatus `json:"multiHostReplicaStatuses,omitempty"`
+}
+
+// MultiHostReplicaPhase describes the lifecycle phase of a multi-host worker replica.
+// +kubebuilder:validation:Enum=Provisioning;Active;Deleting
+type MultiHostReplicaPhase string
+
+const (
+	// MultiHostReplicaProvisioning indicates the replica is creating its worker Pods.
+	MultiHostReplicaProvisioning MultiHostReplicaPhase = "Provisioning"
+	// MultiHostReplicaActive indicates all expected worker Pods for the replica are created and live.
+	MultiHostReplicaActive MultiHostReplicaPhase = "Active"
+	// MultiHostReplicaDeleting indicates the replica is being torn down.
+	MultiHostReplicaDeleting MultiHostReplicaPhase = "Deleting"
+)
+
+// MultiHostReplicaStatus tracks the lifecycle state of a single multi-host worker replica.
+type MultiHostReplicaStatus struct {
+	// GroupName is the WorkerGroupSpec.GroupName that owns this replica.
+	// +kubebuilder:validation:MinLength=1
+	GroupName string `json:"groupName"`
+	// ReplicaName is the unique identifier for this multi-host worker replica.
+	// +kubebuilder:validation:MinLength=1
+	ReplicaName string `json:"replicaName"`
+	// ReplicaIndex is the zero-based index assigned to this replica within its worker group.
+	// +kubebuilder:validation:Minimum=0
+	ReplicaIndex int32 `json:"replicaIndex"`
+	// Phase is the current lifecycle phase of this replica.
+	Phase MultiHostReplicaPhase `json:"phase"`
+	// ExpectedHosts is the number of worker Pods (NumOfHosts) expected for this replica.
+	// +kubebuilder:validation:Minimum=1
+	ExpectedHosts int32 `json:"expectedHosts"`
+	// StartTime is the timestamp when this replica entered its provisioning lifecycle.
+	// +optional
+	// +nullable
+	StartTime *metav1.Time `json:"startTime,omitempty"`
 }
 
 type RayClusterConditionType string

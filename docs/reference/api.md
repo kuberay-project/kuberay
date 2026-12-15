@@ -664,6 +664,46 @@ _Appears in:_
 | `nodeRef` _[NodeFieldRef](#nodefieldref)_ | NodeRef selects a field of the node the pod is bound to. |  |  |
 
 
+#### MultiHostReplicaPhase
+
+_Underlying type:_ _string_
+
+MultiHostReplicaPhase describes the lifecycle phase of a multi-host worker replica.
+
+_Validation:_
+- Enum: [Provisioning Active Deleting]
+
+_Appears in:_
+- [MultiHostReplicaStatus](#multihostreplicastatus)
+
+| Field | Description |
+| --- | --- |
+| `Provisioning` | MultiHostReplicaProvisioning indicates the replica is creating its worker Pods.<br /> |
+| `Active` | MultiHostReplicaActive indicates all expected worker Pods for the replica are created and live.<br /> |
+| `Deleting` | MultiHostReplicaDeleting indicates the replica is being torn down.<br /> |
+
+
+#### MultiHostReplicaStatus
+
+
+
+MultiHostReplicaStatus tracks the lifecycle state of a single multi-host worker replica.
+
+
+
+_Appears in:_
+- [RayClusterStatus](#rayclusterstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `groupName` _string_ | GroupName is the WorkerGroupSpec.GroupName that owns this replica. |  | MinLength: 1 <br /> |
+| `replicaName` _string_ | ReplicaName is the unique identifier for this multi-host worker replica. |  | MinLength: 1 <br /> |
+| `replicaIndex` _integer_ | ReplicaIndex is the zero-based index assigned to this replica within its worker group. |  | Minimum: 0 <br /> |
+| `phase` _[MultiHostReplicaPhase](#multihostreplicaphase)_ | Phase is the current lifecycle phase of this replica. |  | Enum: [Provisioning Active Deleting] <br /> |
+| `expectedHosts` _integer_ | ExpectedHosts is the number of worker Pods (NumOfHosts) expected for this replica. |  | Minimum: 1 <br /> |
+| `startTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | StartTime is the timestamp when this replica entered its provisioning lifecycle. |  |  |
+
+
 #### NetworkPolicyConfig
 
 
@@ -825,6 +865,7 @@ _Appears in:_
 | `minWorkerReplicas` _integer_ | MinWorkerReplicas indicates the minimum number of worker pods across all worker groups,<br />calculated as the sum of `minReplicas * numOfHosts` for each worker group.<br />It is named "replicas" to maintain backward compatibility. |  |  |
 | `maxWorkerReplicas` _integer_ | MaxWorkerReplicas indicates the maximum number of worker pods across all worker groups,<br />calculated as the sum of `maxReplicas * numOfHosts` for each worker group.<br />It is named "replicas" to maintain backward compatibility. |  |  |
 | `observedGeneration` _integer_ | observedGeneration is the most recent generation observed for this RayCluster. It corresponds to the<br />RayCluster's generation, which is updated on mutation by the API Server. |  |  |
+| `multiHostReplicaStatuses` _[MultiHostReplicaStatus](#multihostreplicastatus) array_ | MultiHostReplicaStatuses is controller-managed and tracks lifecycle phases for multi-host<br />worker replicas (NumOfHosts > 1) when the RayMultiHostIndexing feature gate is enabled.<br />It is intentionally omitted when RayClusterStatus is embedded in RayJob or RayService status. |  |  |
 
 
 #### RayClusterUpgradeStrategy
