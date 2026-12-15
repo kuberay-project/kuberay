@@ -19,47 +19,82 @@ import (
 
 // Tests the Run() step of the command and ensure that the output is as expected.
 func TestTokenGetRun(t *testing.T) {
-	configFlags := genericclioptions.NewConfigFlags(true)
-	cmdFactory := cmdutil.NewFactory(configFlags)
-
-	testStreams, _, resBuf, _ := genericclioptions.NewTestIOStreams()
-	fakeTokenGetOptions := NewGetTokenOptions(cmdFactory, testStreams)
-
-	rayCluster := &rayv1.RayCluster{
-		ObjectMeta: v1.ObjectMeta{
-			Name:      "raycluster-kuberay",
-			Namespace: "test",
+	tests := []struct {
+		name          string
+		token         []byte
+		expectedOut   string
+		expectWarning bool
+	}{
+		{
+			name:          "printable token",
+			token:         []byte("token"),
+			expectedOut:   "token",
+			expectWarning: false,
 		},
-		Spec: rayv1.RayClusterSpec{
-			AuthOptions: &rayv1.AuthOptions{
-				Mode: rayv1.AuthModeToken,
-			},
+		{
+			name:          "token with non-printable characters",
+			token:         []byte("token\n\t\x1b"),
+			expectedOut:   `"token\n\t\x1b"`,
+			expectWarning: true,
 		},
-	}
-
-	secret := &corev1.Secret{
-		ObjectMeta: v1.ObjectMeta{
-			Name:      "raycluster-kuberay",
-			Namespace: "test",
-		},
-		Data: map[string][]byte{
-			"auth_token": []byte("token"),
+		{
+			name:          "token with invalid UTF-8 bytes",
+			token:         []byte("token\xff\x9b"),
+			expectedOut:   `"token\xff\x9b"`,
+			expectWarning: true,
 		},
 	}
 
-	kubeClientSet := kubefake.NewClientset(secret)
-	rayClient := clienttesting.NewRayClientset(rayCluster)
-	k8sClients := client.NewClientForTesting(kubeClientSet, rayClient)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			configFlags := genericclioptions.NewConfigFlags(true)
+			cmdFactory := cmdutil.NewFactory(configFlags)
 
-	if secret.Namespace != "" {
-		configFlags.Namespace = &secret.Namespace
+			testStreams, _, resBuf, errBuf := genericclioptions.NewTestIOStreams()
+			fakeTokenGetOptions := NewGetTokenOptions(cmdFactory, testStreams)
+
+			rayCluster := &rayv1.RayCluster{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      "raycluster-kuberay",
+					Namespace: "test",
+				},
+				Spec: rayv1.RayClusterSpec{
+					AuthOptions: &rayv1.AuthOptions{
+						Mode: rayv1.AuthModeToken,
+					},
+				},
+			}
+
+			secret := &corev1.Secret{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      "raycluster-kuberay",
+					Namespace: "test",
+				},
+				Data: map[string][]byte{
+					"auth_token": tc.token,
+				},
+			}
+
+			kubeClientSet := kubefake.NewClientset(secret)
+			rayClient := clienttesting.NewRayClientset(rayCluster)
+			k8sClients := client.NewClientForTesting(kubeClientSet, rayClient)
+
+			if secret.Namespace != "" {
+				configFlags.Namespace = &secret.Namespace
+			}
+			cmd := &cobra.Command{}
+			configFlags.AddFlags(cmd.Flags())
+			err := fakeTokenGetOptions.Complete([]string{rayCluster.Name})
+			require.NoError(t, err)
+			err = fakeTokenGetOptions.Run(t.Context(), k8sClients)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expectedOut, resBuf.String())
+			if tc.expectWarning {
+				assert.Contains(t, errBuf.String(), "Warning:")
+			} else {
+				assert.Empty(t, errBuf.String())
+			}
+		})
 	}
-	cmd := &cobra.Command{}
-	configFlags.AddFlags(cmd.Flags())
-	err := fakeTokenGetOptions.Complete([]string{rayCluster.Name})
-	require.NoError(t, err)
-	err = fakeTokenGetOptions.Run(t.Context(), k8sClients)
-	require.NoError(t, err)
-
-	assert.Equal(t, secret.Data["auth_token"], resBuf.Bytes())
 }
