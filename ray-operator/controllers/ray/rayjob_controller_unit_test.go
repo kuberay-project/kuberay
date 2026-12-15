@@ -1296,13 +1296,11 @@ func TestRunningRayJobFailsWhenRayClusterIsDeleted(t *testing.T) {
 			assert.Equal(t, rayv1.RayClusterNotFound, updated.Status.Reason)
 			assert.Equal(t, int32(1), *updated.Status.Failed)
 
-			var foundEvent bool
-			for len(recorder.Events) > 0 {
-				if event := <-recorder.Events; strings.Contains(event, string(utils.RayClusterNotFound)) && strings.Contains(event, corev1.EventTypeWarning) {
-					foundEvent = true
-				}
-			}
-			assert.True(t, foundEvent, "Expected a Warning %s event", utils.RayClusterNotFound)
+			require.Len(t, recorder.Events, 1, "Expected exactly one event")
+			event := <-recorder.Events
+			assert.Contains(t, event, corev1.EventTypeWarning)
+			assert.Contains(t, event, string(utils.RayClusterNotFound))
+			assert.Contains(t, event, "RayCluster default/test-raycluster was not found while the RayJob was Running")
 		})
 	}
 }
