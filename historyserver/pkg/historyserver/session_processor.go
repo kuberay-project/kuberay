@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/telemetry"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 )
@@ -84,7 +86,7 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 	}
 
 	// Use per-call EventHandler so ingestion maps become GC-eligible once the snapshot is built.
-	h := eventserver.NewEventHandler(p.reader)
+	h := eventserver.NewEventHandler(telemetry.Reader(p.reader, telemetry.FromContext(ctx)))
 	if err := h.ProcessSingleSession(ctx, session); err != nil {
 		if isCtxCanceled(err) {
 			return SessionStatusCanceled, nil, err
@@ -92,10 +94,13 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 		return SessionStatusEventsErr, nil, fmt.Errorf("process events for %s/%s: %w", session.Namespace, session.Name, err)
 	}
 
+	start := time.Now()
+	snap := h.BuildSnapshot(session)
+	telemetry.FromContext(ctx).Phase("snapshot_build", start)
 	if !dead {
-		return SessionStatusProcessedRunning, h.BuildSnapshot(session), nil
+		return SessionStatusProcessedRunning, snap, nil
 	}
-	return SessionStatusProcessed, h.BuildSnapshot(session), nil
+	return SessionStatusProcessed, snap, nil
 }
 
 // IsDead determines if the RayCluster CR is absent.
