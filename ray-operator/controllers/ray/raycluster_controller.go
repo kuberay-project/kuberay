@@ -2422,7 +2422,7 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 	// Read from what this reconcile observed, not from the status being computed. The
 	// resume pass clears the suspend conditions above, while the head Service only comes
 	// back on the following reconcile.
-	headServiceOptional := rayClusterSuspendBlocksCreation(instance) || reconcileErr != nil
+	headServiceOptional := rayClusterSuspendBlocksCreation(instance)
 
 	if err := r.updateEndpoints(ctx, newInstance, headServiceOptional); err != nil {
 		return nil, err

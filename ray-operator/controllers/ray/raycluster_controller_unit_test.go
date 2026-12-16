@@ -5989,6 +5989,17 @@ func TestCalculateStatusSuspendWaitsForOwnedServices(t *testing.T) {
 		assert.Contains(t, err.Error(), "unable to find head service")
 	})
 
+	t.Run("a reconcile error does not make the head Service optional outside a suspension", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
+
+		cluster := baseCluster.DeepCopy()
+
+		r := newReconciler(cluster)
+		_, err := r.calculateStatus(ctx, cluster, errors.New("failed to create the head Service"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unable to find head service")
+	})
+
 	t.Run("a cluster suspended before this teardown keeps its Suspended condition", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
 
