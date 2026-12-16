@@ -73,7 +73,7 @@ func routerClusters(s *ServerHandler) {
 	ws := new(restful.WebService)
 	defer restful.Add(ws)
 
-	ws.Path("/clusters").Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON) //.Filter(s.loginWrapper)
+	ws.Path("/clusters").Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON).Filter(sessionlessFilter) //.Filter(s.loginWrapper)
 	ws.Route(ws.GET("/").To(s.getClusters).
 		Doc("get all clusters").
 		Writes([]string{}))
@@ -307,7 +307,7 @@ func routerSelectCluster(_ *ServerHandler) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'")
 		w.Write(html.ClusterSelectorHTML)
 	}
-	http.HandleFunc("/select_cluster", handler)
+	http.HandleFunc("/select_cluster", sessionlessRoute(handler))
 }
 
 func routerLogical(s *ServerHandler) {
@@ -334,63 +334,20 @@ func routerRayClusterSet(s *ServerHandler) {
 	ws := new(restful.WebService)
 	defer restful.Add(ws)
 
-	ws.Path("/enter_cluster").Produces("text/html", restful.MIME_JSON).Filter(RequestLogFilter)
+	ws.Path("/enter_cluster").Produces("text/html", restful.MIME_JSON).Filter(RequestLogFilter).Filter(sessionlessFilter)
 	enterHandler := func(r1 *restful.Request, r2 *restful.Response, namespace, resourceType, resourceName, session string) {
 		r2.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		r2.Header().Set("X-Content-Type-Options", "nosniff")
 		r2.Header().Set("X-Frame-Options", "DENY")
 		r2.Header().Set("Cache-Control", "no-store")
-		kindLower := strings.ToLower(resourceType)
-		if kindLower != utils.RayClusterKind && kindLower != utils.RayJobKind && kindLower != utils.RayServiceKind {
-			r2.WriteErrorString(http.StatusBadRequest, fmt.Sprintf("unsupported resource kind: %q (must be raycluster, rayjob, or rayservice)", resourceType))
-			return
-		}
-
-		resolvedClusterInfo, found, err := s.resolveSession(r1.Request.Context(), namespace, resourceType, resourceName, session)
-		if err != nil {
-			logrus.Errorf("Failed to resolve session %s/%s/%s/%s: %v", namespace, resourceType, resourceName, session, err)
-			r2.WriteErrorString(http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !found {
-			r2.WriteErrorString(http.StatusNotFound, fmt.Sprintf("cluster %s/%s/%s with session %s not found", namespace, resourceType, resourceName, session))
+		resolvedClusterInfo, statusErr := s.enterSession(r1.Request.Context(), namespace, resourceType, resourceName, session, r1.QueryParameter("reload") == "true")
+		if statusErr != nil {
+			r2.WriteErrorString(statusErr.code, statusErr.msg)
 			return
 		}
 
 		resolvedName := resolvedClusterInfo.Name
 		resolvedSession := resolvedClusterInfo.SessionName
-
-		if resolvedSession != "live" {
-			if ParseSessionTimestamp(resolvedSession).IsZero() {
-				logrus.Warnf("Rejecting invalid session name: %s/%s/%s", namespace, resolvedName, resolvedSession)
-				r2.WriteErrorString(http.StatusBadRequest, fmt.Sprintf("invalid session name: %q", resolvedSession))
-				return
-			}
-			// User add reload=true parameter to trigger snapshot refresh.
-			var live bool
-			if r1.QueryParameter("reload") == "true" {
-				live, err = s.sessionLoader.Reload(r1.Request.Context(), resolvedClusterInfo)
-			} else {
-				live, err = s.sessionLoader.LoadSession(r1.Request.Context(), resolvedClusterInfo)
-			}
-			if err != nil {
-				logrus.Errorf("Failed to load session %s/%s/%s: %v", namespace, resolvedName, resolvedSession, err)
-				r2.WriteErrorString(http.StatusInternalServerError, err.Error())
-				return
-			}
-
-			// Users might use the complete session name to enter a live cluster,
-			// so "live" sentinel is set to avoid querying empty in-memory state.
-			if live {
-				if !s.enableLiveClusters {
-					r2.WriteErrorString(http.StatusNotFound, fmt.Sprintf(
-						"RayCluster %s/%s is still running, so session %q has no stored replay to serve; --enable-live-clusters is disabled on this History Server",
-						namespace, resolvedName, resolvedSession))
-					return
-				}
-				resolvedSession = "live"
-			}
-		}
 
 		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAME_KEY, Value: resolvedName})
 		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAMESPACE_KEY, Value: namespace})
@@ -2077,8 +2034,18 @@ func formatTaskForResponse(task eventtypes.Task, detail bool) map[string]any {
 	return result
 }
 
-// CookieHandle is a preprocessing filter function
+// CookieHandle scopes a request to a cluster session before its handler runs. The session comes
+// from the URL when the request arrived under sessionPathPrefix, and from the cluster context
+// cookies set by /enter_cluster otherwise.
 func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Response, chain *restful.FilterChain) {
+	// A session named in the URL wins over the cookies: the URL identifies the resource, and a
+	// cookie left over from another tab must not redirect it. The cookies are also left alone, so
+	// that tab keeps its own context.
+	if info, ok := sessionInfoFromContext(req.Request.Context()); ok {
+		s.serveInSession(req, resp, chain, info, false)
+		return
+	}
+
 	// Get cookie from request
 	clusterName, err := req.Request.Cookie(COOKIE_CLUSTER_NAME_KEY)
 	if err != nil {
@@ -2123,27 +2090,41 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 		return
 	}
 
-	if sessionName.Value != "live" {
-		s.sessionLoader.Revalidate(utils.BuildClusterSessionKey(clusterName.Value, clusterNamespace.Value, sessionName.Value))
+	s.serveInSession(req, resp, chain, utils.ClusterInfo{
+		Name:        clusterName.Value,
+		Namespace:   clusterNamespace.Value,
+		SessionName: sessionName.Value,
+		OwnerKind:   ownerKind.Value,
+		OwnerName:   ownerName.Value,
+	}, true)
+}
+
+// serveInSession runs the rest of the filter chain with the request scoped to info. renewCookies
+// extends the cluster context cookies, which only a request that was scoped by them should do.
+func (s *ServerHandler) serveInSession(req *restful.Request, resp *restful.Response, chain *restful.FilterChain, info utils.ClusterInfo, renewCookies bool) {
+	if info.SessionName != "live" {
+		s.sessionLoader.Revalidate(utils.BuildClusterSessionKey(info.Name, info.Namespace, info.SessionName))
 	}
 
-	if sessionName.Value == "live" && !s.enableLiveClusters {
-		logrus.Warnf("Rejected live session request for %s/%s: live cluster access is disabled", clusterNamespace.Value, clusterName.Value)
+	if info.SessionName == "live" && !s.enableLiveClusters {
+		logrus.Warnf("Rejected live session request for %s/%s: live cluster access is disabled", info.Namespace, info.Name)
 		resp.WriteHeaderAndEntity(http.StatusForbidden, "live cluster access is disabled on this History Server")
 		return
 	}
 
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAME_KEY, Value: clusterName.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAMESPACE_KEY, Value: clusterNamespace.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_SESSION_NAME_KEY, Value: sessionName.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_KIND_KEY, Value: ownerKind.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_NAME_KEY, Value: ownerName.Value})
+	if renewCookies {
+		http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAME_KEY, Value: info.Name})
+		http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAMESPACE_KEY, Value: info.Namespace})
+		http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_SESSION_NAME_KEY, Value: info.SessionName})
+		http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_KIND_KEY, Value: info.OwnerKind})
+		http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_NAME_KEY, Value: info.OwnerName})
+	}
 
-	if sessionName.Value == "live" {
+	if info.SessionName == "live" {
 		// Always query K8s to get the service name to prevent SSRF attacks.
 		// Do not trust user-provided cookies for service name.
 		// TODO: here might be a bottleneck if there are many requests in the future.
-		svcInfo, err := s.clientManager.GetSvcInfo(clusterName.Value, clusterNamespace.Value)
+		svcInfo, err := s.clientManager.GetSvcInfo(info.Name, info.Namespace)
 		if err != nil {
 			resp.WriteHeaderAndEntity(http.StatusBadRequest, err.Error())
 			return
@@ -2152,15 +2133,15 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 
 		// If auth token mode is enabled, fetch the auth token for this cluster
 		if s.useAuthTokenMode {
-			authToken, err := s.clientManager.GetAuthTokenForRayCluster(req.Request.Context(), clusterNamespace.Value, clusterName.Value)
+			authToken, err := s.clientManager.GetAuthTokenForRayCluster(req.Request.Context(), info.Namespace, info.Name)
 			if err != nil {
-				logrus.Errorf("Failed to get auth token for cluster %s/%s: %v", clusterNamespace.Value, clusterName.Value, err)
+				logrus.Errorf("Failed to get auth token for cluster %s/%s: %v", info.Namespace, info.Name, err)
 				resp.WriteErrorString(
 					http.StatusInternalServerError,
 					fmt.Sprintf(
 						"failed to get auth token for cluster %s/%s: %v",
-						clusterNamespace.Value,
-						clusterName.Value,
+						info.Namespace,
+						info.Name,
 						err,
 					),
 				)
@@ -2169,11 +2150,11 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 			req.SetAttribute(ATTRIBUTE_AUTH_TOKEN, authToken)
 		}
 	}
-	req.SetAttribute(COOKIE_CLUSTER_NAME_KEY, clusterName.Value)
-	req.SetAttribute(COOKIE_SESSION_NAME_KEY, sessionName.Value)
-	req.SetAttribute(COOKIE_CLUSTER_NAMESPACE_KEY, clusterNamespace.Value)
-	req.SetAttribute(COOKIE_OWNER_KIND_KEY, ownerKind.Value)
-	req.SetAttribute(COOKIE_OWNER_NAME_KEY, ownerName.Value)
+	req.SetAttribute(COOKIE_CLUSTER_NAME_KEY, info.Name)
+	req.SetAttribute(COOKIE_SESSION_NAME_KEY, info.SessionName)
+	req.SetAttribute(COOKIE_CLUSTER_NAMESPACE_KEY, info.Namespace)
+	req.SetAttribute(COOKIE_OWNER_KIND_KEY, info.OwnerKind)
+	req.SetAttribute(COOKIE_OWNER_NAME_KEY, info.OwnerName)
 	logrus.Infof("Request URL %s", req.Request.URL.String())
 	chain.ProcessFilter(req, resp)
 }

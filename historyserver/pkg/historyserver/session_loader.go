@@ -13,6 +13,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/cache"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
@@ -43,6 +44,14 @@ const (
 	// livenessCheckTimeout bounds Revalidate's Kubernetes GET. It stays below
 	// livenessCheckInterval so two checks never overlap.
 	livenessCheckTimeout = 10 * time.Second
+
+	// recentlyLiveWindow is how long a session counts as recently live after a load last
+	// found its RayCluster running. A snapshot built within this window of a cluster that
+	// is gone was probably taken while the collector was still uploading. Two liveness
+	// intervals cover a client that polls a running cluster and keeps polling after it stops.
+	recentlyLiveWindow = 2 * livenessCheckInterval
+	// recentlyLiveMaxSize bounds the number of sessions remembered as recently live.
+	recentlyLiveMaxSize = 1024
 )
 
 // ParseSessionCacheMaxMemory converts a Kubernetes quantity into a
@@ -102,6 +111,11 @@ type SessionLoader struct {
 	processTimeout time.Duration
 	// wg tracks background liveness checks and reloads started by Revalidate.
 	wg sync.WaitGroup
+	// recentlyLive remembers the sessions whose RayCluster a load found running within
+	// recentlyLiveWindow. A running cluster served by proxying leaves no cache entry, so
+	// without this nothing tells the first load after the cluster stops that its snapshot
+	// may be partial.
+	recentlyLive *cache.LRUExpireCache
 }
 
 // NewSessionLoader wires a SessionLoader.
@@ -112,6 +126,7 @@ func NewSessionLoader(serverCtx context.Context, p processor, processTimeout tim
 		maxBytes:       cacheMaxBytes,
 		serverCtx:      serverCtx,
 		processTimeout: processTimeout,
+		recentlyLive:   cache.NewLRUExpireCache(recentlyLiveMaxSize),
 	}
 }
 
@@ -316,12 +331,21 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 			// sighting and Revalidate reloads after one more interval instead of two.
 			seenDead = needsRevalidation && status == SessionStatusProcessed
 		}
+		// The RayCluster was running a moment ago and is gone now, so the collector may
+		// still be uploading its last data. Keep the snapshot revalidating instead of
+		// calling it final: this load is the first sighting of the cluster gone, and
+		// Revalidate reloads after one more interval.
+		if _, ok := s.recentlyLive.Get(clusterSessionKey); ok && status == SessionStatusProcessed {
+			needsRevalidation = true
+			seenDead = true
+		}
 		if err := s.putSnapshot(clusterSessionKey, snap, info, needsRevalidation, seenDead); err != nil {
 			return false, err
 		}
 		return false, nil
 
 	case SessionStatusLive:
+		s.recentlyLive.Add(clusterSessionKey, struct{}{}, recentlyLiveWindow)
 		return true, nil
 
 	default:
