@@ -590,7 +590,7 @@ func GetHeadGroupServiceAccountName(cluster *rayv1.RayCluster) string {
 	return cluster.Name
 }
 
-// CheckAllPodsRunning returns true if all the RayCluster's Pods are running, false otherwise
+// CheckAllPodsRunning rejects terminating Pods even if they still report Running and Ready.
 func CheckAllPodsRunning(ctx context.Context, runningPods corev1.PodList) bool {
 	log := ctrl.LoggerFrom(ctx)
 	// check if there are no pods.
@@ -598,6 +598,10 @@ func CheckAllPodsRunning(ctx context.Context, runningPods corev1.PodList) bool {
 		return false
 	}
 	for _, pod := range runningPods.Items {
+		if !pod.DeletionTimestamp.IsZero() {
+			log.Info("CheckAllPodsRunning: Pod is terminating.", "podName", pod.Name)
+			return false
+		}
 		if pod.Status.Phase != corev1.PodRunning {
 			log.Info("CheckAllPodsRunning: Pod is not running.", "podName", pod.Name, "pod Status.Phase", pod.Status.Phase)
 			return false
