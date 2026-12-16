@@ -279,3 +279,45 @@ helm --namespace prometheus-system uninstall prometheus
 # 3. Delete the prometheus-system namespace
 kubectl delete namespace prometheus-system
 ```
+
+### Archived-session metrics: direct Grafana access
+
+The History Server can serve Ray-compatible metrics health responses for archived sessions. The browser connects
+directly to Grafana; Grafana queries Prometheus through its datasource. The History Server probes both services but
+does not proxy panel requests or store metrics.
+
+Configure the History Server deployment with addresses reachable from the respective callers:
+
+```yaml
+args:
+  - --grafana-host=http://prometheus-grafana.prometheus-system.svc:80
+  - --grafana-iframe-host=https://grafana.example.com
+  - --prometheus-host=http://prometheus-kube-prometheus-prometheus.prometheus-system.svc:9090
+  - --grafana-datasource=Prometheus
+```
+
+`--grafana-host` is used by the History Server for `/api/health`; `--grafana-iframe-host` is returned to the
+browser. The latter must be browser reachable. Set `--grafana-dashboard-uids` if the provisioned UIDs differ from
+the Ray defaults, and `--grafana-org-id` if the organization is not `1`. For Prometheus-compatible services
+requiring request headers, set `--prometheus-headers` to a JSON object using a Secret-backed deployment mechanism;
+do not place credentials in a checked-in manifest or logs.
+
+Install and provision the Ray Grafana dashboards as in the live-cluster example above. The Grafana Prometheus
+datasource name must match `--grafana-datasource` and should use server-side proxy access. Enable Grafana iframe
+embedding (`allow_embedding = true`) if dashboard panels are needed. Cross-origin iframe authentication may require
+anonymous Viewer access or a suitable publishing-layer access policy. The session and cluster dashboard variables
+are filters, not access controls.
+
+Ensure the Prometheus scrape retains the Ray-exported `SessionName` label and maps the pod's `ray.io/cluster` label
+to the `ray_io_cluster` metric label. For example, verify the labels with:
+
+```promql
+count by (SessionName, ray_io_cluster) (ray_node_network_receive_speed)
+```
+
+Open an archived session through `/enter_cluster/.../<session_name>`, then request `/api/grafana_health` and
+`/api/prometheus_health` with the resulting cookies. The Grafana response should report that session as
+`sessionName`, its RayCluster name as `grafanaClusterFilter`, and the public Grafana address as `grafanaHost`. The
+Prometheus response should report `"result": true`. Open the Metrics tab and use **View tab in Grafana** to select
+an absolute historical range. The embedded panels retain the Ray frontend's relative range, so they may appear
+empty for an old session. Historical samples remain available only while Prometheus retains them.
