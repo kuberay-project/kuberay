@@ -26,11 +26,19 @@ import (
 	. "github.com/ray-project/kuberay/ray-operator/test/support"
 )
 
-// rayEvent contains specific fields in the Ray event JSON schema. For now, we keep only two fields,
-// eventId and eventType while ensuring future extensibility (e.g., sessionName, timestamp, sourceType, etc.).
+// rayEvent contains specific fields in the Ray event JSON schema. For now, we keep only
+// eventId, eventType, and the submission job lifecycle payload while ensuring future
+// extensibility (e.g., sessionName, timestamp, sourceType, etc.).
 type rayEvent struct {
 	EventID   string `json:"eventId"`
 	EventType string `json:"eventType"`
+	// SubmissionJobLifecycleEvent is set only for SUBMISSION_JOB_LIFECYCLE_EVENT.
+	SubmissionJobLifecycleEvent *struct {
+		SubmissionID     string `json:"submissionId"`
+		StateTransitions []struct {
+			State string `json:"state"`
+		} `json:"stateTransitions"`
+	} `json:"submissionJobLifecycleEvent,omitempty"`
 }
 
 // decodeJSONLEvents decodes an event JSONL file the collector uploaded, one

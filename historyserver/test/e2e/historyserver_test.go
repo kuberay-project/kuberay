@@ -15,10 +15,12 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/ray-project/kuberay/historyserver/pkg/eventserver/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/historyserver"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/clusterlogs"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 	. "github.com/ray-project/kuberay/historyserver/test/support"
+	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	. "github.com/ray-project/kuberay/ray-operator/test/support"
 )
 
@@ -137,6 +139,10 @@ func TestHistoryServer(t *testing.T) {
 		{
 			name:     "Live and dead cluster: /timezone should return consistent timezone info",
 			testFunc: testLiveAndDeadClusterTimezone,
+		},
+		{
+			name:     "Dead cluster: /api/jobs/ should match the Ray Dashboard for submission jobs",
+			testFunc: testDeadClusterSubmissionJobs,
 		},
 	}
 
@@ -3538,4 +3544,160 @@ func testDeadClusterStatus(test Test, g *WithT, namespace *corev1.Namespace, s3C
 
 	DeleteS3Bucket(test, g, s3Client)
 	LogWithTimestamp(test.T(), "Dead cluster status E2E test completed successfully")
+}
+
+// noDriverSubmissionID names a submission job whose entrypoint exits without
+// starting a Ray driver, which the Ray Dashboard lists as "(no ray driver)".
+const noDriverSubmissionID = "e2e-no-driver"
+
+// ignoredJobFields are the /api/jobs/ fields that a dead cluster does not serve as
+// the Ray Dashboard did. History Server takes the times from event timestamps, which
+// can differ by a few milliseconds, and does not fill driver_info.node_ip_address
+// yet. The Ray Dashboard masks runtime_env only for browsers.
+var ignoredJobFields = []string{"start_time", "end_time", "driver_info", "runtime_env"}
+
+// testDeadClusterSubmissionJobs verifies that /api/jobs/ of a dead cluster matches
+// the Ray Dashboard of the live cluster for jobs submitted through the Ray Jobs API.
+//
+// The test case follows these steps:
+// 1. Prepare test environment by applying a Ray cluster
+// 2. Submit the RayJob, then submit a job from the head pod whose entrypoint exits with code 3 without starting a Ray driver
+// 3. Read /api/jobs/ from the Ray Dashboard in the head pod once both jobs finish
+// 4. Wait until the final lifecycle events of both jobs reach the collector
+// 5. Delete the RayCluster, apply History Server, and set the dead cluster context
+// 6. Verify /api/jobs/, /api/jobs/{submission_id}, and /api/jobs/{job_id} match the Ray Dashboard
+// 7. Delete S3 bucket to ensure test isolation
+func testDeadClusterSubmissionJobs(test Test, g *WithT, namespace *corev1.Namespace, s3Client *S3TestClient) {
+	rayCluster := PrepareTestEnv(test, g, namespace, s3Client)
+	rayJob := ApplyRayJobAndWaitForCompletion(test, g, namespace, rayCluster)
+	rayJob, err := GetRayJob(test, rayJob.Namespace, rayJob.Name)
+	g.Expect(err).NotTo(HaveOccurred())
+	rayJobSubmissionID := rayJob.Status.JobId
+
+	headPod, err := GetHeadPod(test, rayCluster)
+	g.Expect(err).NotTo(HaveOccurred())
+	ExecPodCmd(test, headPod, "ray-head", []string{
+		"ray", "job", "submit", "--address", "http://127.0.0.1:8265", "--submission-id", noDriverSubmissionID,
+		"--no-wait", "--", "sh", "-c", "exit 3",
+	})
+
+	var liveJobs map[string]map[string]any
+	g.Eventually(func(gg Gomega) {
+		liveJobs = jobsBySubmissionID(gg, getLiveDashboardJSON(test, gg, rayCluster, "/api/jobs/"))
+		gg.Expect(liveJobs).To(HaveKeyWithValue(rayJobSubmissionID, HaveKeyWithValue("status", "SUCCEEDED")))
+		gg.Expect(liveJobs).To(HaveKeyWithValue(noDriverSubmissionID, HaveKeyWithValue("status", "FAILED")))
+	}, TestTimeoutShort).Should(Succeed())
+	LogWithTimestamp(test.T(), "Ray Dashboard /api/jobs/: %v", liveJobs)
+	g.Expect(liveJobs[noDriverSubmissionID]["job_id"]).To(BeNil(), "%s should not start a Ray driver", noDriverSubmissionID)
+
+	// A driver's job ID resolves to the submission job that started it.
+	driverJobID, ok := liveJobs[rayJobSubmissionID]["job_id"].(string)
+	g.Expect(ok).To(BeTrue(), "the RayJob should have a Ray driver")
+	liveDriverJob := comparableJob(g, getLiveDashboardJSON(test, g, rayCluster, "/api/jobs/"+driverJobID))
+
+	waitForFinalSubmissionJobEvents(test, g, rayCluster, s3Client, rayJobSubmissionID, noDriverSubmissionID)
+	DeleteRayClusterAndWait(test, g, namespace.Name, rayCluster.Name)
+
+	ApplyHistoryServer(test, g, namespace, "")
+	historyServerURL := GetHistoryServerURL(test, g, namespace)
+	clusterInfo := getClusterFromList(test, g, historyServerURL, rayCluster.Name, namespace.Name)
+	g.Expect(clusterInfo.SessionName).NotTo(Equal(LiveSessionName))
+	client := CreateHTTPClientWithCookieJar(test, g)
+	setClusterContext(test, g, client, historyServerURL, namespace.Name, rayCluster.Name, clusterInfo.SessionName)
+
+	test.T().Run("/api/jobs/ should match the Ray Dashboard", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Eventually(func(gg Gomega) {
+			jobs := jobsBySubmissionID(gg, getHistoryServerJSON(gg, client, historyServerURL+"/api/jobs/"))
+			gg.Expect(jobs).To(Equal(liveJobs))
+		}, TestTimeoutShort).Should(Succeed())
+	})
+
+	test.T().Run("/api/jobs/{id} should match the Ray Dashboard", func(t *testing.T) {
+		g := NewWithT(t)
+		for id, liveJob := range map[string]map[string]any{
+			rayJobSubmissionID:   liveJobs[rayJobSubmissionID],
+			noDriverSubmissionID: liveJobs[noDriverSubmissionID],
+			driverJobID:          liveDriverJob,
+		} {
+			job := comparableJob(g, getHistoryServerJSON(g, client, historyServerURL+"/api/jobs/"+id))
+			g.Expect(job).To(Equal(liveJob), "job %s", id)
+		}
+	})
+
+	DeleteS3Bucket(test, g, s3Client)
+	LogWithTimestamp(test.T(), "Dead cluster submission jobs test completed successfully")
+}
+
+// getLiveDashboardJSON reads a Ray Dashboard API from inside the head pod, so the
+// response does not depend on History Server.
+func getLiveDashboardJSON(test Test, g Gomega, rayCluster *rayv1.RayCluster, path string) []byte {
+	headPod, err := GetHeadPod(test, rayCluster)
+	g.Expect(err).NotTo(HaveOccurred())
+	stdout, _, err := ExecPodCmdWithError(test, headPod, "ray-head", []string{
+		"python", "-c", "import sys, urllib.request; sys.stdout.write(urllib.request.urlopen(sys.argv[1]).read().decode())",
+		"http://127.0.0.1:8265" + path,
+	})
+	g.Expect(err).NotTo(HaveOccurred())
+	return stdout.Bytes()
+}
+
+// comparableJob decodes a job of /api/jobs/{id} and drops the ignoredJobFields.
+func comparableJob(g Gomega, body []byte) map[string]any {
+	var job map[string]any
+	g.Expect(json.Unmarshal(body, &job)).To(Succeed())
+	for _, field := range ignoredJobFields {
+		delete(job, field)
+	}
+	return job
+}
+
+// jobsBySubmissionID decodes /api/jobs/ into comparable jobs keyed by submission ID.
+func jobsBySubmissionID(g Gomega, body []byte) map[string]map[string]any {
+	var rows []json.RawMessage
+	g.Expect(json.Unmarshal(body, &rows)).To(Succeed())
+	jobs := make(map[string]map[string]any, len(rows))
+	for _, row := range rows {
+		job := comparableJob(g, row)
+		jobs[fmt.Sprint(job["submission_id"])] = job
+	}
+	g.Expect(jobs).To(HaveLen(len(rows)), "/api/jobs/ should list each submission job once")
+	return jobs
+}
+
+// waitForFinalSubmissionJobEvents waits until the terminal lifecycle event of each
+// submission job reaches a collector. The collector keeps events on local disk
+// until it rotates them into storage, and uploads the rest when the cluster is
+// deleted. Deleting the cluster earlier could lose events that Ray still buffers.
+func waitForFinalSubmissionJobEvents(test Test, g *WithT, rayCluster *rayv1.RayCluster, s3Client *S3TestClient, submissionIDs ...string) {
+	LogWithTimestamp(test.T(), "Waiting for the final lifecycle events of submission jobs %v", submissionIDs)
+	clusterPrefix := clusterlogs.Prefix("", utils.ClusterInfo{Namespace: rayCluster.Namespace, Name: rayCluster.Name})
+	g.Eventually(func(gg Gomega) {
+		events, err := loadRayEventsFromS3(s3Client, S3BucketName, clusterPrefix)
+		gg.Expect(err).NotTo(HaveOccurred())
+		pods, err := GetAllPods(test, rayCluster)
+		gg.Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods {
+			// The Ray container comes first and shares /tmp/ray, where the collector writes events.
+			stdout, _, err := ExecPodCmdWithError(test, &pod, pod.Spec.Containers[0].Name, []string{
+				"sh", "-c", "find /tmp/ray/event-data -name '*.jsonl' -exec grep -h SUBMISSION_JOB_LIFECYCLE_EVENT {} + || true",
+			})
+			gg.Expect(err).NotTo(HaveOccurred())
+			podEvents, err := decodeJSONLEvents(&stdout)
+			gg.Expect(err).NotTo(HaveOccurred())
+			events = append(events, podEvents...)
+		}
+
+		var finished []string
+		for _, event := range events {
+			if lifecycle := event.SubmissionJobLifecycleEvent; lifecycle != nil {
+				for _, transition := range lifecycle.StateTransitions {
+					if types.JobStatus(transition.State).IsTerminal() {
+						finished = append(finished, lifecycle.SubmissionID)
+					}
+				}
+			}
+		}
+		gg.Expect(finished).To(ContainElements(submissionIDs), "the final lifecycle events are not collected yet")
+	}, TestTimeoutMedium).Should(Succeed())
 }
