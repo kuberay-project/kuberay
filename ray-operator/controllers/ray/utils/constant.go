@@ -473,10 +473,19 @@ const (
 
 	// Worker Pod event list
 	CreatedWorkerPod                  K8sEventType = "CreatedWorkerPod"
+	CreatedWorkerPodChunk             K8sEventType = "CreatedWorkerPodChunk"
 	FailedToCreateWorkerPod           K8sEventType = "FailedToCreateWorkerPod"
 	DeletedWorkerPod                  K8sEventType = "DeletedWorkerPod"
 	FailedToDeleteWorkerPod           K8sEventType = "FailedToDeleteWorkerPod"
 	FailedToDeleteWorkerPodCollection K8sEventType = "FailedToDeleteWorkerPodCollection"
+
+	// Multi-host replica event and condition reason list
+	MultiHostStatusSchemaMissing        K8sEventType = "MultiHostStatusSchemaMissing"
+	MultiHostReplicaProvisioningStalled K8sEventType = "MultiHostReplicaProvisioningStalled"
+	MultiHostReplicaThrashing           K8sEventType = "MultiHostReplicaThrashing"
+	UnlabeledMultiHostPodsDetected      K8sEventType = "UnlabeledMultiHostPodsDetected"
+	QuotaExceeded                       K8sEventType = "QuotaExceeded"
+	InvalidPodSpec                      K8sEventType = "InvalidPodSpec"
 
 	// Redis Cleanup Job event list
 	CreatedRedisCleanupJob        K8sEventType = "CreatedRedisCleanupJob"

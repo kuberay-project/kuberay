@@ -857,25 +857,40 @@ func TestReconcile_Diff0_WorkersToDelete_OK(t *testing.T) {
 
 func TestReconcile_CreateFailureDoesNotBlockOtherWorkerGroups(t *testing.T) {
 	tests := []struct {
+		createErr         error
 		name              string
 		multiHostIndexing bool
 		groupANumOfHosts  int32
+		expectTier2Quota  bool
+		expectTier3RawErr bool
 	}{
 		{
 			name:              "single-host group with RayMultiHostIndexing enabled",
 			multiHostIndexing: true,
 			groupANumOfHosts:  1,
+			createErr:         errors.New("exceeded quota"),
 		},
 		{
 			name:              "single-host group with RayMultiHostIndexing disabled",
 			multiHostIndexing: false,
 			groupANumOfHosts:  1,
+			createErr:         errors.New("exceeded quota"),
 		},
 		{
-			// Group A is reconciled by reconcileMultiHostWorkerGroup.
-			name:              "multi-host group with RayMultiHostIndexing enabled",
+			// Group A uses two-pass multi-host FSM with Tier-2 hard quota rejection.
+			name:              "multi-host group with RayMultiHostIndexing enabled (Tier-2 quota)",
 			multiHostIndexing: true,
 			groupANumOfHosts:  2,
+			createErr:         k8serrors.NewForbidden(corev1.Resource("pods"), "worker", errors.New("exceeded quota")),
+			expectTier2Quota:  true,
+		},
+		{
+			// Group A uses two-pass multi-host FSM with Tier-3 transient rate-limit rejection.
+			name:              "multi-host group with RayMultiHostIndexing enabled (Tier-3 transient)",
+			multiHostIndexing: true,
+			groupANumOfHosts:  2,
+			createErr:         k8serrors.NewTooManyRequests("apiserver busy", 1),
+			expectTier3RawErr: true,
 		},
 	}
 
@@ -904,31 +919,63 @@ func TestReconcile_CreateFailureDoesNotBlockOtherWorkerGroups(t *testing.T) {
 			groupA.ScaleStrategy.WorkersToDelete = nil
 			testRayCluster.Spec.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{groupA, groupB}
 
-			// Initialize a fake client with testPods. The interceptor makes every Create() fail,
-			// simulating the namespace ResourceQuota rejecting Pod creation.
+			// Initialize a fake client with testPods and testServices. The interceptor makes every Create() fail.
+			runtimeObjects := append([]runtime.Object{}, testPods...)
+			runtimeObjects = append(runtimeObjects, testServices...)
 			fakeClient := clientFake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 				Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
-					return errors.New("exceeded quota")
+					return tc.createErr
 				},
-			}).WithRuntimeObjects(testPods...).Build()
+			}).WithRuntimeObjects(runtimeObjects...).Build()
 			ctx := context.Background()
 
 			// Initialize a new RayClusterReconciler.
 			testRayClusterReconciler := &RayClusterReconciler{
 				Client:                     fakeClient,
+				APIReader:                  fakeClient,
 				Recorder:                   &events.FakeRecorder{},
 				Scheme:                     scheme.Scheme,
 				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
 			}
 
-			err := testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
-			// The creation failure in group A should still be surfaced so that the ReplicaFailure condition is set.
-			require.ErrorIs(t, err, utils.ErrFailedCreateWorkerPod)
+			if tc.multiHostIndexing && tc.groupANumOfHosts > 1 {
+				// Pass 1: stages Provisioning entries for Group A without creating Pods, and deletes Group B's WorkersToDelete.
+				res1, err := testRayClusterReconciler.reconcilePodsWithResult(ctx, testRayCluster)
+				require.NoError(t, err)
+				assert.True(t, res1.statusesUpdated)
+				assert.Equal(t, chunkFastRequeueDelay, res1.requeueAfter)
+				require.Len(t, res1.nextStatuses, 2)
+				testRayCluster.Status.MultiHostReplicaStatuses = res1.nextStatuses
+
+				// Pass 2: attempts Phase B Pod creates for Group A and hits tc.createErr.
+				res2, err2 := testRayClusterReconciler.reconcilePodsWithResult(ctx, testRayCluster)
+				if tc.expectTier2Quota {
+					require.NoError(t, err2)
+					assert.Equal(t, chunkFastRequeueDelay, res2.requeueAfter)
+					calcInst, calcErr := testRayClusterReconciler.calculateStatusWithPods(ctx, testRayCluster, err2, res2)
+					require.NoError(t, calcErr)
+					cond := meta.FindStatusCondition(calcInst.Status.Conditions, string(rayv1.RayClusterReplicaFailure))
+					require.NotNil(t, cond)
+					assert.Equal(t, metav1.ConditionTrue, cond.Status)
+					assert.Equal(t, string(utils.QuotaExceeded), cond.Reason)
+				} else if tc.expectTier3RawErr {
+					require.Error(t, err2)
+					require.NotErrorIs(t, err2, utils.ErrFailedCreateWorkerPod)
+					assert.True(t, k8serrors.IsTooManyRequests(err2))
+					calcInst, calcErr := testRayClusterReconciler.calculateStatusWithPods(ctx, testRayCluster, err2, res2)
+					require.NoError(t, calcErr)
+					assert.Nil(t, meta.FindStatusCondition(calcInst.Status.Conditions, string(rayv1.RayClusterReplicaFailure)))
+				}
+			} else {
+				err := testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
+				// The creation failure in group A should still be surfaced so that the ReplicaFailure condition is set.
+				require.ErrorIs(t, err, utils.ErrFailedCreateWorkerPod)
+			}
 
 			// Group B's WorkersToDelete should be deleted despite group A's failure.
 			// workerSelector selects small-group, which is group B.
 			podList := corev1.PodList{}
-			err = fakeClient.List(ctx, &podList, &client.ListOptions{
+			err := fakeClient.List(ctx, &podList, &client.ListOptions{
 				LabelSelector: workerSelector,
 				Namespace:     namespaceStr,
 			})
@@ -3375,8 +3422,17 @@ func TestReconcile_NumOfHosts(t *testing.T) {
 				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
 			}
 
-			err = testRayClusterReconciler.reconcilePods(ctx, cluster)
-			require.NoError(t, err, "Fail to reconcile Pods")
+			if tc.numOfHosts > 1 && features.Enabled(features.RayMultiHostIndexing) {
+				// Pass 1 stages Provisioning in Status; Pass 2 creates the worker Pods.
+				res, err := testRayClusterReconciler.reconcilePodsWithResult(ctx, cluster)
+				require.NoError(t, err, "Fail to reconcile Pods (Pass 1)")
+				cluster.Status.MultiHostReplicaStatuses = res.nextStatuses
+				_, err = testRayClusterReconciler.reconcilePodsWithResult(ctx, cluster)
+				require.NoError(t, err, "Fail to reconcile Pods (Pass 2)")
+			} else {
+				err = testRayClusterReconciler.reconcilePods(ctx, cluster)
+				require.NoError(t, err, "Fail to reconcile Pods")
+			}
 
 			err = fakeClient.List(ctx, &podList, &client.ListOptions{
 				LabelSelector: workerSelector,
