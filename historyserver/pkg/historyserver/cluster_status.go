@@ -371,6 +371,12 @@ func (b *ClusterStatusBuilder) placementGroupUsage() (used map[string]float64, t
 	return used, total
 }
 
+// roundResourceQuantity rounds to Ray's resource granularity of 0.0001, which is the
+// fixed-point unit debug_state.txt quantities are stored in.
+func roundResourceQuantity(v float64) float64 {
+	return math.Round(v*1e4) / 1e4
+}
+
 func sortedKeys[V any](m map[string]V) []string {
 	return slices.Sorted(maps.Keys(m))
 }
@@ -505,8 +511,11 @@ func (b *ClusterStatusBuilder) FormatStatus() string {
 				// Creating a placement group takes its bundles out of the base resource,
 				// so replace the reservation with what the bundles actually use.
 				// Ref: https://github.com/ray-project/ray/blob/d99d5d375c9c4e6533c15edb37d93a3ee9066be4/python/ray/autoscaler/_private/util.py#L641-L651
-				reserved := pgTotal[key]
-				used = used - reserved + reservedUsed
+				reserved := roundResourceQuantity(pgTotal[key])
+				reservedUsed = roundResourceQuantity(reservedUsed)
+				// Round after the arithmetic so float64 noise (e.g. 1.1 - 1.0 + 0.5)
+				// does not reach the output.
+				used = roundResourceQuantity(used - reserved + reservedUsed)
 				line = fmt.Sprintf(" (%s used of %s reserved in placement groups)",
 					formatResourceValue(key, reservedUsed),
 					formatResourceValue(key, reserved))

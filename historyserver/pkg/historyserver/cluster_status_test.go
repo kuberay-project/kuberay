@@ -108,6 +108,29 @@ func TestFormatStatusPlacementGroupResources(t *testing.T) {
 	}
 }
 
+// Two {"CPU": 0.5} bundles (one used by an actor, one idle) and a 0.1-CPU actor
+// outside the placement group, on a 2-CPU node.
+const debugStateWithFractionalPlacementGroup = `cluster_resource_scheduler state:
+Local id: 1234567890 Local resources: {"total":{CPU: [20000], CPU_group_d4e5f6: [10000], CPU_group_0_d4e5f6: [5000], CPU_group_1_d4e5f6: [5000], bundle_group_d4e5f6: [20000000], bundle_group_0_d4e5f6: [10000000], bundle_group_1_d4e5f6: [10000000], node:10.244.0.11: [10000]}}, "available": {CPU: [9000], CPU_group_d4e5f6: [5000], CPU_group_0_d4e5f6: [0], CPU_group_1_d4e5f6: [5000], bundle_group_d4e5f6: [20000000], bundle_group_0_d4e5f6: [10000000], bundle_group_1_d4e5f6: [10000000], node:10.244.0.11: [10000]}}, "labels":{"ray.io/node-group":"worker-group",} is_draining: 0 is_idle: 0 Cluster resources
+`
+
+func TestFormatStatusPlacementGroupResourcesFractional(t *testing.T) {
+	state, err := ParseDebugState(strings.NewReader(debugStateWithFractionalPlacementGroup))
+	if err != nil {
+		t.Fatalf("ParseDebugState failed: %v", err)
+	}
+	builder := NewClusterStatusBuilder()
+	builder.AddNodeFromDebugState(state)
+
+	status := builder.FormatStatus()
+
+	// 1.1 - 1.0 + 0.5 is 0.6000000000000001 in float64; the output must show 0.6.
+	expected := " 0.6/2.0 CPU (0.5 used of 1.0 reserved in placement groups)\n"
+	if !strings.Contains(status, expected) {
+		t.Errorf("expected status to contain:\n%s\ngot:\n%s", expected, status)
+	}
+}
+
 func TestParsePlacementGroupResource(t *testing.T) {
 	tests := []struct {
 		resource  string
