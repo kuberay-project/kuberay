@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/version"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -654,16 +656,17 @@ func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, wo
 			Command:         utils.GetContainerCommand([]string{}),
 			Args: []string{
 				fmt.Sprintf(`
+					gcs_address="${1:-%s:%s}"
 					SECONDS=0
 					while true; do
 						if (( SECONDS <= 120 )); then
-							if ray health-check --address %s:%s > /dev/null 2>&1; then
+							if ray health-check --address "$gcs_address" > /dev/null 2>&1; then
 								echo "GCS is ready."
 								break
 							fi
 							echo "$SECONDS seconds elapsed: Waiting for GCS to be ready."
 						else
-							if ray health-check --address %s:%s; then
+							if ray health-check --address "$gcs_address"; then
 								echo "GCS is ready. Any error messages above can be safely ignored."
 								break
 							fi
@@ -671,7 +674,7 @@ func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, wo
 						fi
 						sleep 5
 					done
-				`, fqdnRayIP, headPort, fqdnRayIP, headPort),
+				`, fqdnRayIP, headPort),
 			},
 			SecurityContext: podTemplate.Spec.Containers[utils.RayContainerIndex].SecurityContext.DeepCopy(),
 			// This init container requires certain environment variables to establish a secure connection with the Ray head using TLS authentication.
@@ -934,7 +937,8 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	}
 
 	// TODO (kevin85421): Consider removing the check for the "ray start" string in the future.
-	if !isOverwriteRayContainerCmd && !strings.Contains(cmd, "ray start") {
+	useGeneratedStartCmd := !isOverwriteRayContainerCmd && !strings.Contains(cmd, "ray start")
+	if useGeneratedStartCmd {
 		generatedCmd := fmt.Sprintf("%s; %s", ulimitCmd, rayStartCmd)
 		log.Info("BuildPod", "rayNodeType", rayNodeType, "generatedCmd", generatedCmd)
 		// replacing the old command
@@ -951,7 +955,15 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	}
 
 	for index := range pod.Spec.InitContainers {
-		setInitContainerEnvVars(&pod.Spec.InitContainers[index], fqdnRayIP)
+		initContainer := &pod.Spec.InitContainers[index]
+		setInitContainerEnvVars(initContainer, fqdnRayIP)
+		if rayNodeType == rayv1.WorkerNode && useGeneratedStartCmd && initContainer.Name == "wait-gcs-ready" && getEnableInitContainerInjection() {
+			// Only a literal endpoint is independent of the worker's startup environment.
+			address := rayStartParams["address"]
+			if address != fqdnRayIP+":"+headPort && isLiteralGCSAddress(address) {
+				initContainer.Args = append(initContainer.Args, initContainer.Name, address)
+			}
+		}
 	}
 	setContainerEnvVars(&pod, rayNodeType, fqdnRayIP, headPort, rayStartCmd, creatorCRDType, defaultContainerEnvs)
 
@@ -1245,6 +1257,19 @@ func labelPod(rayNodeType rayv1.RayNodeType, rayClusterName string, groupName st
 	}
 
 	return labels
+}
+
+func isLiteralGCSAddress(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNum == 0 {
+		return false
+	}
+	dnsName := strings.ToLower(strings.TrimSuffix(host, "."))
+	return net.ParseIP(host) != nil || len(validation.IsDNS1123Subdomain(dnsName)) == 0
 }
 
 func setInitContainerEnvVars(container *corev1.Container, fqdnRayIP string) {
