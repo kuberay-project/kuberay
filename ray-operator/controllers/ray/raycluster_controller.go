@@ -1,6 +1,7 @@
 package ray
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -57,6 +59,7 @@ var DefaultRequeueDuration = 2 * time.Second
 func NewReconciler(mgr manager.Manager, options RayClusterReconcilerOptions) *RayClusterReconciler {
 	return &RayClusterReconciler{
 		Client:                     mgr.GetClient(),
+		APIReader:                  mgr.GetAPIReader(),
 		Scheme:                     mgr.GetScheme(),
 		Recorder:                   mgr.GetEventRecorder("raycluster-controller"),
 		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(mgr.GetClient()),
@@ -67,10 +70,14 @@ func NewReconciler(mgr manager.Manager, options RayClusterReconcilerOptions) *Ra
 // RayClusterReconciler reconciles a RayCluster object
 type RayClusterReconciler struct {
 	client.Client
+	APIReader                  client.Reader
 	Scheme                     *k8sruntime.Scheme
 	Recorder                   events.EventRecorder
 	rayClusterScaleExpectation expectations.RayClusterScaleExpectation
 	options                    RayClusterReconcilerOptions
+	multiHostMu                sync.Mutex
+	multiHostStates            map[types.NamespacedName]*clusterMultiHostState
+	nowFunc                    func() time.Time
 }
 
 type RayClusterReconcilerOptions struct {
@@ -127,7 +134,8 @@ func (r *RayClusterReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 
 	// No match found
 	if errors.IsNotFound(err) {
-		// Clear all related expectations
+		// Clear all related expectations and ephemeral multi-host state
+		r.deleteClusterMultiHostState(request.NamespacedName)
 		r.rayClusterScaleExpectation.Delete(request.Name, request.Namespace)
 		cleanUpRayClusterMetrics(r.options.RayClusterMetricsManager, request.Name, request.Namespace)
 	} else {
@@ -150,7 +158,8 @@ func (r *RayClusterReconciler) deleteAllPods(ctx context.Context, filters common
 	}
 	if active > 0 {
 		logger.Info("Deleting all Pods with labels", "filters", filters, "Number of active Pods", active)
-		return pods, r.DeleteAllOf(ctx, &corev1.Pod{}, filters.ToDeleteOptions()...)
+		deleteOpts := append(filters.ToDeleteOptions(), client.PropagationPolicy(metav1.DeletePropagationBackground))
+		return pods, r.DeleteAllOf(ctx, &corev1.Pod{}, deleteOpts...)
 	}
 	return pods, nil
 }
@@ -160,8 +169,13 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 	logger := ctrl.LoggerFrom(ctx)
 
 	if manager := utils.ManagedByExternalController(instance.Spec.ManagedBy); manager != nil {
+		r.deleteClusterMultiHostState(client.ObjectKeyFromObject(instance))
 		logger.Info("Skipping RayCluster managed by a custom controller", "managed-by", manager)
 		return ctrl.Result{}, nil
+	}
+
+	if res, handled, err := r.applyMultiHostStatusRVBarrier(ctx, instance); handled {
+		return res, err
 	}
 
 	setDefaults(instance)
@@ -374,6 +388,7 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 	}
 
 	if instance.DeletionTimestamp != nil && !instance.DeletionTimestamp.IsZero() {
+		r.deleteClusterMultiHostState(client.ObjectKeyFromObject(instance))
 		logger.Info("RayCluster is being deleted, just ignore")
 		return ctrl.Result{}, nil
 	}
@@ -388,7 +403,6 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 		r.reconcileHeadlessService,
 		r.reconcileServeService,
 		r.reconcileGCSStoragePVC,
-		r.reconcilePods,
 	}
 
 	for _, fn := range reconcileFuncs {
@@ -399,8 +413,16 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 		}
 	}
 
+	var podResult reconcilePodsResult
+	if reconcileErr == nil {
+		podResult, reconcileErr = r.reconcilePodsWithResult(ctx, instance)
+		if reconcileErr != nil {
+			logger.Error(reconcileErr, "Error reconcile resources", "function name", "reconcilePods")
+		}
+	}
+
 	// Calculate the new status for the RayCluster. Note that the function will deep copy `instance` instead of mutating it.
-	newInstance, calculateErr := r.calculateStatus(ctx, instance, reconcileErr)
+	newInstance, calculateErr := r.calculateStatusWithPods(ctx, instance, reconcileErr, podResult)
 	var updateErr error
 	var inconsistent bool
 	if calculateErr != nil {
@@ -421,8 +443,14 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 	// If the custom resource's status is updated, requeue the reconcile key.
 	// Without this behavior, atomic operations such as the suspend operation would need to wait for `RAYCLUSTER_DEFAULT_REQUEUE_SECONDS` to delete Pods
 	// after the condition rayv1.RayClusterSuspending is set to true.
-	if err != nil || inconsistent {
+	if err != nil {
 		return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, err
+	}
+	if podResult.requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: podResult.requeueAfter}, nil
+	}
+	if inconsistent {
+		return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, nil
 	}
 
 	// Unconditionally requeue after the number of seconds specified in the
@@ -977,13 +1005,70 @@ func (r *RayClusterReconciler) cleanupBatchSchedulerResources(ctx context.Contex
 	return nil
 }
 
+type reconcilePodsResult struct {
+	nextStatuses         []rayv1.MultiHostReplicaStatus
+	statusesUpdated      bool
+	legacyFallbackGroups sets.Set[string]
+	requeueAfter         time.Duration
+	allPods              *corev1.PodList
+	headPods             []corev1.Pod
+}
+
+type cachedHeadPods struct {
+	pods  []corev1.Pod
+	valid bool
+}
+
+func partitionClusterPods(allPods *corev1.PodList) (headPods []corev1.Pod, workerPodsByGroup map[string][]corev1.Pod) {
+	workerPodsByGroup = make(map[string][]corev1.Pod)
+	if allPods == nil {
+		return nil, workerPodsByGroup
+	}
+	for _, pod := range allPods.Items {
+		switch pod.Labels[utils.RayNodeTypeLabelKey] {
+		case string(rayv1.HeadNode):
+			headPods = append(headPods, pod)
+		case string(rayv1.RedisCleanupNode):
+			continue
+		default:
+			if groupName := pod.Labels[utils.RayNodeGroupLabelKey]; groupName != "" {
+				workerPodsByGroup[groupName] = append(workerPodsByGroup[groupName], pod)
+			}
+		}
+	}
+	return headPods, workerPodsByGroup
+}
+
+func (r *RayClusterReconciler) getHeadPodFromCacheOrList(ctx context.Context, instance *rayv1.RayCluster, cached cachedHeadPods) (*corev1.Pod, error) {
+	if !cached.valid {
+		return common.GetRayClusterHeadPod(ctx, r, instance)
+	}
+	logger := ctrl.LoggerFrom(ctx)
+	filterLabels := common.RayClusterHeadPodsAssociationOptions(instance)
+	headPods := cached.pods
+	if len(headPods) == 0 {
+		logger.Info("Found 0 head pod", "filter labels", filterLabels)
+		return nil, nil
+	}
+	if len(headPods) > 1 {
+		logger.Info("Found multiple head pods", "count", len(headPods), "filter labels", filterLabels)
+		return nil, fmt.Errorf("found multiple heads. filter labels %v", filterLabels)
+	}
+	return &headPods[0], nil
+}
+
 func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv1.RayCluster) error {
+	_, err := r.reconcilePodsWithResult(ctx, instance)
+	return err
+}
+
+func (r *RayClusterReconciler) reconcilePodsWithResult(ctx context.Context, instance *rayv1.RayCluster) (reconcilePodsResult, error) {
 	logger := ctrl.LoggerFrom(ctx)
 
 	// Calculate RayCluster spec hash for the UpgradeStrategy
 	clusterHash, err := utils.GenerateHashWithoutReplicasAndWorkersToDelete(instance.Spec)
 	if err != nil {
-		return err
+		return reconcilePodsResult{}, err
 	}
 
 	// if RayCluster is suspending, delete all pods and skip reconcile
@@ -991,75 +1076,53 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 	statusConditionGateEnabled := features.Enabled(features.RayClusterStatusConditions)
 	if suspendStatus == rayv1.RayClusterSuspending ||
 		(!statusConditionGateEnabled && utils.IsRayClusterSuspendOrIdleSuspend(instance)) {
-		pods, err := r.deleteAllPods(ctx, common.RayClusterAllPodsAssociationOptions(instance))
-		if err != nil {
-			r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeletePodCollection), string(utils.DeleteAction),
-				"Failed deleting Pods due to suspension for RayCluster %s/%s, %v",
-				instance.Namespace, instance.Name, err)
-			return errstd.Join(utils.ErrFailedDeleteAllPods, err)
-		}
-
-		r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedPod), string(utils.DeleteAction),
-			"Deleted Pods for RayCluster %s/%s due to suspension",
-			instance.Namespace, instance.Name)
-
-		// Terminating Pods still hold node capacity, so keep the reservation until they are gone.
-		// The last Pod deletion triggers the reconcile that releases it.
-		if len(pods.Items) > 0 {
-			return nil
-		}
-		return r.cleanupBatchSchedulerResources(ctx, instance)
+		return r.reconcileClusterSuspendMultiHost(ctx, instance)
 	}
 
 	if statusConditionGateEnabled {
 		if suspendStatus == rayv1.RayClusterSuspended {
 			// Release here too: this is the retry path when the release above failed, and the
 			// only path for a cluster that was already Suspended when this operator started.
-			return r.cleanupBatchSchedulerResources(ctx, instance)
+			return reconcilePodsResult{}, r.cleanupBatchSchedulerResources(ctx, instance)
 		}
 		// (suspendStatus != rayv1.RayClusterSuspending) is always true here because it has been checked above.
 		if utils.IsRayClusterSuspendOrIdleSuspend(instance) {
-			return nil // stop reconcilePods because the cluster is going to suspend.
+			return reconcilePodsResult{}, nil // stop reconcilePods because the cluster is going to suspend.
 		}
+	}
+
+	// List all Pods for this RayCluster once and partition in memory across head and worker groups.
+	allPods := &corev1.PodList{}
+	if err := r.List(ctx, allPods, common.RayClusterAllPodsAssociationOptions(instance).ToListOptions()...); err != nil {
+		return reconcilePodsResult{}, err
+	}
+	headPods, workerPodsByGroup := partitionClusterPods(allPods)
+	result := reconcilePodsResult{
+		allPods:  allPods,
+		headPods: headPods,
 	}
 
 	// Check if pods need to be recreated with Recreate upgradeStrategy
-	if r.shouldRecreatePodsForUpgrade(ctx, instance) {
-		logger.Info("RayCluster spec changed with Recreate upgradeStrategy, deleting all pods")
-		if _, err := r.deleteAllPods(ctx, common.RayClusterAllPodsAssociationOptions(instance)); err != nil {
-			r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeletePodCollection), string(utils.DeleteAction),
-				"Failed deleting Pods due to spec change with Recreate upgradeStrategy for RayCluster %s/%s, %v",
-				instance.Namespace, instance.Name, err)
-			return errstd.Join(utils.ErrFailedDeleteAllPods, err)
-		}
-		r.rayClusterScaleExpectation.Delete(instance.Name, instance.Namespace)
-		r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedPod), string(utils.DeleteAction),
-			"Deleted all Pods for RayCluster %s/%s due to spec change with Recreate upgradeStrategy",
-			instance.Namespace, instance.Name)
-		return nil
+	if r.shouldRecreatePodsForUpgradeWithHeadPods(ctx, instance, cachedHeadPods{pods: headPods, valid: true}) {
+		return r.reconcileRecreateUpgradeMultiHost(ctx, instance, allPods, headPods)
 	}
 
-	// check if all the pods exist
-	headPods := corev1.PodList{}
-	if err := r.List(ctx, &headPods, common.RayClusterHeadPodsAssociationOptions(instance).ToListOptions()...); err != nil {
-		return err
-	}
 	// check if the batch scheduler integration is enabled
 	// call the scheduler plugin if so
 	if r.options.BatchSchedulerManager != nil {
 		if scheduler, err := r.options.BatchSchedulerManager.GetScheduler(); err == nil {
 			if err := scheduler.DoBatchSchedulingOnSubmission(ctx, instance); err != nil {
-				return err
+				return result, err
 			}
 		} else {
-			return err
+			return result, err
 		}
 	}
 	// Reconcile head Pod
 	if !r.rayClusterScaleExpectation.IsSatisfied(ctx, instance.Namespace, instance.Name, expectations.HeadGroup) {
 		logger.Info("reconcilePods", "Expectation", "NotSatisfiedHeadExpectations, reconcile head later")
-	} else if len(headPods.Items) == 1 {
-		headPod := headPods.Items[0]
+	} else if len(headPods) == 1 {
+		headPod := headPods[0]
 		logger.Info("reconcilePods", "Found 1 head Pod", headPod.Name, "Pod status", headPod.Status.Phase,
 			"Pod status reason", headPod.Status.Reason,
 			"Pod restart policy", headPod.Spec.RestartPolicy,
@@ -1072,15 +1135,15 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 				r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteHeadPod), string(utils.DeleteAction),
 					"Failed deleting head Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v, %v",
 					headPod.Namespace, headPod.Name, headPod.Status.Phase, headPod.Spec.RestartPolicy, getRayContainerStateTerminated(headPod), err)
-				return errstd.Join(utils.ErrFailedDeleteHeadPod, err)
+				return result, errstd.Join(utils.ErrFailedDeleteHeadPod, err)
 			}
 			r.rayClusterScaleExpectation.ExpectScalePod(headPod.Namespace, instance.Name, expectations.HeadGroup, headPod.Name, expectations.Delete)
 			r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedHeadPod), string(utils.DeleteAction),
 				"Deleted head Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v",
 				headPod.Namespace, headPod.Name, headPod.Status.Phase, headPod.Spec.RestartPolicy, getRayContainerStateTerminated(headPod))
-			return errstd.New(reason)
+			return reconcilePodsResult{}, errstd.New(reason)
 		}
-	} else if len(headPods.Items) == 0 {
+	} else if len(headPods) == 0 {
 		if meta.IsStatusConditionTrue(instance.Status.Conditions, string(rayv1.RayClusterProvisioned)) &&
 			shouldSkipHeadPodRestart(instance) {
 			// Recreating the head Pod if the RayCluster created by RayJob is provisioned doesn't help RayJob.
@@ -1098,421 +1161,284 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 				"reconcilePods: Found 0 head Pods for the RayCluster; Skipped head recreation due to ray.io/disable-provisioned-head-restart",
 				"rayCluster", instance.Name,
 			)
-			return nil
+			return result, nil
 		}
 		// Create head Pod if it does not exist.
 		logger.Info("reconcilePods: Found 0 head Pods; creating a head Pod for the RayCluster.")
 		if utils.IsTLSEnabled(&instance.Spec) {
 			if err := r.checkMTLSSecretsReady(ctx, instance); err != nil {
 				logger.Info("mTLS secrets not ready, requeuing before head pod creation", "error", err.Error())
-				return fmt.Errorf("mTLS secrets not ready: %w", err)
+				return result, fmt.Errorf("mTLS secrets not ready: %w", err)
 			}
 		}
 		if err := r.createHeadPod(ctx, *instance, clusterHash); err != nil {
-			return errstd.Join(utils.ErrFailedCreateHeadPod, err)
+			return reconcilePodsResult{}, errstd.Join(utils.ErrFailedCreateHeadPod, err)
 		}
-	} else if len(headPods.Items) > 1 { // This should never happen. This protects against the case that users manually create headpod.
-		headPodNames := make([]string, len(headPods.Items))
-		for i, pod := range headPods.Items {
+		// Invalidate cached Pods so calculateStatus falls back to r.List and observes the newly created Head Pod.
+		result.allPods = nil
+		result.headPods = nil
+	} else if len(headPods) > 1 { // This should never happen. This protects against the case that users manually create headpod.
+		headPodNames := make([]string, len(headPods))
+		for i, pod := range headPods {
 			headPodNames[i] = pod.Name
 		}
 
 		logger.Info("Multiple head pods found, it should only exist one head pod. Please delete extra head pods.",
 			"found pods", headPodNames,
 		)
-		return fmt.Errorf("%d head pods found %v. Please delete extra head pods", len(headPods.Items), headPodNames)
+		return result, fmt.Errorf("%d head pods found %v. Please delete extra head pods", len(headPods), headPodNames)
 	}
 
-	// Reconcile worker pods now
-	var errs []error
-	for _, worker := range instance.Spec.WorkerGroupSpecs {
-		if !r.rayClusterScaleExpectation.IsSatisfied(ctx, instance.Namespace, instance.Name, worker.GroupName) {
-			logger.Info("reconcilePods", "worker group", worker.GroupName, "Expectation", "NotSatisfiedGroupExpectations, reconcile the group later")
-			continue
-		}
-		// workerReplicas will store the target number of pods for this worker group.
-		numExpectedWorkerPods := int(utils.GetWorkerGroupDesiredReplicas(worker))
-		logger.Info("reconcilePods", "desired workerReplicas (always adhering to minReplicas/maxReplica)", numExpectedWorkerPods, "worker group", worker.GroupName, "maxReplicas", worker.MaxReplicas, "minReplicas", worker.MinReplicas, "replicas", worker.Replicas)
+	// Reconcile worker pods now.
+	// Worker Pod create/delete mutations intentionally keep the start-of-reconcile allPods snapshot
+	// in result: in production the informer cache updates asynchronously anyway, so re-listing inside
+	// the same reconcile does not guarantee observing just-issued writes and would add redundant
+	// cluster-wide Lists during chunked scale-up.
+	workerErr := r.reconcileAllWorkerGroups(ctx, instance, allPods, workerPodsByGroup, &result)
+	return result, workerErr
+}
 
-		workerPods := corev1.PodList{}
-		if err := r.List(ctx, &workerPods, common.RayClusterGroupPodsAssociationOptions(instance, worker.GroupName).ToListOptions()...); err != nil {
-			return err
-		}
+func isRandomPodDeleteEnabled(spec *rayv1.RayClusterSpec) bool {
+	if !utils.IsAutoscalingEnabled(spec) {
+		return true
+	}
+	return strings.ToLower(os.Getenv(utils.ENABLE_RANDOM_POD_DELETE)) == "true"
+}
 
-		// Delete all workers if worker group is suspended and skip reconcile
-		if worker.Suspend != nil && *worker.Suspend {
-			if _, err := r.deleteAllPods(ctx, common.RayClusterGroupPodsAssociationOptions(instance, worker.GroupName)); err != nil {
-				r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPodCollection), string(utils.DeleteAction),
-					"Failed deleting worker Pods for suspended group %s in RayCluster %s/%s, %v", worker.GroupName, instance.Namespace, instance.Name, err)
+func (r *RayClusterReconciler) reconcileSingleHostWorkerGroup(ctx context.Context, instance *rayv1.RayCluster, worker rayv1.WorkerGroupSpec, workerPods []corev1.Pod, suppressMultiHostLabels bool) error {
+	logger := ctrl.LoggerFrom(ctx)
+	if !r.rayClusterScaleExpectation.IsSatisfied(ctx, instance.Namespace, instance.Name, worker.GroupName) {
+		logger.Info("reconcilePods", "worker group", worker.GroupName, "Expectation", "NotSatisfiedGroupExpectations, reconcile the group later")
+		return nil
+	}
+	// workerReplicas will store the target number of pods for this worker group.
+	numExpectedWorkerPods := int(utils.GetWorkerGroupDesiredReplicas(worker))
+	logger.Info("reconcilePods", "desired workerReplicas (always adhering to minReplicas/maxReplica)", numExpectedWorkerPods, "worker group", worker.GroupName, "maxReplicas", worker.MaxReplicas, "minReplicas", worker.MinReplicas, "replicas", worker.Replicas)
+
+	// Delete unhealthy worker Pods.
+	deletedWorkers := make(map[string]struct{})
+	deleted := struct{}{}
+	numDeletedUnhealthyWorkerPods := 0
+	for _, workerPod := range workerPods {
+		shouldDelete, reason := r.shouldDeleteWorkerPod(ctx, workerPod, &worker)
+		logger.Info("reconcilePods", "worker Pod", workerPod.Name, "shouldDelete", shouldDelete, "reason", reason)
+		if shouldDelete {
+			numDeletedUnhealthyWorkerPods++
+			deletedWorkers[workerPod.Name] = deleted
+			if err := r.Delete(ctx, &workerPod); err != nil {
+				r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction),
+					"Failed deleting worker Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v, %v",
+					workerPod.Namespace, workerPod.Name, workerPod.Status.Phase, workerPod.Spec.RestartPolicy, getRayContainerStateTerminated(workerPod), err)
 				return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
 			}
+			r.rayClusterScaleExpectation.ExpectScalePod(workerPod.Namespace, instance.Name, worker.GroupName, workerPod.Name, expectations.Delete)
 			r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction),
-				"Deleted all pods for suspended worker group %s in RayCluster %s/%s", worker.GroupName, instance.Namespace, instance.Name)
-			continue
-		}
-
-		isRayMultiHostIndexing := worker.NumOfHosts > 1 && features.Enabled(features.RayMultiHostIndexing)
-		if isRayMultiHostIndexing {
-			if err := r.reconcileMultiHostWorkerGroup(ctx, instance, &worker, workerPods.Items); err != nil {
-				if !errstd.Is(err, utils.ErrFailedCreateWorkerPod) {
-					return err
-				}
-				errs = append(errs, err)
-			}
-			// Skip to the next worker as we've already handled multi-host reconciliation.
-			continue
-		}
-
-		// Delete unhealthy worker Pods.
-		deletedWorkers := make(map[string]struct{})
-		deleted := struct{}{}
-		numDeletedUnhealthyWorkerPods := 0
-		for _, workerPod := range workerPods.Items {
-			shouldDelete, reason := r.shouldDeleteWorkerPod(ctx, workerPod, &worker)
-			logger.Info("reconcilePods", "worker Pod", workerPod.Name, "shouldDelete", shouldDelete, "reason", reason)
-			if shouldDelete {
-				numDeletedUnhealthyWorkerPods++
-				deletedWorkers[workerPod.Name] = deleted
-				if err := r.Delete(ctx, &workerPod); err != nil {
-					r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction),
-						"Failed deleting worker Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v, %v",
-						workerPod.Namespace, workerPod.Name, workerPod.Status.Phase, workerPod.Spec.RestartPolicy, getRayContainerStateTerminated(workerPod), err)
-					return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
-				}
-				r.rayClusterScaleExpectation.ExpectScalePod(workerPod.Namespace, instance.Name, worker.GroupName, workerPod.Name, expectations.Delete)
-				r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction),
-					"Deleted worker Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v; reason: %s",
-					workerPod.Namespace, workerPod.Name, workerPod.Status.Phase, workerPod.Spec.RestartPolicy, getRayContainerStateTerminated(workerPod), reason)
-			}
-		}
-
-		// If we delete unhealthy Pods, we will not create new Pods in this reconciliation.
-		if numDeletedUnhealthyWorkerPods > 0 {
-			return fmt.Errorf("delete %d unhealthy worker Pods", numDeletedUnhealthyWorkerPods)
-		}
-
-		// Always remove the specified WorkersToDelete - regardless of the value of Replicas.
-		// Essentially WorkersToDelete has to be deleted to meet the expectations of the Autoscaler.
-		logger.Info("reconcilePods", "removing the pods in the scaleStrategy of", worker.GroupName)
-		for _, podsToDelete := range worker.ScaleStrategy.WorkersToDelete {
-			pod := corev1.Pod{}
-			pod.Name = podsToDelete
-			pod.Namespace = utils.GetNamespace(instance.ObjectMeta)
-			logger.Info("Deleting pod", "namespace", pod.Namespace, "name", pod.Name)
-			if err := r.Delete(ctx, &pod); err != nil {
-				if !errors.IsNotFound(err) {
-					logger.Info("reconcilePods", "Fail to delete Pod", pod.Name, "error", err)
-					r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction), "Failed deleting pod %s/%s, %v", pod.Namespace, pod.Name, err)
-					return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
-				}
-				logger.Info("reconcilePods", "The worker Pod has already been deleted", pod.Name)
-			} else {
-				r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, worker.GroupName, pod.Name, expectations.Delete)
-				deletedWorkers[pod.Name] = deleted
-				r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction), "Deleted pod %s/%s", pod.Namespace, pod.Name)
-			}
-		}
-
-		runningPods := corev1.PodList{}
-		for _, pod := range workerPods.Items {
-			if _, ok := deletedWorkers[pod.Name]; !ok {
-				runningPods.Items = append(runningPods.Items, pod)
-			}
-		}
-		// A replica can contain multiple hosts, so we need to calculate this based on the number of hosts per replica.
-		// If the user doesn't install the CRD with `NumOfHosts`, the zero value of `NumOfHosts`, which is 0, will be used.
-		// Hence, all workers will be deleted. Here, we set `NumOfHosts` to max(1, `NumOfHosts`) to avoid this situation.
-		if worker.NumOfHosts <= 0 {
-			worker.NumOfHosts = 1
-		}
-		diff := numExpectedWorkerPods - len(runningPods.Items)
-
-		logger.Info("reconcilePods", "workerReplicas", numExpectedWorkerPods, "NumOfHosts", worker.NumOfHosts, "runningPods", len(runningPods.Items), "diff", diff)
-
-		// Support replica indices for single-host, multi-slice environments.
-		validReplicaIndices := make(map[int]bool)
-		if features.Enabled(features.RayMultiHostIndexing) {
-			for _, pod := range runningPods.Items {
-				if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
-					if index, err := strconv.Atoi(indexStr); err == nil {
-						validReplicaIndices[index] = true
-					}
-				}
-			}
-			logger.Info("reconcilePods: found existing replica indices", "group", worker.GroupName, "indices", validReplicaIndices)
-		}
-		if diff > 0 {
-			// pods need to be added
-			logger.Info("reconcilePods", "Number workers to add", diff, "Worker group", worker.GroupName)
-			if utils.IsTLSEnabled(&instance.Spec) {
-				if err := r.checkMTLSSecretsReady(ctx, instance); err != nil {
-					logger.Info("mTLS secrets not ready, requeuing before worker pod creation", "error", err.Error())
-					return fmt.Errorf("mTLS secrets not ready: %w", err)
-				}
-			}
-			if features.Enabled(features.RayMultiHostIndexing) {
-				newReplicaIndex := 0
-				// create all workers of this group
-				for i := range diff {
-					// Find the next available replica index.
-					for validReplicaIndices[newReplicaIndex] {
-						newReplicaIndex++
-					}
-					validReplicaIndices[newReplicaIndex] = true
-					logger.Info("reconcilePods", "creating worker for group", worker.GroupName, "index", i, "total", diff, "replicaIndex", newReplicaIndex)
-					if err := r.createWorkerPodWithIndex(ctx, *instance, *worker.DeepCopy(), "", newReplicaIndex, 0); err != nil {
-						errs = append(errs, errstd.Join(utils.ErrFailedCreateWorkerPod, err))
-						break // move to the next group
-					}
-				}
-			} else {
-				// create all workers of this group
-				for i := range diff {
-					logger.Info("reconcilePods", "creating worker for group", worker.GroupName, "index", i, "total", diff)
-					if err := r.createWorkerPod(ctx, *instance, *worker.DeepCopy()); err != nil {
-						errs = append(errs, errstd.Join(utils.ErrFailedCreateWorkerPod, err))
-						break // move to the next group
-					}
-				}
-			}
-		} else if diff == 0 {
-			logger.Info("reconcilePods", "all workers already exist for group", worker.GroupName)
-			continue
-		} else {
-			// diff < 0 indicates the need to delete some Pods to match the desired number of replicas. However,
-			// randomly deleting Pods is certainly not ideal. So, if autoscaling is enabled for the cluster, we
-			// will disable random Pod deletion, making Autoscaler the sole decision-maker for Pod deletions.
-			enableInTreeAutoscaling := utils.IsAutoscalingEnabled(&instance.Spec)
-
-			// TODO (kevin85421): `enableRandomPodDelete` is a feature flag for KubeRay v0.6.0. If users want to use
-			// the old behavior, they can set the environment variable `ENABLE_RANDOM_POD_DELETE` to `true`. When the
-			// default behavior is stable enough, we can remove this feature flag.
-			enableRandomPodDelete := false
-			if enableInTreeAutoscaling {
-				if s := os.Getenv(utils.ENABLE_RANDOM_POD_DELETE); strings.ToLower(s) == "true" {
-					enableRandomPodDelete = true
-				}
-			}
-			// Case 1: If Autoscaler is disabled, we will always enable random Pod deletion no matter the value of the feature flag.
-			// Case 2: If Autoscaler is enabled, we will respect the value of the feature flag. If the feature flag environment variable
-			// is not set, we will disable random Pod deletion by default.
-			if !enableInTreeAutoscaling || enableRandomPodDelete {
-				// diff < 0 means that we need to delete some Pods to meet the desired number of replicas.
-				randomlyRemovedWorkers := -diff
-				logger.Info("reconcilePods", "Number workers to delete randomly", randomlyRemovedWorkers, "Worker group", worker.GroupName)
-				for i := range randomlyRemovedWorkers {
-					randomPodToDelete := runningPods.Items[i]
-					logger.Info("Randomly deleting Pod", "progress", fmt.Sprintf("%d / %d", i+1, randomlyRemovedWorkers), "with name", randomPodToDelete.Name)
-					if err := r.Delete(ctx, &randomPodToDelete); err != nil {
-						if !errors.IsNotFound(err) {
-							r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction), "Failed deleting Pod %s/%s, %v", randomPodToDelete.Namespace, randomPodToDelete.Name, err)
-							return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
-						}
-						logger.Info("reconcilePods", "The worker Pod has already been deleted", randomPodToDelete.Name)
-					}
-					r.rayClusterScaleExpectation.ExpectScalePod(randomPodToDelete.Namespace, instance.Name, worker.GroupName, randomPodToDelete.Name, expectations.Delete)
-					r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction), "Deleted Pod %s/%s", randomPodToDelete.Namespace, randomPodToDelete.Name)
-				}
-			} else {
-				logger.Info("Random Pod deletion is disabled for the cluster. The only decision-maker for Pod deletions is Autoscaler.")
-			}
+				"Deleted worker Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v; reason: %s",
+				workerPod.Namespace, workerPod.Name, workerPod.Status.Phase, workerPod.Spec.RestartPolicy, getRayContainerStateTerminated(workerPod), reason)
 		}
 	}
-	return errstd.Join(errs...)
-}
 
-// deletePods is a helper function to handle the deletion of a list of Pods, setting scale expectations
-// and recording events.
-func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.RayCluster, podsToDelete []corev1.Pod, groupName string, reason string) error {
-	for i := range podsToDelete {
-		pod := podsToDelete[i]
+	// If we delete unhealthy Pods, we will not create new Pods in this reconciliation.
+	if numDeletedUnhealthyWorkerPods > 0 {
+		return fmt.Errorf("delete %d unhealthy worker Pods", numDeletedUnhealthyWorkerPods)
+	}
+
+	// Always remove the specified WorkersToDelete - regardless of the value of Replicas.
+	// Essentially WorkersToDelete has to be deleted to meet the expectations of the Autoscaler.
+	logger.Info("reconcilePods", "removing the pods in the scaleStrategy of", worker.GroupName)
+	for _, podsToDelete := range worker.ScaleStrategy.WorkersToDelete {
+		pod := corev1.Pod{}
+		pod.Name = podsToDelete
+		pod.Namespace = utils.GetNamespace(instance.ObjectMeta)
+		logger.Info("Deleting pod", "namespace", pod.Namespace, "name", pod.Name)
 		if err := r.Delete(ctx, &pod); err != nil {
-			if errors.IsNotFound(err) {
-				continue
+			if !errors.IsNotFound(err) {
+				logger.Info("reconcilePods", "Fail to delete Pod", pod.Name, "error", err)
+				r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction), "Failed deleting pod %s/%s, %v", pod.Namespace, pod.Name, err)
+				return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
 			}
-			r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction),
-				"Failed deleting worker Pod %s/%s for group %s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v, %v",
-				pod.Namespace, pod.Name, groupName, pod.Status.Phase, pod.Spec.RestartPolicy, getRayContainerStateTerminated(pod), err)
-			return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
+			logger.Info("reconcilePods", "The worker Pod has already been deleted", pod.Name)
+		} else {
+			r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, worker.GroupName, pod.Name, expectations.Delete)
+			deletedWorkers[pod.Name] = deleted
+			r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction), "Deleted pod %s/%s", pod.Namespace, pod.Name)
 		}
-		r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, groupName, pod.Name, expectations.Delete)
-		r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction),
-			"Deleted worker Pod %s/%s for group %s: %s", pod.Namespace, pod.Name, groupName, reason)
 	}
-	return nil
-}
 
-// reconcileMultiHostWorkerGroup handles reconciliation and Pod deletion for worker groups with NumOfHosts > 1 when
-// the RayMultihostIndexing feature is enabled. This function is responsible for:
-// 1. Deleting incomplete or unhealthy multi-host groups atomically.
-// 2. Explicit deletes of entire multi-host groups for the autoscaler.
-// 3. Scale up/down of multi-host groups.
-func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context, instance *rayv1.RayCluster, worker *rayv1.WorkerGroupSpec, workerPods []corev1.Pod) error {
-	logger := ctrl.LoggerFrom(ctx)
-
-	// 1. Group existing pods by ray.io/worker-group-replica-index.
-	replicaMap := make(map[string][]corev1.Pod)
+	runningPods := corev1.PodList{}
 	for _, pod := range workerPods {
-		if replicaName, ok := pod.Labels[utils.RayWorkerReplicaNameKey]; ok {
-			replicaMap[replicaName] = append(replicaMap[replicaName], pod)
+		if _, ok := deletedWorkers[pod.Name]; !ok {
+			runningPods.Items = append(runningPods.Items, pod)
 		}
 	}
-
-	// 2. Clean up incomplete replica groups with deleted Pods caused by external deletion.
-	for replicaName, podList := range replicaMap {
-		if len(podList) < int(worker.NumOfHosts) {
-			logger.Info("Found incomplete multi-host replica group, deleting all remaining pods to maintain atomicity.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
-			if err := r.deletePods(ctx, instance, podList, worker.GroupName, "cleanup of incomplete multi-host group"); err != nil {
-				return err
-			}
-			// Requeue to avoid creating new Pods on this reconciliation.
-			return fmt.Errorf("cleaned up incomplete replica group %s, requeueing", replicaName)
-		}
+	// A replica can contain multiple hosts, so we need to calculate this based on the number of hosts per replica.
+	// If the user doesn't install the CRD with `NumOfHosts`, the zero value of `NumOfHosts`, which is 0, will be used.
+	// Hence, all workers will be deleted. Here, we set `NumOfHosts` to max(1, `NumOfHosts`) to avoid this situation.
+	if worker.NumOfHosts <= 0 {
+		worker.NumOfHosts = 1
 	}
+	diff := numExpectedWorkerPods - len(runningPods.Items)
 
-	// 3. Delete unhealthy replica groups.
-	deletedPods := make(map[string]struct{})
-	for _, pod := range workerPods {
-		if _, alreadyDeleted := deletedPods[pod.Name]; alreadyDeleted {
-			continue
-		}
-		shouldDelete, reason := r.shouldDeleteWorkerPod(ctx, pod, worker)
-		if shouldDelete {
-			replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-			podsToDelete, ok := replicaMap[replicaName]
-			if !ok {
-				continue
-			}
-			logger.Info("Deleting unhealthy replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
-			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
-				return err
-			}
-			// All Pods in the group have been deleted.
-			for _, p := range podsToDelete {
-				deletedPods[p.Name] = struct{}{}
-			}
-		}
+	logger.Info("reconcilePods", "workerReplicas", numExpectedWorkerPods, "NumOfHosts", worker.NumOfHosts, "runningPods", len(runningPods.Items), "diff", diff)
+
+	useMultiHostIndexing := !suppressMultiHostLabels && features.Enabled(features.RayMultiHostIndexing)
+	// Support replica indices for single-host, multi-slice environments.
+	var validReplicaIndices map[int]bool
+	if useMultiHostIndexing {
+		validReplicaIndices = collectSingleHostReplicaIndices(workerPods, worker.GroupName)
+		logger.Info("reconcilePods: found existing replica indices", "group", worker.GroupName, "indices", validReplicaIndices)
 	}
-
-	// 4. Handle explicit deletions from the autoscaler.
-	if len(worker.ScaleStrategy.WorkersToDelete) > 0 {
-		podsToDeleteFromStrategy := make(map[string]corev1.Pod)
-		for _, podName := range worker.ScaleStrategy.WorkersToDelete {
-			for _, pod := range workerPods {
-				if pod.Name == podName {
-					replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-					for _, p := range replicaMap[replicaName] {
-						podsToDeleteFromStrategy[p.Name] = p
-					}
-					break
-				}
-			}
-		}
-
-		if len(podsToDeleteFromStrategy) > 0 {
-			logger.Info("removing the pods in the scaleStrategy of", "group", worker.GroupName, "podsToDelete", len(podsToDeleteFromStrategy))
-			var podsToDel []corev1.Pod
-			for _, p := range podsToDeleteFromStrategy {
-				podsToDel = append(podsToDel, p)
-			}
-			if err := r.deletePods(ctx, instance, podsToDel, worker.GroupName, "autoscaler scale-down request"); err != nil {
-				return err
-			}
-			return fmt.Errorf("deleted %d worker Pods based on ScaleStrategy, requeueing", len(podsToDel))
-		}
-	}
-
-	// 5. Calculate Pod diff for scaling up or down by NumOfHosts.
-
-	validReplicaGroups := make(map[string]struct{})
-	for replicaName, podList := range replicaMap {
-		isHealthyAndComplete := true
-		for _, pod := range podList {
-			if _, isDeleted := deletedPods[pod.Name]; isDeleted {
-				isHealthyAndComplete = false
-				break
-			}
-		}
-		if isHealthyAndComplete {
-			validReplicaGroups[replicaName] = struct{}{}
-		}
-	}
-	numRunningReplicas := len(validReplicaGroups)
-	numExpectedWorkerPods := int(utils.GetWorkerGroupDesiredReplicas(*worker))
-
-	// Ensure that if numExpectedWorkerPods is not a multiple of NumOfHosts, we log an error.
-	if numExpectedWorkerPods%int(worker.NumOfHosts) != 0 {
-		return fmt.Errorf("desired worker pods (%d) is not a multiple of NumOfHosts (%d) for group %s",
-			numExpectedWorkerPods, worker.NumOfHosts, worker.GroupName)
-	}
-	numExpectedReplicas := numExpectedWorkerPods / int(worker.NumOfHosts)
-	replicasToCreate := numExpectedReplicas - numRunningReplicas
-
-	// Track full replica groups to determine next replica index to assign to.
-	validReplicaIndices := make(map[int]bool)
-	for replicaName := range validReplicaGroups {
-		if len(replicaMap[replicaName]) > 0 {
-			pod := replicaMap[replicaName][0]
-			if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
-				if index, err := strconv.Atoi(indexStr); err == nil {
-					validReplicaIndices[index] = true
-				}
-			}
-		}
-	}
-	logger.Info("Reconciling multi-host group", "group", worker.GroupName, "expectedReplicas", numExpectedReplicas, "runningReplicas", numRunningReplicas, "replicasToCreate", replicasToCreate, "inUseIndices", validReplicaIndices)
-	if replicasToCreate > 0 {
-		logger.Info("Scaling up multi-host group", "group", worker.GroupName, "replicasToCreate", replicasToCreate)
+	if diff > 0 {
+		// pods need to be added
+		logger.Info("reconcilePods", "Number workers to add", diff, "Worker group", worker.GroupName)
 		if utils.IsTLSEnabled(&instance.Spec) {
 			if err := r.checkMTLSSecretsReady(ctx, instance); err != nil {
-				logger.Info("mTLS secrets not ready, requeuing before multi-host worker pod creation", "error", err.Error())
+				logger.Info("mTLS secrets not ready, requeuing before worker pod creation", "error", err.Error())
 				return fmt.Errorf("mTLS secrets not ready: %w", err)
 			}
 		}
-		newReplicaIndex := 0 // Find the next available index starting from 0
-		for range replicasToCreate {
-			for validReplicaIndices[newReplicaIndex] {
-				newReplicaIndex++
+		if useMultiHostIndexing {
+			newReplicaIndex := 0
+			// create all workers of this group
+			for i := range diff {
+				// Find the next available replica index.
+				for validReplicaIndices[newReplicaIndex] {
+					newReplicaIndex++
+				}
+				validReplicaIndices[newReplicaIndex] = true
+				logger.Info("reconcilePods", "creating worker for group", worker.GroupName, "index", i, "total", diff, "replicaIndex", newReplicaIndex)
+				if err := r.createWorkerPodWithIndex(ctx, *instance, *worker.DeepCopy(), "", newReplicaIndex, 0); err != nil {
+					return errstd.Join(utils.ErrFailedCreateWorkerPod, err)
+				}
 			}
-			validReplicaIndices[newReplicaIndex] = true
-			replicaName := utils.GenerateRayWorkerReplicaGroupName(worker.GroupName)
-			logger.Info("Creating new replica group", "group", worker.GroupName, "replicaName", replicaName, "replicaIndex", newReplicaIndex)
-			for j := 0; j < int(worker.NumOfHosts); j++ {
-				if err := r.createWorkerPodWithIndex(ctx, *instance, *worker.DeepCopy(), replicaName, newReplicaIndex, j); err != nil {
+		} else {
+			var buildOpts []common.WorkerPodBuildOptions
+			if suppressMultiHostLabels {
+				buildOpts = append(buildOpts, common.WorkerPodBuildOptions{InjectMultiHostLabels: new(false)})
+			}
+			// create all workers of this group
+			for i := range diff {
+				logger.Info("reconcilePods", "creating worker for group", worker.GroupName, "index", i, "total", diff)
+				if err := r.createWorkerPod(ctx, *instance, *worker.DeepCopy(), buildOpts...); err != nil {
 					return errstd.Join(utils.ErrFailedCreateWorkerPod, err)
 				}
 			}
 		}
-	} else if replicasToCreate < 0 {
-		// Scale down NumOfHost workers per replica.
-		enableInTreeAutoscaling := utils.IsAutoscalingEnabled(&instance.Spec)
-		enableRandomPodDelete := false
-		if enableInTreeAutoscaling {
-			if s := os.Getenv(utils.ENABLE_RANDOM_POD_DELETE); strings.ToLower(s) == "true" {
-				enableRandomPodDelete = true
+	} else if diff == 0 {
+		logger.Info("reconcilePods", "all workers already exist for group", worker.GroupName)
+		return nil
+	} else {
+		// Case 1: If Autoscaler is disabled, we will always enable random Pod deletion no matter the value of the feature flag.
+		// Case 2: If Autoscaler is enabled, we will respect the value of the feature flag. If the feature flag environment variable
+		// is not set, we will disable random Pod deletion by default.
+		if isRandomPodDeleteEnabled(&instance.Spec) {
+			// diff < 0 means that we need to delete some Pods to meet the desired number of replicas.
+			randomlyRemovedWorkers := -diff
+			logger.Info("reconcilePods", "Number workers to delete randomly", randomlyRemovedWorkers, "Worker group", worker.GroupName)
+			if useMultiHostIndexing {
+				sortSingleHostPodsForScaleDown(runningPods.Items)
 			}
-		}
-		if !enableInTreeAutoscaling || enableRandomPodDelete {
-			replicasToRemove := -replicasToCreate
-			logger.Info("Scaling down multi-host group by randomly deleting replica groups", "group", worker.GroupName, "groupsToRemove", replicasToRemove)
-			replicasDeleted := 0
-			// Iterate over validReplicaGroups which contains the IDs of replica groups with NumOfHosts running Pods.
-			for replicaID := range validReplicaGroups {
-				if replicasDeleted >= replicasToRemove {
-					break
+			for i := range randomlyRemovedWorkers {
+				randomPodToDelete := runningPods.Items[i]
+				logger.Info("Randomly deleting Pod", "progress", fmt.Sprintf("%d / %d", i+1, randomlyRemovedWorkers), "with name", randomPodToDelete.Name)
+				if err := r.Delete(ctx, &randomPodToDelete); err != nil {
+					if !errors.IsNotFound(err) {
+						r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction), "Failed deleting Pod %s/%s, %v", randomPodToDelete.Namespace, randomPodToDelete.Name, err)
+						return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
+					}
+					logger.Info("reconcilePods", "The worker Pod has already been deleted", randomPodToDelete.Name)
 				}
-				podList := replicaMap[replicaID]
-				if err := r.deletePods(ctx, instance, podList, worker.GroupName, "scaling down"); err != nil {
-					return err
-				}
-				replicasDeleted++
+				r.rayClusterScaleExpectation.ExpectScalePod(randomPodToDelete.Namespace, instance.Name, worker.GroupName, randomPodToDelete.Name, expectations.Delete)
+				r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction), "Deleted Pod %s/%s", randomPodToDelete.Namespace, randomPodToDelete.Name)
 			}
 		} else {
-			logger.Info("Random replica group deletion is disabled for the cluster. The only decision-maker for Pod deletions is the Ray Autoscaler.")
+			logger.Info("Random Pod deletion is disabled for the cluster. The only decision-maker for Pod deletions is Autoscaler.")
 		}
 	}
-
 	return nil
+}
+
+// parseLegacyTPUWebhookReplicaIndex parses a legacy kuberay-tpu-webhook "replicaIndex" label
+// of the form "<groupName>-<index>" safely for hyphenated group names.
+func parseLegacyTPUWebhookReplicaIndex(labelVal, groupName string) (int, bool) {
+	if groupName == "" {
+		return 0, false
+	}
+	prefix := groupName + "-"
+	if !strings.HasPrefix(labelVal, prefix) {
+		return 0, false
+	}
+	suffix := strings.TrimPrefix(labelVal, prefix)
+	if suffix == "" || strings.HasPrefix(suffix, "+") {
+		return 0, false
+	}
+	index, err := strconv.Atoi(suffix)
+	if err != nil || index < 0 {
+		return 0, false
+	}
+	return index, true
+}
+
+// collectSingleHostReplicaIndices gathers all occupied replica indices across every Pod in the
+// worker group (including terminating and just-deleted Pods) from both ray.io/worker-group-replica-index
+// and legacy kuberay-tpu-webhook replicaIndex labels.
+func collectSingleHostReplicaIndices(workerPods []corev1.Pod, groupName string) map[int]bool {
+	validReplicaIndices := make(map[int]bool)
+	for _, pod := range workerPods {
+		if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
+			if index, err := strconv.Atoi(indexStr); err == nil && index >= 0 {
+				validReplicaIndices[index] = true
+			}
+		}
+		if legacyVal, ok := pod.Labels[utils.LegacyTPUWebhookReplicaIndexKey]; ok {
+			if index, ok := parseLegacyTPUWebhookReplicaIndex(legacyVal, groupName); ok {
+				validReplicaIndices[index] = true
+			}
+		}
+	}
+	return validReplicaIndices
+}
+
+// sortSingleHostPodsForScaleDown orders single-host worker Pods for static scale-down when
+// RayMultiHostIndexing is enabled:
+//  1. Already-terminating Pods (!DeletionTimestamp.IsZero()) first so scale-down counts/re-targets
+//     in-flight deletions before evicting healthy active Pods.
+//  2. Unlabeled or legacy-labeled Pods next (Pod.Name descending tie-breaker). Legacy
+//     kuberay-tpu-webhook "replicaIndex" Pods intentionally fall in this tier so live-upgraded
+//     clusters drain legacy Pods before newly ray.io/worker-group-replica-index-labeled Pods.
+//  3. Labeled active Pods in descending ray.io/worker-group-replica-index order (preserving index 0,
+//     Pod.Name descending tie-breaker).
+func sortSingleHostPodsForScaleDown(pods []corev1.Pod) {
+	parseIndex := func(pod corev1.Pod) (int, bool) {
+		if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
+			if index, err := strconv.Atoi(indexStr); err == nil && index >= 0 {
+				return index, true
+			}
+		}
+		return 0, false
+	}
+	slices.SortFunc(pods, func(a, b corev1.Pod) int {
+		termA := !a.DeletionTimestamp.IsZero()
+		termB := !b.DeletionTimestamp.IsZero()
+		if termA && !termB {
+			return -1
+		}
+		if !termA && termB {
+			return 1
+		}
+		idxA, okA := parseIndex(a)
+		idxB, okB := parseIndex(b)
+		if !okA && okB {
+			return -1
+		}
+		if okA && !okB {
+			return 1
+		}
+		if okA && okB && idxA != idxB {
+			return cmp.Compare(idxB, idxA)
+		}
+		return cmp.Compare(b.Name, a.Name)
+	})
 }
 
 func shouldSkipHeadPodRestart(instance *rayv1.RayCluster) bool {
@@ -1521,6 +1447,10 @@ func shouldSkipHeadPodRestart(instance *rayv1.RayCluster) bool {
 
 // shouldRecreatePodsForUpgrade checks if any pods need to be recreated based on RayClusterSpec changes
 func (r *RayClusterReconciler) shouldRecreatePodsForUpgrade(ctx context.Context, instance *rayv1.RayCluster) bool {
+	return r.shouldRecreatePodsForUpgradeWithHeadPods(ctx, instance, cachedHeadPods{})
+}
+
+func (r *RayClusterReconciler) shouldRecreatePodsForUpgradeWithHeadPods(ctx context.Context, instance *rayv1.RayCluster, cached cachedHeadPods) bool {
 	logger := ctrl.LoggerFrom(ctx)
 	if instance.Spec.UpgradeStrategy == nil || instance.Spec.UpgradeStrategy.Type == nil || *instance.Spec.UpgradeStrategy.Type != rayv1.RayClusterRecreate {
 		return false
@@ -1532,23 +1462,30 @@ func (r *RayClusterReconciler) shouldRecreatePodsForUpgrade(ctx context.Context,
 		return false
 	}
 
-	headPods := corev1.PodList{}
-	if err := r.List(ctx, &headPods, common.RayClusterHeadPodsAssociationOptions(instance).ToListOptions()...); err != nil {
-		logger.Error(err, "Failed to list head pods for upgrade check")
-		return false
+	var headPods []corev1.Pod
+	if cached.valid {
+		headPods = cached.pods
+	} else {
+		listedHeadPods := corev1.PodList{}
+		if err := r.List(ctx, &listedHeadPods, common.RayClusterHeadPodsAssociationOptions(instance).ToListOptions()...); err != nil {
+			logger.Error(err, "Failed to list head pods for upgrade check")
+			return false
+		}
+		headPods = listedHeadPods.Items
 	}
 
 	// If the KubeRay version has changed, skip recreation to avoid unnecessary pod recreation
-	if len(headPods.Items) > 0 {
-		headPod := headPods.Items[0]
+	if len(headPods) > 0 {
+		headPod := &headPods[0]
 		podVersion := headPod.Annotations[utils.KubeRayVersion]
 		// If the KubeRay version has changed, update the head pod to get the cluster hash and new KubeRay version
 		if podVersion != "" && podVersion != utils.KUBERAY_VERSION {
 			logger.Info("KubeRay version has changed, skipping pod recreation", "rayCluster", instance.Name)
-			headPod.Annotations[utils.UpgradeStrategyRecreateHashKey] = expectedClusterHash
-			headPod.Annotations[utils.KubeRayVersion] = utils.KUBERAY_VERSION
-			if err := r.Update(ctx, &headPod); err != nil {
-				logger.Error(err, "Failed to update head pod annotations after KUBERAY_VERSION change", "pod", headPod.Name)
+			updatedHeadPod := headPod.DeepCopy()
+			updatedHeadPod.Annotations[utils.UpgradeStrategyRecreateHashKey] = expectedClusterHash
+			updatedHeadPod.Annotations[utils.KubeRayVersion] = utils.KUBERAY_VERSION
+			if err := r.Update(ctx, updatedHeadPod); err != nil {
+				logger.Error(err, "Failed to update head pod annotations after KUBERAY_VERSION change", "pod", updatedHeadPod.Name)
 			}
 			return false
 		}
@@ -1786,11 +1723,11 @@ func (r *RayClusterReconciler) createHeadPod(ctx context.Context, instance rayv1
 	return nil
 }
 
-func (r *RayClusterReconciler) createWorkerPod(ctx context.Context, instance rayv1.RayCluster, worker rayv1.WorkerGroupSpec) error {
+func (r *RayClusterReconciler) createWorkerPod(ctx context.Context, instance rayv1.RayCluster, worker rayv1.WorkerGroupSpec, opts ...common.WorkerPodBuildOptions) error {
 	logger := ctrl.LoggerFrom(ctx)
 
 	// build the pod then create it
-	pod := r.buildWorkerPod(ctx, instance, worker, "", 0, 0)
+	pod := r.buildWorkerPod(ctx, instance, worker, "", 0, 0, opts...)
 	if r.options.BatchSchedulerManager != nil {
 		if scheduler, err := r.options.BatchSchedulerManager.GetScheduler(); err == nil {
 			scheduler.AddMetadataToChildResource(ctx, &instance, &pod, worker.GroupName)
@@ -1884,7 +1821,7 @@ func getCreatorCRDType(instance rayv1.RayCluster) utils.CRDType {
 }
 
 // Build worker instance pods.
-func (r *RayClusterReconciler) buildWorkerPod(ctx context.Context, instance rayv1.RayCluster, worker rayv1.WorkerGroupSpec, replicaGrpName string, replicaIndex int, hostIndex int) corev1.Pod {
+func (r *RayClusterReconciler) buildWorkerPod(ctx context.Context, instance rayv1.RayCluster, worker rayv1.WorkerGroupSpec, replicaGrpName string, replicaIndex int, hostIndex int, opts ...common.WorkerPodBuildOptions) corev1.Pod {
 	logger := ctrl.LoggerFrom(ctx)
 	podName := utils.PodName(fmt.Sprintf("%s-%s", instance.Name, worker.GroupName), rayv1.WorkerNode, true)
 	fqdnRayIP := utils.GenerateFQDNServiceName(ctx, instance, instance.Namespace) // Fully Qualified Domain Name
@@ -1892,7 +1829,7 @@ func (r *RayClusterReconciler) buildWorkerPod(ctx context.Context, instance rayv
 	// The Ray head port used by workers to connect to the cluster (GCS server port for Ray >= 1.11.0, Redis port for older Ray.)
 	headPort := common.GetHeadPort(instance.Spec.HeadGroupSpec.RayStartParams)
 	autoscalingEnabled := utils.IsAutoscalingEnabled(&instance.Spec)
-	podTemplateSpec := common.DefaultWorkerPodTemplate(ctx, instance, worker, podName, fqdnRayIP, headPort, replicaGrpName, replicaIndex, hostIndex)
+	podTemplateSpec := common.DefaultWorkerPodTemplate(ctx, instance, worker, podName, fqdnRayIP, headPort, replicaGrpName, replicaIndex, hostIndex, opts...)
 	common.SetDefaultCollectorImage(&instance, &podTemplateSpec, r.options.CollectorImage)
 	if len(r.options.WorkerSidecarContainers) > 0 {
 		podTemplateSpec.Spec.Containers = append(podTemplateSpec.Spec.Containers, r.options.WorkerSidecarContainers...)
@@ -2101,6 +2038,10 @@ func (r *RayClusterReconciler) SetupWithManager(mgr ctrl.Manager, reconcileConcu
 }
 
 func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *rayv1.RayCluster, reconcileErr error) (*rayv1.RayCluster, error) {
+	return r.calculateStatusWithPods(ctx, instance, reconcileErr, reconcilePodsResult{})
+}
+
+func (r *RayClusterReconciler) calculateStatusWithPods(ctx context.Context, instance *rayv1.RayCluster, reconcileErr error, podResult reconcilePodsResult) (*rayv1.RayCluster, error) {
 	// TODO: Replace this log and use reconcileErr to set the condition field.
 	logger := ctrl.LoggerFrom(ctx)
 	if reconcileErr != nil {
@@ -2109,6 +2050,11 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 
 	// Deep copy the instance, so we don't mutate the original object.
 	newInstance := instance.DeepCopy()
+
+	// Overwrite MultiHostReplicaStatuses only when reconcilePods produced an updated FSM snapshot.
+	if podResult.statusesUpdated {
+		newInstance.Status.MultiHostReplicaStatuses = normalizeMultiHostReplicaStatuses(podResult.nextStatuses)
+	}
 
 	statusConditionGateEnabled := features.Enabled(features.RayClusterStatusConditions)
 	if statusConditionGateEnabled {
@@ -2120,9 +2066,13 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 					Reason:  reason,
 					Message: reconcileErr.Error(),
 				})
+			} else if cond, hasMultiHostFailure := r.getMultiHostReplicaFailureCondition(newInstance); hasMultiHostFailure {
+				meta.SetStatusCondition(&newInstance.Status.Conditions, cond)
 			}
+		} else if cond, hasMultiHostFailure := r.getMultiHostReplicaFailureCondition(newInstance); hasMultiHostFailure {
+			meta.SetStatusCondition(&newInstance.Status.Conditions, cond)
 		} else {
-			// if reconcileErr == nil, we can safely remove the RayClusterReplicaFailure condition.
+			// if reconcileErr == nil and no active multi-host backoff/pruning failure exists, remove RayClusterReplicaFailure.
 			meta.RemoveStatusCondition(&newInstance.Status.Conditions, string(rayv1.RayClusterReplicaFailure))
 		}
 	}
@@ -2130,9 +2080,16 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 	// TODO (kevin85421): ObservedGeneration should be used to determine whether to update this CR or not.
 	newInstance.Status.ObservedGeneration = newInstance.ObjectMeta.Generation
 
-	runtimePods := corev1.PodList{}
-	if err := r.List(ctx, &runtimePods, common.RayClusterAllPodsAssociationOptions(newInstance).ToListOptions()...); err != nil {
-		return nil, err
+	var runtimePods corev1.PodList
+	var headPods []corev1.Pod
+	if podResult.allPods != nil {
+		runtimePods = *podResult.allPods
+		headPods = podResult.headPods
+	} else {
+		if err := r.List(ctx, &runtimePods, common.RayClusterAllPodsAssociationOptions(newInstance).ToListOptions()...); err != nil {
+			return nil, err
+		}
+		headPods, _ = partitionClusterPods(&runtimePods)
 	}
 
 	newInstance.Status.ReadyWorkerReplicas = utils.CalculateReadyReplicas(runtimePods)
@@ -2147,19 +2104,20 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 	newInstance.Status.DesiredGPU = sumGPUs(totalResources)
 	newInstance.Status.DesiredTPU = totalResources[corev1.ResourceName("google.com/tpu")]
 
-	if reconcileErr == nil && len(runtimePods.Items) == int(newInstance.Status.DesiredWorkerReplicas)+1 { // workers + 1 head
-		if utils.CheckAllPodsRunning(ctx, runtimePods) {
-			newInstance.Status.State = rayv1.Ready
-			newInstance.Status.Reason = ""
-		}
+	cachedHead := cachedHeadPods{pods: headPods, valid: true}
+	headPod, err := r.getHeadPodFromCacheOrList(ctx, newInstance, cachedHead)
+	if err != nil {
+		return nil, err
+	}
+
+	converged := isRayClusterConverged(ctx, newInstance, reconcileErr, headPod, runtimePods, podResult)
+	if converged {
+		newInstance.Status.State = rayv1.Ready
+		newInstance.Status.Reason = ""
 	}
 
 	// Check if the head node is running and ready by checking the head pod's status or if the cluster has been suspended.
 	if statusConditionGateEnabled {
-		headPod, err := common.GetRayClusterHeadPod(ctx, r, newInstance)
-		if err != nil {
-			return nil, err
-		}
 		// GetRayClusterHeadPod can return nil, nil when pod is not found, we handle it separately.
 		if headPod == nil {
 			meta.SetStatusCondition(&newInstance.Status.Conditions, metav1.Condition{
@@ -2177,7 +2135,12 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 		if !meta.IsStatusConditionTrue(newInstance.Status.Conditions, string(rayv1.RayClusterProvisioned)) && suspendStatus != rayv1.RayClusterSuspended {
 			// RayClusterProvisioned indicates whether all Ray Pods are ready when the RayCluster is first created.
 			// Note RayClusterProvisioned StatusCondition will not be updated after all Ray Pods are ready for the first time. Unless the cluster has been suspended.
-			if utils.CheckAllPodsRunning(ctx, runtimePods) {
+			// Preserve existing single-host / RayMultiHostIndexing=false behavior unless the cluster has active multi-host groups or tracked MultiHostReplicaStatuses.
+			provisionedReady := utils.CheckAllPodsRunning(ctx, runtimePods)
+			if usesMultiHostConvergence(newInstance) {
+				provisionedReady = converged
+			}
+			if provisionedReady {
 				meta.SetStatusCondition(&newInstance.Status.Conditions, metav1.Condition{
 					Type:    string(rayv1.RayClusterProvisioned),
 					Status:  metav1.ConditionTrue,
@@ -2196,7 +2159,7 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 
 		switch suspendStatus {
 		case rayv1.RayClusterSuspending:
-			if len(runtimePods.Items) == 0 {
+			if len(runtimePods.Items) == 0 && len(newInstance.Status.MultiHostReplicaStatuses) == 0 {
 				meta.SetStatusCondition(&newInstance.Status.Conditions, metav1.Condition{
 					Type:    string(rayv1.RayClusterProvisioned),
 					Status:  metav1.ConditionFalse,
@@ -2248,7 +2211,7 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 		}
 	}
 
-	if utils.IsRayClusterSuspendOrIdleSuspend(newInstance) && len(runtimePods.Items) == 0 {
+	if utils.IsRayClusterSuspendOrIdleSuspend(newInstance) && len(runtimePods.Items) == 0 && len(newInstance.Status.MultiHostReplicaStatuses) == 0 {
 		newInstance.Status.State = rayv1.Suspended
 	}
 
@@ -2256,7 +2219,7 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 		return nil, err
 	}
 
-	if err := r.updateHeadInfo(ctx, newInstance); err != nil {
+	if err := r.updateHeadInfo(ctx, newInstance, cachedHead); err != nil {
 		return nil, err
 	}
 
@@ -2274,6 +2237,10 @@ func (r *RayClusterReconciler) calculateStatus(ctx context.Context, instance *ra
 }
 
 func (r *RayClusterReconciler) getHeadServiceIPAndName(ctx context.Context, instance *rayv1.RayCluster) (string, string, error) {
+	return r.getHeadServiceIPAndNameWithHeadPods(ctx, instance, cachedHeadPods{})
+}
+
+func (r *RayClusterReconciler) getHeadServiceIPAndNameWithHeadPods(ctx context.Context, instance *rayv1.RayCluster, cached cachedHeadPods) (string, string, error) {
 	runtimeServices := corev1.ServiceList{}
 	if err := r.List(ctx, &runtimeServices, common.RayClusterHeadServiceListOptions(instance)...); err != nil {
 		return "", "", err
@@ -2286,7 +2253,7 @@ func (r *RayClusterReconciler) getHeadServiceIPAndName(ctx context.Context, inst
 		return "", "", fmt.Errorf("head service IP is empty. cluster name %s, filter labels %v", instance.Name, common.RayClusterHeadServiceListOptions(instance))
 	} else if runtimeServices.Items[0].Spec.ClusterIP == corev1.ClusterIPNone {
 		// We return Head Pod IP if the Head service is headless.
-		headPod, err := common.GetRayClusterHeadPod(ctx, r, instance)
+		headPod, err := r.getHeadPodFromCacheOrList(ctx, instance, cached)
 		if err != nil {
 			return "", "", err
 		}
@@ -2337,8 +2304,8 @@ func (r *RayClusterReconciler) updateEndpoints(ctx context.Context, instance *ra
 	return nil
 }
 
-func (r *RayClusterReconciler) updateHeadInfo(ctx context.Context, instance *rayv1.RayCluster) error {
-	headPod, err := common.GetRayClusterHeadPod(ctx, r, instance)
+func (r *RayClusterReconciler) updateHeadInfo(ctx context.Context, instance *rayv1.RayCluster, cached cachedHeadPods) error {
+	headPod, err := r.getHeadPodFromCacheOrList(ctx, instance, cached)
 	if err != nil {
 		return err
 	}
@@ -2350,7 +2317,7 @@ func (r *RayClusterReconciler) updateHeadInfo(ctx context.Context, instance *ray
 		instance.Status.Head.PodName = ""
 	}
 
-	ip, name, err := r.getHeadServiceIPAndName(ctx, instance)
+	ip, name, err := r.getHeadServiceIPAndNameWithHeadPods(ctx, instance, cached)
 	if err != nil {
 		return err
 	}
@@ -2509,15 +2476,48 @@ func (r *RayClusterReconciler) updateRayClusterStatus(ctx context.Context, origi
 	if !inconsistent {
 		return inconsistent, nil
 	}
+	mhiStatusChanged := !utils.EqualMultiHostReplicaStatuses(originalRayClusterInstance.Status.MultiHostReplicaStatuses, newInstance.Status.MultiHostReplicaStatuses)
+	hadMHIStatuses := len(newInstance.Status.MultiHostReplicaStatuses) > 0
+
 	logger.Info("updateRayClusterStatus", "name", originalRayClusterInstance.Name, "old status", originalRayClusterInstance.Status, "new status", newInstance.Status)
 	err := r.Status().Update(ctx, newInstance)
 	if err != nil {
 		logger.Info("Error updating status", "name", originalRayClusterInstance.Name, "error", err, "RayCluster", newInstance)
-	} else {
-		emitRayClusterMetrics(r.options.RayClusterMetricsManager, newInstance.Name, newInstance.Namespace, newInstance.UID, originalRayClusterInstance.Status, newInstance.Status, newInstance.CreationTimestamp.Time)
+		return inconsistent, err
 	}
 
-	return inconsistent, err
+	// Fail-closed CRD schema-pruning detection: if we attempted to persist MultiHostReplicaStatuses
+	// and the API server stripped it back to empty, never record a statusBarrierRV or proceed to Pass 2.
+	if hadMHIStatuses && len(newInstance.Status.MultiHostReplicaStatuses) == 0 {
+		r.setSchemaPruningDetected(newInstance, true)
+		msg := fmt.Sprintf("RayCluster %s/%s CRD pruned status.multiHostReplicaStatuses; upgrade the RayCluster CRD before using RayMultiHostIndexing", newInstance.Namespace, newInstance.Name)
+		logger.Error(errstd.New(msg), "Detected RayCluster CRD schema pruning for status.multiHostReplicaStatuses")
+		r.Recorder.Eventf(newInstance, nil, corev1.EventTypeWarning, string(utils.MultiHostStatusSchemaMissing), string(utils.UpdateAction), "%s", msg)
+		if features.Enabled(features.RayClusterStatusConditions) {
+			existing := meta.FindStatusCondition(newInstance.Status.Conditions, string(rayv1.RayClusterReplicaFailure))
+			if existing == nil || existing.Status != metav1.ConditionTrue || existing.Reason != string(utils.MultiHostStatusSchemaMissing) {
+				meta.SetStatusCondition(&newInstance.Status.Conditions, metav1.Condition{
+					Type:    string(rayv1.RayClusterReplicaFailure),
+					Status:  metav1.ConditionTrue,
+					Reason:  string(utils.MultiHostStatusSchemaMissing),
+					Message: "RayCluster CRD is missing status.multiHostReplicaStatuses; upgrade the RayCluster CRD before using RayMultiHostIndexing.",
+				})
+				if followUpErr := r.Status().Update(ctx, newInstance); followUpErr != nil {
+					logger.Info("Error updating RayClusterReplicaFailure condition after CRD schema pruning", "name", originalRayClusterInstance.Name, "error", followUpErr)
+				}
+			}
+		}
+		return inconsistent, errstd.New(msg)
+	}
+
+	if hadMHIStatuses && len(newInstance.Status.MultiHostReplicaStatuses) > 0 {
+		r.setSchemaPruningDetected(newInstance, false)
+	}
+	if mhiStatusChanged {
+		r.recordMultiHostStatusBarrier(newInstance)
+	}
+	emitRayClusterMetrics(r.options.RayClusterMetricsManager, newInstance.Name, newInstance.Namespace, newInstance.UID, originalRayClusterInstance.Status, newInstance.Status, newInstance.CreationTimestamp.Time)
+	return inconsistent, nil
 }
 
 func emitRayClusterMetrics(rayClusterMetricsManager *metrics.RayClusterMetricsManager, clusterName, namespace string, clusterUID types.UID, oldStatus, newStatus rayv1.RayClusterStatus, creationTimestamp time.Time) {

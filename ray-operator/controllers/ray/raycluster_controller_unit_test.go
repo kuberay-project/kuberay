@@ -857,25 +857,40 @@ func TestReconcile_Diff0_WorkersToDelete_OK(t *testing.T) {
 
 func TestReconcile_CreateFailureDoesNotBlockOtherWorkerGroups(t *testing.T) {
 	tests := []struct {
+		createErr         error
 		name              string
 		multiHostIndexing bool
 		groupANumOfHosts  int32
+		expectTier2Quota  bool
+		expectTier3RawErr bool
 	}{
 		{
 			name:              "single-host group with RayMultiHostIndexing enabled",
 			multiHostIndexing: true,
 			groupANumOfHosts:  1,
+			createErr:         errors.New("exceeded quota"),
 		},
 		{
 			name:              "single-host group with RayMultiHostIndexing disabled",
 			multiHostIndexing: false,
 			groupANumOfHosts:  1,
+			createErr:         errors.New("exceeded quota"),
 		},
 		{
-			// Group A is reconciled by reconcileMultiHostWorkerGroup.
-			name:              "multi-host group with RayMultiHostIndexing enabled",
+			// Group A uses two-pass multi-host FSM with Tier-2 hard quota rejection.
+			name:              "multi-host group with RayMultiHostIndexing enabled (Tier-2 quota)",
 			multiHostIndexing: true,
 			groupANumOfHosts:  2,
+			createErr:         k8serrors.NewForbidden(corev1.Resource("pods"), "worker", errors.New("exceeded quota")),
+			expectTier2Quota:  true,
+		},
+		{
+			// Group A uses two-pass multi-host FSM with Tier-3 transient rate-limit rejection.
+			name:              "multi-host group with RayMultiHostIndexing enabled (Tier-3 transient)",
+			multiHostIndexing: true,
+			groupANumOfHosts:  2,
+			createErr:         k8serrors.NewTooManyRequests("apiserver busy", 1),
+			expectTier3RawErr: true,
 		},
 	}
 
@@ -904,31 +919,63 @@ func TestReconcile_CreateFailureDoesNotBlockOtherWorkerGroups(t *testing.T) {
 			groupA.ScaleStrategy.WorkersToDelete = nil
 			testRayCluster.Spec.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{groupA, groupB}
 
-			// Initialize a fake client with testPods. The interceptor makes every Create() fail,
-			// simulating the namespace ResourceQuota rejecting Pod creation.
+			// Initialize a fake client with testPods and testServices. The interceptor makes every Create() fail.
+			runtimeObjects := append([]runtime.Object{}, testPods...)
+			runtimeObjects = append(runtimeObjects, testServices...)
 			fakeClient := clientFake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 				Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
-					return errors.New("exceeded quota")
+					return tc.createErr
 				},
-			}).WithRuntimeObjects(testPods...).Build()
+			}).WithRuntimeObjects(runtimeObjects...).Build()
 			ctx := context.Background()
 
 			// Initialize a new RayClusterReconciler.
 			testRayClusterReconciler := &RayClusterReconciler{
 				Client:                     fakeClient,
+				APIReader:                  fakeClient,
 				Recorder:                   &events.FakeRecorder{},
 				Scheme:                     scheme.Scheme,
 				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
 			}
 
-			err := testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
-			// The creation failure in group A should still be surfaced so that the ReplicaFailure condition is set.
-			require.ErrorIs(t, err, utils.ErrFailedCreateWorkerPod)
+			if tc.multiHostIndexing && tc.groupANumOfHosts > 1 {
+				// Pass 1: stages Provisioning entries for Group A without creating Pods, and deletes Group B's WorkersToDelete.
+				res1, err := testRayClusterReconciler.reconcilePodsWithResult(ctx, testRayCluster)
+				require.NoError(t, err)
+				assert.True(t, res1.statusesUpdated)
+				assert.Equal(t, chunkFastRequeueDelay, res1.requeueAfter)
+				require.Len(t, res1.nextStatuses, 2)
+				testRayCluster.Status.MultiHostReplicaStatuses = res1.nextStatuses
+
+				// Pass 2: attempts Phase B Pod creates for Group A and hits tc.createErr.
+				res2, err2 := testRayClusterReconciler.reconcilePodsWithResult(ctx, testRayCluster)
+				if tc.expectTier2Quota {
+					require.NoError(t, err2)
+					assert.Equal(t, chunkFastRequeueDelay, res2.requeueAfter)
+					calcInst, calcErr := testRayClusterReconciler.calculateStatusWithPods(ctx, testRayCluster, err2, res2)
+					require.NoError(t, calcErr)
+					cond := meta.FindStatusCondition(calcInst.Status.Conditions, string(rayv1.RayClusterReplicaFailure))
+					require.NotNil(t, cond)
+					assert.Equal(t, metav1.ConditionTrue, cond.Status)
+					assert.Equal(t, string(utils.QuotaExceeded), cond.Reason)
+				} else if tc.expectTier3RawErr {
+					require.Error(t, err2)
+					require.NotErrorIs(t, err2, utils.ErrFailedCreateWorkerPod)
+					assert.True(t, k8serrors.IsTooManyRequests(err2))
+					calcInst, calcErr := testRayClusterReconciler.calculateStatusWithPods(ctx, testRayCluster, err2, res2)
+					require.NoError(t, calcErr)
+					assert.Nil(t, meta.FindStatusCondition(calcInst.Status.Conditions, string(rayv1.RayClusterReplicaFailure)))
+				}
+			} else {
+				err := testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
+				// The creation failure in group A should still be surfaced so that the ReplicaFailure condition is set.
+				require.ErrorIs(t, err, utils.ErrFailedCreateWorkerPod)
+			}
 
 			// Group B's WorkersToDelete should be deleted despite group A's failure.
 			// workerSelector selects small-group, which is group B.
 			podList := corev1.PodList{}
-			err = fakeClient.List(ctx, &podList, &client.ListOptions{
+			err := fakeClient.List(ctx, &podList, &client.ListOptions{
 				LabelSelector: workerSelector,
 				Namespace:     namespaceStr,
 			})
@@ -3375,8 +3422,17 @@ func TestReconcile_NumOfHosts(t *testing.T) {
 				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
 			}
 
-			err = testRayClusterReconciler.reconcilePods(ctx, cluster)
-			require.NoError(t, err, "Fail to reconcile Pods")
+			if tc.numOfHosts > 1 && features.Enabled(features.RayMultiHostIndexing) {
+				// Pass 1 stages Provisioning in Status; Pass 2 creates the worker Pods.
+				res, err := testRayClusterReconciler.reconcilePodsWithResult(ctx, cluster)
+				require.NoError(t, err, "Fail to reconcile Pods (Pass 1)")
+				cluster.Status.MultiHostReplicaStatuses = res.nextStatuses
+				_, err = testRayClusterReconciler.reconcilePodsWithResult(ctx, cluster)
+				require.NoError(t, err, "Fail to reconcile Pods (Pass 2)")
+			} else {
+				err = testRayClusterReconciler.reconcilePods(ctx, cluster)
+				require.NoError(t, err, "Fail to reconcile Pods")
+			}
 
 			err = fakeClient.List(ctx, &podList, &client.ListOptions{
 				LabelSelector: workerSelector,
@@ -5400,4 +5456,955 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 
 	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
 	assert.False(t, fakeScheduler.cleanupCalled, "a running RayCluster must keep its reserved capacity")
+}
+
+func TestRayClusterReconcile_SinglePodListReuse(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = new(false)
+	cluster.Spec.UpgradeStrategy = &rayv1.RayClusterUpgradeStrategy{
+		Type: ptr.To(rayv1.RayClusterRecreate),
+	}
+	groupA := cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+	groupA.GroupName = "group-a"
+	groupA.Replicas = ptr.To[int32](2)
+	groupA.ScaleStrategy.WorkersToDelete = nil
+
+	groupB := cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+	groupB.GroupName = "group-b"
+	groupB.Replicas = ptr.To[int32](2)
+	groupB.ScaleStrategy.WorkersToDelete = nil
+
+	cluster.Spec.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{*groupA, *groupB}
+	setDefaults(cluster)
+
+	expectedHash, err := utils.GenerateHashWithoutReplicasAndWorkersToDelete(cluster.Spec)
+	require.NoError(t, err)
+
+	readyCondition := corev1.PodCondition{
+		Type:   corev1.PodReady,
+		Status: corev1.ConditionTrue,
+	}
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "head-pod",
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				utils.RayNodeLabelKey:      "yes",
+				utils.RayClusterLabelKey:   cluster.Name,
+				utils.RayNodeTypeLabelKey:  string(rayv1.HeadNode),
+				utils.RayNodeGroupLabelKey: utils.RayNodeHeadGroupLabelValue,
+			},
+			Annotations: map[string]string{
+				utils.UpgradeStrategyRecreateHashKey: expectedHash,
+				utils.KubeRayVersion:                 utils.KUBERAY_VERSION,
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.0.0.10",
+			Conditions: []corev1.PodCondition{readyCondition},
+		},
+	}
+
+	makeWorkerPod := func(name, groupName string, includeWorkerNodeType bool) *corev1.Pod {
+		podLabels := map[string]string{
+			utils.RayNodeLabelKey:      "yes",
+			utils.RayClusterLabelKey:   cluster.Name,
+			utils.RayNodeGroupLabelKey: groupName,
+		}
+		if includeWorkerNodeType {
+			podLabels[utils.RayNodeTypeLabelKey] = string(rayv1.WorkerNode)
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: cluster.Namespace,
+				Labels:    podLabels,
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-worker", Image: "rayproject/ray:latest"}},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{readyCondition},
+			},
+		}
+	}
+
+	// Build a headless Head Service (ClusterIPNone) so getHeadServiceIPAndName exercises its Head Pod lookup too.
+	headService, err := common.BuildServiceForHeadPod(context.Background(), *cluster, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, corev1.ClusterIPNone, headService.Spec.ClusterIP)
+
+	podListCalls := 0
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(
+			cluster,
+			headService,
+			headPod,
+			makeWorkerPod("worker-a-0", "group-a", true),
+			makeWorkerPod("worker-a-1", "group-a", false), // omits ray.io/node-type=worker
+			makeWorkerPod("worker-b-0", "group-b", true),
+			makeWorkerPod("worker-b-1", "group-b", false), // omits ray.io/node-type=worker
+		).
+		WithStatusSubresource(cluster).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok {
+					podListCalls++
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   events.NewFakeRecorder(100),
+		Scheme:                     newScheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	_, err = reconciler.rayClusterReconcile(context.Background(), cluster)
+	require.NoError(t, err)
+	assert.Equal(t, 1, podListCalls, "steady-state reconcile across 2 worker groups, Recreate check, status, and headless head service must issue exactly 1 Pod List call")
+
+	// Assert that reconcilePods recognized both worker pods per group (including those omitting
+	// ray.io/node-type=worker) without creating duplicates, while CalculateReadyReplicas /
+	// CalculateAvailableReplicas count only the 2 pods labeled ray.io/node-type=worker.
+	allPodsAfter := &corev1.PodList{}
+	require.NoError(t, fakeClient.List(context.Background(), allPodsAfter, client.InNamespace(cluster.Namespace)))
+	assert.Len(t, allPodsAfter.Items, 5, "no extra worker Pods should be created when workers omit ray.io/node-type=worker")
+
+	updated := &rayv1.RayCluster{}
+	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(cluster), updated))
+	assert.Equal(t, rayv1.Ready, updated.Status.State)
+	assert.Equal(t, int32(2), updated.Status.ReadyWorkerReplicas)
+	assert.Equal(t, int32(2), updated.Status.AvailableWorkerReplicas)
+	assert.Equal(t, int32(4), updated.Status.DesiredWorkerReplicas)
+	assert.Equal(t, "head-pod", updated.Status.Head.PodName)
+	assert.Equal(t, "10.0.0.10", updated.Status.Head.PodIP)
+	assert.Equal(t, "10.0.0.10", updated.Status.Head.ServiceIP)
+	assert.Equal(t, headService.Name, updated.Status.Head.ServiceName)
+	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, string(rayv1.HeadPodReady)))
+	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, string(rayv1.RayClusterProvisioned)))
+}
+
+func TestPartitionClusterPods_WithoutWorkerNodeTypeLabel(t *testing.T) {
+	allPods := &corev1.PodList{
+		Items: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "head-1",
+					Labels: map[string]string{
+						utils.RayNodeTypeLabelKey:  string(rayv1.HeadNode),
+						utils.RayNodeGroupLabelKey: "small-group",
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "redis-cleanup-1",
+					Labels: map[string]string{
+						utils.RayNodeTypeLabelKey:  string(rayv1.RedisCleanupNode),
+						utils.RayNodeGroupLabelKey: "small-group",
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "worker-with-type",
+					Labels: map[string]string{
+						utils.RayNodeTypeLabelKey:  string(rayv1.WorkerNode),
+						utils.RayNodeGroupLabelKey: "small-group",
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "worker-without-type",
+					Labels: map[string]string{
+						utils.RayNodeGroupLabelKey: "small-group",
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "worker-other-group",
+					Labels: map[string]string{
+						utils.RayNodeGroupLabelKey: "large-group",
+					},
+				},
+			},
+		},
+	}
+
+	headPods, workerPodsByGroup := partitionClusterPods(allPods)
+	require.Len(t, headPods, 1)
+	assert.Equal(t, "head-1", headPods[0].Name)
+
+	require.Len(t, workerPodsByGroup["small-group"], 2)
+	assert.ElementsMatch(t, []string{"worker-with-type", "worker-without-type"}, []string{
+		workerPodsByGroup["small-group"][0].Name,
+		workerPodsByGroup["small-group"][1].Name,
+	})
+	require.Len(t, workerPodsByGroup["large-group"], 1)
+	assert.Equal(t, "worker-other-group", workerPodsByGroup["large-group"][0].Name)
+}
+
+func TestCalculateStatus_MultipleHeadPodsReturnsError(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	cluster := testRayCluster.DeepCopy()
+	headService, err := common.BuildServiceForHeadPod(context.Background(), *cluster, nil, nil)
+	require.NoError(t, err)
+
+	makeHeadPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"},
+		}
+	}
+	head1 := makeHeadPod("head-1")
+	head2 := makeHeadPod("head-2")
+
+	t.Run("cached pods preserve multiple head pod error without extra List", func(t *testing.T) {
+		podListCalls := 0
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(headService).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok {
+						podListCalls++
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		reconciler := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: events.NewFakeRecorder(10),
+			Scheme:   newScheme,
+		}
+
+		allPods := &corev1.PodList{Items: []corev1.Pod{*head1, *head2}}
+		headPods, _ := partitionClusterPods(allPods)
+		_, err := reconciler.calculateStatusWithPods(context.Background(), cluster, nil, reconcilePodsResult{
+			allPods:  allPods,
+			headPods: headPods,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "found multiple heads")
+		assert.Equal(t, 0, podListCalls)
+
+		cachedHead := cachedHeadPods{pods: headPods, valid: true}
+		err = reconciler.updateHeadInfo(context.Background(), cluster.DeepCopy(), cachedHead)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "found multiple heads")
+
+		_, _, err = reconciler.getHeadServiceIPAndNameWithHeadPods(context.Background(), cluster, cachedHead)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "found multiple heads")
+		assert.Equal(t, 0, podListCalls)
+	})
+
+	t.Run("fallback path preserves multiple head pod error with single List", func(t *testing.T) {
+		podListCalls := 0
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(headService, head1, head2).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok {
+						podListCalls++
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		reconciler := &RayClusterReconciler{
+			Client:   fakeClient,
+			Recorder: events.NewFakeRecorder(10),
+			Scheme:   newScheme,
+		}
+
+		_, err := reconciler.calculateStatus(context.Background(), cluster, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "found multiple heads")
+		assert.Equal(t, 1, podListCalls)
+	})
+}
+
+func TestShouldRecreatePodsForUpgrade_DoesNotMutateCachedHeadPod(t *testing.T) {
+	setupTest(t)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.UpgradeStrategy = &rayv1.RayClusterUpgradeStrategy{
+		Type: ptr.To(rayv1.RayClusterRecreate),
+	}
+	expectedHash, err := utils.GenerateHashWithoutReplicasAndWorkersToDelete(cluster.Spec)
+	require.NoError(t, err)
+
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "head-pod",
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  cluster.Name,
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+			Annotations: map[string]string{
+				utils.UpgradeStrategyRecreateHashKey: "old-hash",
+				utils.KubeRayVersion:                 "v1.0.0",
+			},
+		},
+	}
+
+	podListCalls := 0
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(headPod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok {
+					podListCalls++
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+
+	reconciler := &RayClusterReconciler{
+		Client:   fakeClient,
+		Recorder: events.NewFakeRecorder(10),
+		Scheme:   newScheme,
+	}
+
+	allPods := &corev1.PodList{Items: []corev1.Pod{*headPod.DeepCopy()}}
+	headPods, _ := partitionClusterPods(allPods)
+
+	shouldRecreate := reconciler.shouldRecreatePodsForUpgradeWithHeadPods(context.Background(), cluster, cachedHeadPods{pods: headPods, valid: true})
+	assert.False(t, shouldRecreate)
+	assert.Equal(t, 0, podListCalls)
+
+	// Cached slices must not be mutated in place.
+	assert.Equal(t, "v1.0.0", headPods[0].Annotations[utils.KubeRayVersion])
+	assert.Equal(t, "old-hash", headPods[0].Annotations[utils.UpgradeStrategyRecreateHashKey])
+	assert.Equal(t, "v1.0.0", allPods.Items[0].Annotations[utils.KubeRayVersion])
+	assert.Equal(t, "old-hash", allPods.Items[0].Annotations[utils.UpgradeStrategyRecreateHashKey])
+
+	// Live API object must have been updated.
+	updatedHead := &corev1.Pod{}
+	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(headPod), updatedHead))
+	assert.Equal(t, utils.KUBERAY_VERSION, updatedHead.Annotations[utils.KubeRayVersion])
+	assert.Equal(t, expectedHash, updatedHead.Annotations[utils.UpgradeStrategyRecreateHashKey])
+}
+
+func TestReconcilePodsWithResult_CacheInvalidation(t *testing.T) {
+	setupTest(t)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	t.Run("invalidates cache after createHeadPod", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](0)
+		cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+		headService, err := common.BuildServiceForHeadPod(context.Background(), *cluster, nil, nil)
+		require.NoError(t, err)
+		headService.Spec.ClusterIP = "10.0.0.5"
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster, headService).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		res, err := reconciler.reconcilePodsWithResult(context.Background(), cluster)
+		require.NoError(t, err)
+		assert.Nil(t, res.allPods, "allPods must be invalidated after createHeadPod")
+		assert.Nil(t, res.headPods)
+
+		newInstance, err := reconciler.calculateStatusWithPods(context.Background(), cluster, nil, res)
+		require.NoError(t, err)
+		assert.NotEmpty(t, newInstance.Status.Head.PodName, "calculateStatus fallback must observe newly created Head Pod")
+	})
+
+	t.Run("invalidates cache after deleting unhealthy head pod", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		failedHead := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "failed-head",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed},
+		}
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster, failedHead).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		res, err := reconciler.reconcilePodsWithResult(context.Background(), cluster)
+		require.Error(t, err)
+		assert.Nil(t, res.allPods, "allPods must be invalidated after deleting Head Pod")
+		assert.Nil(t, res.headPods)
+	})
+
+	t.Run("invalidates cache after Recreate deleteAllPods", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.UpgradeStrategy = &rayv1.RayClusterUpgradeStrategy{
+			Type: ptr.To(rayv1.RayClusterRecreate),
+		}
+		staleHead := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "stale-head",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				Annotations: map[string]string{
+					utils.UpgradeStrategyRecreateHashKey: "mismatched-hash",
+					utils.KubeRayVersion:                 utils.KUBERAY_VERSION,
+				},
+			},
+		}
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster, staleHead).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		res, err := reconciler.reconcilePodsWithResult(context.Background(), cluster)
+		require.NoError(t, err)
+		assert.Nil(t, res.allPods, "allPods must be invalidated after cluster-wide deleteAllPods")
+		assert.Nil(t, res.headPods)
+	})
+}
+
+func TestSingleHostMultiHostIndexing_LegacyReplicaIndexHyphenatedGroupParsing(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	t.Run("parseLegacyTPUWebhookReplicaIndex handles hyphenated groups safely", func(t *testing.T) {
+		groupName := "tpu-v6e-group-2"
+		cases := []struct {
+			val     string
+			wantIdx int
+			wantOK  bool
+		}{
+			{val: "tpu-v6e-group-2-0", wantIdx: 0, wantOK: true},
+			{val: "tpu-v6e-group-2-12", wantIdx: 12, wantOK: true},
+			{val: "tpu-v6e-group-20-3", wantIdx: 0, wantOK: false},
+			{val: "other-group-1", wantIdx: 0, wantOK: false},
+			{val: "tpu-v6e-group-2-abc", wantIdx: 0, wantOK: false},
+			{val: "tpu-v6e-group-2--1", wantIdx: 0, wantOK: false},
+			{val: "tpu-v6e-group-2-+1", wantIdx: 0, wantOK: false},
+			{val: "", wantIdx: 0, wantOK: false},
+		}
+		for _, tc := range cases {
+			gotIdx, gotOK := parseLegacyTPUWebhookReplicaIndex(tc.val, groupName)
+			assert.Equal(t, tc.wantOK, gotOK, "val=%q", tc.val)
+			assert.Equal(t, tc.wantIdx, gotIdx, "val=%q", tc.val)
+		}
+
+		// Empty groupName must never match "-1".
+		gotIdx, gotOK := parseLegacyTPUWebhookReplicaIndex("-1", "")
+		assert.False(t, gotOK)
+		assert.Equal(t, 0, gotIdx)
+	})
+
+	t.Run("reconcilePods reserves legacy hyphenated replicaIndex labels during scale-up", func(t *testing.T) {
+		newScheme := runtime.NewScheme()
+		require.NoError(t, rayv1.AddToScheme(newScheme))
+		require.NoError(t, corev1.AddToScheme(newScheme))
+
+		groupName := "tpu-v6e-group-2"
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.EnableInTreeAutoscaling = new(false)
+		cluster.Spec.WorkerGroupSpecs[0].GroupName = groupName
+		cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 1
+		cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](4)
+		cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "head-pod",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		legacyPod0 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "legacy-worker-0",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:              cluster.Name,
+					utils.RayNodeTypeLabelKey:             string(rayv1.WorkerNode),
+					utils.RayNodeGroupLabelKey:            groupName,
+					utils.LegacyTPUWebhookReplicaIndexKey: groupName + "-0",
+				},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-worker", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		legacyPod2 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "legacy-worker-2",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:              cluster.Name,
+					utils.RayNodeTypeLabelKey:             string(rayv1.WorkerNode),
+					utils.RayNodeGroupLabelKey:            groupName,
+					utils.LegacyTPUWebhookReplicaIndexKey: groupName + "-2",
+				},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-worker", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster, headPod, legacyPod0, legacyPod2).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
+
+		podList := &corev1.PodList{}
+		require.NoError(t, fakeClient.List(context.Background(), podList, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+		require.Len(t, podList.Items, 4)
+
+		var createdIndices []string
+		for _, p := range podList.Items {
+			if p.Name == legacyPod0.Name || p.Name == legacyPod2.Name {
+				continue
+			}
+			createdIndices = append(createdIndices, p.Labels[utils.RayWorkerReplicaIndexKey])
+		}
+		assert.ElementsMatch(t, []string{"1", "3"}, createdIndices, "new worker Pods must skip indices 0 and 2 reserved by legacy replicaIndex labels")
+	})
+}
+
+func TestSingleHostMultiHostIndexing_TerminatingAndDeletedPodsReserveIndices(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	groupName := "single-host-group"
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = new(true)
+	cluster.Spec.WorkerGroupSpecs[0].GroupName = groupName
+	cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 1
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](2)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{"worker-deleted-idx-1"}
+
+	now := metav1.Now()
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "head-pod",
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  cluster.Name,
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	terminatingPod0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "worker-terminating-idx-0",
+			Namespace:         cluster.Namespace,
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"example.com/hold-for-test"},
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:       cluster.Name,
+				utils.RayNodeTypeLabelKey:      string(rayv1.WorkerNode),
+				utils.RayNodeGroupLabelKey:     groupName,
+				utils.RayWorkerReplicaIndexKey: "0",
+			},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-worker", Image: "rayproject/ray:latest"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	deletedViaStrategyPod1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "worker-deleted-idx-1",
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:       cluster.Name,
+				utils.RayNodeTypeLabelKey:      string(rayv1.WorkerNode),
+				utils.RayNodeGroupLabelKey:     groupName,
+				utils.RayWorkerReplicaIndexKey: "1",
+			},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-worker", Image: "rayproject/ray:latest"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(cluster, headPod, terminatingPod0, deletedViaStrategyPod1).
+		Build()
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   events.NewFakeRecorder(10),
+		Scheme:                     newScheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	// deletedViaStrategyPod1 is deleted in this reconcile, leaving 1 running Pod (terminatingPod0),
+	// so diff = 2 - 1 = 1 creates one replacement Pod. Both index 0 (terminating) and index 1
+	// (deletedWorkers) must remain reserved, so the replacement Pod gets index 2.
+	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
+
+	podList := &corev1.PodList{}
+	require.NoError(t, fakeClient.List(context.Background(), podList, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+	require.Len(t, podList.Items, 2)
+
+	var createdIndices []string
+	for _, p := range podList.Items {
+		if p.Name == terminatingPod0.Name {
+			continue
+		}
+		createdIndices = append(createdIndices, p.Labels[utils.RayWorkerReplicaIndexKey])
+	}
+	assert.Equal(t, []string{"2"}, createdIndices, "replacement Pod must not reuse indices from terminating or deletedWorkers Pods")
+}
+
+func TestSingleHostMultiHostIndexing_StaticScaleDownEvictsUnlabeledFirstThenDescending(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	groupName := "single-host-group"
+	makeWorker := func(name string, replicaIndex string) *corev1.Pod {
+		podLabels := map[string]string{
+			utils.RayClusterLabelKey:   instanceName,
+			utils.RayNodeTypeLabelKey:  string(rayv1.WorkerNode),
+			utils.RayNodeGroupLabelKey: groupName,
+		}
+		if replicaIndex != "" {
+			podLabels[utils.RayWorkerReplicaIndexKey] = replicaIndex
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespaceStr,
+				Labels:    podLabels,
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-worker", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+
+	tests := []struct {
+		name              string
+		desiredReplicas   int32
+		expectedRemaining []string
+	}{
+		{
+			name:              "evict highest-named unlabeled pod first",
+			desiredReplicas:   4,
+			expectedRemaining: []string{"worker-unlabeled-a", "worker-idx-0", "worker-idx-1", "worker-idx-2"},
+		},
+		{
+			name:              "evict all unlabeled pods then highest replicaIndex",
+			desiredReplicas:   2,
+			expectedRemaining: []string{"worker-idx-0", "worker-idx-1"},
+		},
+		{
+			name:              "evict down to replicaIndex 0 only",
+			desiredReplicas:   1,
+			expectedRemaining: []string{"worker-idx-0"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.EnableInTreeAutoscaling = new(false)
+			cluster.Spec.WorkerGroupSpecs[0].GroupName = groupName
+			cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 1
+			cluster.Spec.WorkerGroupSpecs[0].Replicas = new(tc.desiredReplicas)
+			cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+			headPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "head-pod",
+					Namespace: cluster.Namespace,
+					Labels: map[string]string{
+						utils.RayClusterLabelKey:  cluster.Name,
+						utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+					},
+				},
+				Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+
+			fakeClient := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithObjects(
+					cluster,
+					headPod,
+					makeWorker("worker-idx-0", "0"),
+					makeWorker("worker-idx-2", "2"),
+					makeWorker("worker-unlabeled-a", ""),
+					makeWorker("worker-idx-1", "1"),
+					makeWorker("worker-unlabeled-z", ""),
+				).
+				Build()
+			reconciler := &RayClusterReconciler{
+				Client:                     fakeClient,
+				Recorder:                   events.NewFakeRecorder(10),
+				Scheme:                     newScheme,
+				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+			}
+
+			require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
+
+			podList := &corev1.PodList{}
+			require.NoError(t, fakeClient.List(context.Background(), podList, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+			var remaining []string
+			for _, p := range podList.Items {
+				remaining = append(remaining, p.Name)
+			}
+			assert.ElementsMatch(t, tc.expectedRemaining, remaining)
+		})
+	}
+
+	t.Run("terminating Pods are prioritized before evicting healthy active Pods", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.EnableInTreeAutoscaling = new(false)
+		cluster.Spec.WorkerGroupSpecs[0].GroupName = groupName
+		cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 1
+		cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](2)
+		cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "head-pod",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		now := metav1.Now()
+		terminatingPod0 := makeWorker("worker-idx-0", "0")
+		terminatingPod0.DeletionTimestamp = &now
+		terminatingPod0.Finalizers = []string{"example.com/hold-for-test"}
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(
+				cluster,
+				headPod,
+				terminatingPod0,
+				makeWorker("worker-idx-1", "1"),
+				makeWorker("worker-idx-2", "2"),
+			).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		// diff = 2 - 3 = -1: scale-down must target already-terminating worker-idx-0
+		// rather than evicting healthy worker-idx-2.
+		require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
+
+		podList := &corev1.PodList{}
+		require.NoError(t, fakeClient.List(context.Background(), podList, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+		var remaining []string
+		for _, p := range podList.Items {
+			remaining = append(remaining, p.Name)
+		}
+		assert.Contains(t, remaining, "worker-idx-1")
+		assert.Contains(t, remaining, "worker-idx-2")
+	})
+
+	t.Run("negative and non-numeric replicaIndex values are skipped in reservation and treated as unlabeled on scale-down", func(t *testing.T) {
+		pods := []corev1.Pod{
+			*makeWorker("worker-neg", "-1"),
+			*makeWorker("worker-nan", "not-a-number"),
+			*makeWorker("worker-idx-0", "0"),
+			*makeWorker("worker-idx-2", "2"),
+		}
+		indices := collectSingleHostReplicaIndices(pods, groupName)
+		assert.Equal(t, map[int]bool{0: true, 2: true}, indices)
+
+		sortSingleHostPodsForScaleDown(pods)
+		assert.Equal(t, []string{"worker-neg", "worker-nan", "worker-idx-2", "worker-idx-0"}, []string{
+			pods[0].Name, pods[1].Name, pods[2].Name, pods[3].Name,
+		})
+	})
+
+	t.Run("EnableInTreeAutoscaling=true skips static scale-down sorting and deletion", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.EnableInTreeAutoscaling = new(true)
+		cluster.Spec.WorkerGroupSpecs[0].GroupName = groupName
+		cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 1
+		cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](1)
+		cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "head-pod",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(
+				cluster,
+				headPod,
+				makeWorker("worker-idx-0", "0"),
+				makeWorker("worker-idx-1", "1"),
+				makeWorker("worker-unlabeled", ""),
+			).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
+
+		podList := &corev1.PodList{}
+		require.NoError(t, fakeClient.List(context.Background(), podList, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+		assert.Len(t, podList.Items, 3, "autoscaling cluster must not statically delete excess Pods")
+	})
+
+	t.Run("RayMultiHostIndexing=false preserves legacy behavior without index reservation", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, false)
+
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.EnableInTreeAutoscaling = new(false)
+		cluster.Spec.WorkerGroupSpecs[0].GroupName = groupName
+		cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 1
+		cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](2)
+		cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "head-pod",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:  cluster.Name,
+					utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:latest"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		existing := makeWorker("worker-existing", "0")
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(cluster, headPod, existing).
+			Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   events.NewFakeRecorder(10),
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+
+		require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
+
+		podList := &corev1.PodList{}
+		require.NoError(t, fakeClient.List(context.Background(), podList, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+		require.Len(t, podList.Items, 2)
+		for _, p := range podList.Items {
+			if p.Name == existing.Name {
+				continue
+			}
+			assert.NotContains(t, p.Labels, utils.RayWorkerReplicaIndexKey, "new Pod must not receive replicaIndex label when RayMultiHostIndexing=false")
+		}
+	})
 }

@@ -3502,3 +3502,62 @@ func TestBuildPod_GeneratedRayStartCmdIsArgsSubstring(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(container.Args[0], generated.Value), "args: %q", container.Args[0])
 	}
 }
+
+func TestDefaultWorkerPodTemplateWithBuildOptions(t *testing.T) {
+	ctx := context.Background()
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	cluster := instance.DeepCopy()
+	fqdnRayIP := utils.GenerateFQDNServiceName(ctx, *cluster, cluster.Namespace)
+
+	t.Run("DeterministicPodName sets ObjectMeta.Name and clears GenerateName after template name reset", func(t *testing.T) {
+		worker := cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+		worker.Template.ObjectMeta.Name = "user-provided-name"
+		worker.NumOfHosts = 4
+		replicaName := utils.GenerateRayWorkerReplicaGroupName(worker.GroupName)
+		detName := utils.DeterministicWorkerPodName(cluster.Name, replicaName, 3)
+
+		podTemplate := DefaultWorkerPodTemplate(ctx, *cluster, *worker, "ignored-generate-prefix-", fqdnRayIP, "6379", replicaName, 1, 3, WorkerPodBuildOptions{
+			DeterministicPodName: detName,
+		})
+		assert.Equal(t, detName, podTemplate.ObjectMeta.Name)
+		assert.Empty(t, podTemplate.ObjectMeta.GenerateName)
+		assert.Equal(t, "1", podTemplate.Labels[utils.RayWorkerReplicaIndexKey])
+		assert.Equal(t, replicaName, podTemplate.Labels[utils.RayWorkerReplicaNameKey])
+		assert.Equal(t, "3", podTemplate.Labels[utils.RayHostIndexKey])
+
+		pod := BuildPod(ctx, podTemplate, rayv1.WorkerNode, worker.RayStartParams, "6379", false, utils.GetCRDType(""), fqdnRayIP, nil, "")
+		assert.Equal(t, detName, pod.Name)
+		assert.Empty(t, pod.GenerateName)
+	})
+
+	t.Run("InjectMultiHostLabels=false skips multi-host labels for multi-host and single-host groups", func(t *testing.T) {
+		for _, numOfHosts := range []int32{1, 4} {
+			worker := cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+			worker.NumOfHosts = numOfHosts
+			replicaName := utils.GenerateRayWorkerReplicaGroupName(worker.GroupName)
+
+			podTemplate := DefaultWorkerPodTemplate(ctx, *cluster, *worker, "raycluster-sample-small-group-worker-", fqdnRayIP, "6379", replicaName, 0, 2, WorkerPodBuildOptions{
+				InjectMultiHostLabels: new(false),
+			})
+			assert.Empty(t, podTemplate.ObjectMeta.Name)
+			assert.Equal(t, "raycluster-sample-small-group-worker-", podTemplate.ObjectMeta.GenerateName)
+			assert.NotContains(t, podTemplate.Labels, utils.RayWorkerReplicaIndexKey)
+			assert.NotContains(t, podTemplate.Labels, utils.RayWorkerReplicaNameKey)
+			assert.NotContains(t, podTemplate.Labels, utils.RayHostIndexKey)
+		}
+	})
+
+	t.Run("InjectMultiHostLabels=true injects multi-host labels", func(t *testing.T) {
+		worker := cluster.Spec.WorkerGroupSpecs[0].DeepCopy()
+		worker.NumOfHosts = 4
+		replicaName := utils.GenerateRayWorkerReplicaGroupName(worker.GroupName)
+
+		podTemplate := DefaultWorkerPodTemplate(ctx, *cluster, *worker, "raycluster-sample-small-group-worker-", fqdnRayIP, "6379", replicaName, 2, 1, WorkerPodBuildOptions{
+			InjectMultiHostLabels: new(true),
+		})
+		assert.Equal(t, "2", podTemplate.Labels[utils.RayWorkerReplicaIndexKey])
+		assert.Equal(t, replicaName, podTemplate.Labels[utils.RayWorkerReplicaNameKey])
+		assert.Equal(t, "1", podTemplate.Labels[utils.RayHostIndexKey])
+	})
+}

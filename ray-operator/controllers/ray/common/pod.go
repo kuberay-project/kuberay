@@ -632,8 +632,29 @@ func getEnableProbesInjection() bool {
 	return true
 }
 
+// WorkerPodBuildOptions configures optional worker Pod naming and multi-host label injection.
+// Callers are expected to pass at most one options struct; if multiple are supplied, later
+// non-zero fields override earlier ones.
+type WorkerPodBuildOptions struct {
+	// InjectMultiHostLabels controls whether RayMultiHostIndexing labels are injected when the
+	// RayMultiHostIndexing feature gate is enabled. Nil defaults to true.
+	InjectMultiHostLabels *bool
+	// DeterministicPodName sets a fixed ObjectMeta.Name and clears ObjectMeta.GenerateName.
+	DeterministicPodName string
+}
+
 // DefaultWorkerPodTemplate sets the config values
-func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, workerSpec rayv1.WorkerGroupSpec, podName string, fqdnRayIP string, headPort string, replicaGrpName string, replicaIndex int, numHostIndex int) corev1.PodTemplateSpec {
+func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, workerSpec rayv1.WorkerGroupSpec, podName string, fqdnRayIP string, headPort string, replicaGrpName string, replicaIndex int, numHostIndex int, opts ...WorkerPodBuildOptions) corev1.PodTemplateSpec {
+	var buildOpts WorkerPodBuildOptions
+	for _, opt := range opts {
+		if opt.InjectMultiHostLabels != nil {
+			buildOpts.InjectMultiHostLabels = opt.InjectMultiHostLabels
+		}
+		if opt.DeterministicPodName != "" {
+			buildOpts.DeterministicPodName = opt.DeterministicPodName
+		}
+	}
+
 	podTemplate := workerSpec.Template
 	podTemplate.GenerateName = podName
 	// Pods created by RayCluster should be restricted to the namespace of the RayCluster.
@@ -697,9 +718,14 @@ func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, wo
 		}
 		podTemplate.Spec.InitContainers = append(podTemplate.Spec.InitContainers, initContainer)
 	}
-	// If the replica of workers is more than 1, `ObjectMeta.Name` may cause name conflict errors.
-	// Hence, we set `ObjectMeta.Name` to an empty string, and use GenerateName to prevent name conflicts.
+	// If the replica of workers is more than 1, a template-provided `ObjectMeta.Name` may cause name conflict errors.
+	// Clear `ObjectMeta.Name` by default so GenerateName prevents conflicts, unless callers explicitly provide a
+	// unique `DeterministicPodName` via WorkerPodBuildOptions.
 	podTemplate.ObjectMeta.Name = ""
+	if buildOpts.DeterministicPodName != "" {
+		podTemplate.ObjectMeta.Name = buildOpts.DeterministicPodName
+		podTemplate.ObjectMeta.GenerateName = ""
+	}
 
 	// Update rayStartParams with top-level Resources for worker group.
 	updateRayStartParamsResources(ctx, workerSpec.RayStartParams, workerSpec.Resources)
@@ -711,8 +737,9 @@ func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, wo
 	mergedLabels := mergeLabels(workerSpec.Template.ObjectMeta.Labels, workerSpec.Labels)
 	podTemplate.Labels = labelPod(rayv1.WorkerNode, instance.Name, workerSpec.GroupName, mergedLabels)
 
-	// Add additional labels when RayMultihostIndexing is enabled.
-	if features.Enabled(features.RayMultiHostIndexing) {
+	// Add additional labels when RayMultihostIndexing is enabled unless explicitly suppressed.
+	injectMultiHostLabels := buildOpts.InjectMultiHostLabels == nil || *buildOpts.InjectMultiHostLabels
+	if features.Enabled(features.RayMultiHostIndexing) && injectMultiHostLabels {
 		// The ordered replica index can be used for the single-host, multi-slice case.
 		podTemplate.Labels[utils.RayWorkerReplicaIndexKey] = strconv.Itoa(replicaIndex)
 		if workerSpec.NumOfHosts > 1 {
