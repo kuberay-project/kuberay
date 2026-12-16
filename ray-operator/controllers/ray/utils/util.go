@@ -1166,6 +1166,11 @@ func IsHTTPRouteEqual(existing, desired *gwv1.HTTPRoute) bool {
 		return existing == desired
 	}
 
+	// The template hash covers the template fields that are not compared below.
+	if existing.Annotations[HTTPRouteTemplateHashKey] != desired.Annotations[HTTPRouteTemplateHashKey] {
+		return false
+	}
+
 	// Compare Hostnames. Treat nil and empty slice as equivalent to avoid false positives
 	// caused by renormalization from the API server or the Gateway implementation.
 	if len(existing.Spec.Hostnames) != len(desired.Spec.Hostnames) {
