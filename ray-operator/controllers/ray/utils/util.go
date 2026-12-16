@@ -452,15 +452,17 @@ func CalculateMaxReplicas(cluster *rayv1.RayCluster) int32 {
 	return SafeInt64ToInt32(count)
 }
 
-// CalculateReadyReplicas calculates ready worker replicas at the cluster level
-// A worker is ready if its Pod has a PodCondition with type == Ready and status == True
+// A terminating worker can still report Running and Ready during graceful shutdown.
+func isNonTerminatingWorker(pod *corev1.Pod) bool {
+	return pod.DeletionTimestamp.IsZero() && pod.Labels[RayNodeTypeLabelKey] == string(rayv1.WorkerNode)
+}
+
+// CalculateReadyReplicas counts non-terminating Running workers with PodReady=True.
 func CalculateReadyReplicas(pods corev1.PodList) int32 {
 	count := int32(0)
-	for _, pod := range pods.Items {
-		if val, ok := pod.Labels[RayNodeTypeLabelKey]; !ok || val != string(rayv1.WorkerNode) {
-			continue
-		}
-		if IsRunningAndReady(&pod) {
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if isNonTerminatingWorker(pod) && IsRunningAndReady(pod) {
 			count++
 		}
 	}
@@ -468,15 +470,12 @@ func CalculateReadyReplicas(pods corev1.PodList) int32 {
 	return count
 }
 
-// CalculateAvailableReplicas calculates available worker replicas at the cluster level
-// A worker is available if its Pod is running
+// CalculateAvailableReplicas counts non-terminating Running workers regardless of readiness.
 func CalculateAvailableReplicas(pods corev1.PodList) int32 {
 	count := int32(0)
-	for _, pod := range pods.Items {
-		if val, ok := pod.Labels[RayNodeTypeLabelKey]; !ok || val != string(rayv1.WorkerNode) {
-			continue
-		}
-		if pod.Status.Phase == corev1.PodRunning {
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if isNonTerminatingWorker(pod) && pod.Status.Phase == corev1.PodRunning {
 			count++
 		}
 	}
