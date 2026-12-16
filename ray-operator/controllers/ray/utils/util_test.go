@@ -476,6 +476,31 @@ func TestCalculateAvailableReplicas(t *testing.T) {
 	assert.Equal(t, int32(1), readyCount, "expect 1 ready replica")
 }
 
+func TestWorkerReplicasDuringReplacement(t *testing.T) {
+	old := createSomePodWithPhase(corev1.PodRunning)
+	old.Labels = map[string]string{RayNodeTypeLabelKey: string(rayv1.WorkerNode)}
+	old.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	old.DeletionTimestamp = new(metav1.Now())
+
+	replacement := old.DeepCopy()
+	replacement.Name = "replacement"
+	replacement.DeletionTimestamp = nil
+	replacement.Status.Phase = corev1.PodPending
+	replacement.Status.Conditions[0].Status = corev1.ConditionFalse
+
+	check := func(available, ready int32) {
+		t.Helper()
+		pods := corev1.PodList{Items: []corev1.Pod{*old, *replacement}}
+		assert.Equal(t, available, CalculateAvailableReplicas(pods))
+		assert.Equal(t, ready, CalculateReadyReplicas(pods))
+	}
+	check(0, 0)
+	replacement.Status.Phase = corev1.PodRunning
+	check(1, 0)
+	replacement.Status.Conditions[0].Status = corev1.ConditionTrue
+	check(1, 1)
+}
+
 func TestFindContainerPort(t *testing.T) {
 	container := corev1.Container{
 		Name: "ray-head",
