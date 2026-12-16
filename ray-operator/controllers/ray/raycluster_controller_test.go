@@ -1884,3 +1884,114 @@ var _ = Context("Inside the default namespace", func() {
 		})
 	})
 })
+
+var _ = Describe("Worker cleanup capacity accounting", func() {
+	It("continues same-group scaling through the informer cache while retaining a terminating worker's slot", func(ctx SpecContext) {
+		features.SetFeatureGateDuringTest(GinkgoTB(), features.RayMultiHostIndexing, true)
+		cluster := rayClusterTemplate("worker-cleanup-capacity", "default")
+		cluster.Spec.WorkerGroupSpecs[0].MaxReplicas = ptr.To[int32](5)
+		cluster.Spec.WorkerGroupSpecs[0].Template.Finalizers = []string{"test.example/hold-deletion"}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		filters := common.RayClusterGroupPodsAssociationOptions(cluster, "small-group").ToListOptions()
+		DeferCleanup(func() {
+			cleanupCtx := context.Background()
+			Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, cluster))).To(Succeed())
+			pods := &corev1.PodList{}
+			Expect(k8sClient.List(cleanupCtx, pods, common.RayClusterAllPodsAssociationOptions(cluster).ToListOptions()...)).To(Succeed())
+			for _, pod := range pods.Items {
+				key := client.ObjectKeyFromObject(&pod)
+				Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					current := &corev1.Pod{}
+					if err := k8sClient.Get(cleanupCtx, key, current); err != nil {
+						return client.IgnoreNotFound(err)
+					}
+					current.Finalizers = nil
+					return k8sClient.Update(cleanupCtx, current)
+				})).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, &pod, client.GracePeriodSeconds(0)))).To(Succeed())
+			}
+		})
+
+		pods := &corev1.PodList{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.List(ctx, pods, filters...)).To(Succeed())
+			g.Expect(pods.Items).To(HaveLen(3))
+		}, time.Second*30, time.Millisecond*100).Should(Succeed())
+		old := pods.Items[0].DeepCopy()
+		oldKey := client.ObjectKeyFromObject(old)
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := k8sClient.Get(ctx, oldKey, old); err != nil {
+				return err
+			}
+			old.Status.Phase = corev1.PodFailed
+			return k8sClient.Status().Update(ctx, old)
+		})).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, oldKey, old)).To(Succeed())
+			g.Expect(old.DeletionTimestamp.IsZero()).To(BeFalse())
+		}, time.Second*30, time.Millisecond*100).Should(Succeed())
+		Consistently(func(g Gomega) {
+			g.Expect(k8sClient.List(ctx, pods, filters...)).To(Succeed())
+			g.Expect(pods.Items).To(HaveLen(3))
+		}, time.Second, time.Millisecond*100).Should(Succeed())
+
+		setReplicas := func(replicas int32) {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+					return err
+				}
+				cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To(replicas)
+				return k8sClient.Update(ctx, cluster)
+			})).To(Succeed())
+		}
+		setReplicas(5)
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.List(ctx, pods, filters...)).To(Succeed())
+			g.Expect(pods.Items).To(HaveLen(5))
+			g.Expect(k8sClient.Get(ctx, oldKey, old)).To(Succeed())
+			g.Expect(old.DeletionTimestamp.IsZero()).To(BeFalse())
+		}, time.Second*30, time.Millisecond*100).Should(Succeed())
+
+		setReplicas(4)
+		generation := cluster.Generation
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Status.ObservedGeneration).To(BeNumerically(">=", generation))
+		}, time.Second*30, time.Millisecond*100).Should(Succeed())
+		Consistently(func(g Gomega) {
+			g.Expect(k8sClient.List(ctx, pods, filters...)).To(Succeed())
+			g.Expect(pods.Items).To(HaveLen(5))
+			terminating := 0
+			for _, pod := range pods.Items {
+				if !pod.DeletionTimestamp.IsZero() {
+					terminating++
+				}
+			}
+			g.Expect(terminating).To(Equal(1))
+		}, time.Second, time.Millisecond*100).Should(Succeed())
+
+		setReplicas(5)
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := k8sClient.Get(ctx, oldKey, old); err != nil {
+				return err
+			}
+			old.Finalizers = nil
+			return k8sClient.Update(ctx, old)
+		})).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.List(ctx, pods, filters...)).To(Succeed())
+			g.Expect(pods.Items).To(HaveLen(5))
+			indices := map[int]bool{}
+			for _, pod := range pods.Items {
+				g.Expect(pod.DeletionTimestamp.IsZero()).To(BeTrue())
+				g.Expect(pod.Name).NotTo(Equal(old.Name))
+				index, err := strconv.Atoi(pod.Labels[utils.RayWorkerReplicaIndexKey])
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(index).To(BeNumerically(">=", 0))
+				g.Expect(index).To(BeNumerically("<", 5))
+				g.Expect(indices[index]).To(BeFalse())
+				indices[index] = true
+			}
+		}, time.Second*30, time.Millisecond*100).Should(Succeed())
+	})
+})
