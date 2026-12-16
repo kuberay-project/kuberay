@@ -37,12 +37,16 @@ import (
 
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/clustermetadata"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
+
+const timeout = 2 * time.Minute
 
 type RayLogsHandler struct {
 	S3Client            *s3.Client
 	LogFiles            chan string
+	HttpClient          *http.Client
 	S3Bucket            string
 	SessionDir          string
 	S3RootDir           string
@@ -50,25 +54,26 @@ type RayLogsHandler struct {
 	RayClusterName      string
 	RayClusterNamespace string
 	RayNodeName         string
-	HttpClient          *http.Client
 	LogBatching         int
 	PushInterval        time.Duration
 }
 
 func (r *RayLogsHandler) CreateDirectory(d string) error {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	objectDir := fmt.Sprintf("%s/", path.Clean(d))
 
 	_, err := r.S3Client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(r.S3Bucket),
-		Key:    aws.String(objectDir),
+		Bucket: new(r.S3Bucket),
+		Key:    new(objectDir),
 	})
 	if err != nil {
 		// Directory doesn't exist, create it
 		logrus.Infof("Begin to create s3 dir %s ...", objectDir)
 		_, err = r.S3Client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket: aws.String(r.S3Bucket),
-			Key:    aws.String(objectDir),
+			Bucket: new(r.S3Bucket),
+			Key:    new(objectDir),
 			Body:   bytes.NewReader([]byte("")),
 		})
 		if err != nil {
@@ -81,25 +86,29 @@ func (r *RayLogsHandler) CreateDirectory(d string) error {
 }
 
 func (r *RayLogsHandler) WriteFile(file string, reader io.ReadSeeker) error {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	_, err := r.S3Client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(r.S3Bucket),
-		Key:    aws.String(file),
+		Bucket: new(r.S3Bucket),
+		Key:    new(file),
 		Body:   reader,
 	})
 	return err
 }
 
 func (r *RayLogsHandler) _listFiles(prefix string, delimiter string, onlyBase bool) []string {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	files := []string{}
 	listPrefix := strings.TrimSuffix(prefix, "/") + "/"
 
 	paginator := s3.NewListObjectsV2Paginator(r.S3Client, &s3.ListObjectsV2Input{
-		Bucket:    aws.String(r.S3Bucket),
-		Prefix:    aws.String(listPrefix),
+		Bucket:    new(r.S3Bucket),
+		Prefix:    new(listPrefix),
 		MaxKeys:   aws.Int32(100),
-		Delimiter: aws.String(delimiter),
+		Delimiter: new(delimiter),
 	})
 
 	for paginator.HasMorePages() {
@@ -131,84 +140,62 @@ func (r *RayLogsHandler) _listFiles(prefix string, delimiter string, onlyBase bo
 	return files
 }
 
-func (r *RayLogsHandler) ListFiles(clusterId string, dir string) []string {
-	prefix := path.Join(r.S3RootDir, clusterId, dir)
+func (r *RayLogsHandler) ListFiles(prefix string, dir string) []string {
+	fullPrefix := path.Join(r.S3RootDir, prefix, dir)
 
 	defer func() {
-		if recover := recover(); recover != nil {
-			fmt.Println("Recovered from panic:", recover)
+		if rec := recover(); rec != nil {
+			fmt.Println("Recovered from panic:", rec)
 		}
 	}()
 
 	logrus.Debugf("Prepare to get list clusters info ...")
-	nodes := r._listFiles(prefix, "/", true)
+	nodes := r._listFiles(fullPrefix, "/", true)
 	// Note: clusters is not defined in this scope, removed sorting
 	return nodes
 }
 
 func (r *RayLogsHandler) List() (res []utils.ClusterInfo) {
-	ctx := context.Background()
 	defer func() {
-		if recover := recover(); recover != nil {
-			fmt.Println("Recovered from panic:", recover)
+		if rec := recover(); rec != nil {
+			fmt.Println("Recovered from panic:", rec)
 		}
 	}()
 
 	clusters := make(utils.ClusterInfoList, 0, 10)
 	logrus.Debugf("Prepare to get list clusters info ...")
 
+	prefix := clustermetadata.Prefix(r.S3RootDir)
+
 	getClusters := func() {
-		listPrefix := path.Join(r.S3RootDir, "metadir") + "/"
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
 		paginator := s3.NewListObjectsV2Paginator(r.S3Client, &s3.ListObjectsV2Input{
-			Bucket:    aws.String(r.S3Bucket),
-			Prefix:    aws.String(listPrefix),
+			Bucket:    new(r.S3Bucket),
+			Prefix:    new(prefix),
 			MaxKeys:   aws.Int32(100),
-			Delimiter: aws.String(""),
+			Delimiter: new(""),
 		})
 
 		for paginator.HasMorePages() {
 			page, err := paginator.NextPage(ctx)
 			if err != nil {
-				logrus.Errorf("Failed to list objects from %s: %v", listPrefix, err)
+				logrus.Errorf("Failed to list objects from %s: %v", prefix, err)
 				return
 			}
 			logrus.Infof("[List]Returned objects in %v. length of page.Contents: %v, length of page.CommonPrefixes: %v",
-				listPrefix, len(page.Contents), len(page.CommonPrefixes))
+				prefix, len(page.Contents), len(page.CommonPrefixes))
 
 			for _, object := range page.Contents {
-				c := &utils.ClusterInfo{}
-				metaInfo := strings.Trim(strings.TrimPrefix(aws.ToString(object.Key), listPrefix), "/")
-				metas := strings.Split(metaInfo, "/")
-				if len(metas) < 2 {
-					continue
-				}
-
-				logrus.Infof("Process %++v", metas)
-				namespaceName := strings.Split(metas[0], "_")
-				if len(namespaceName) < 2 {
-					logrus.Warnf("Skip invalid namespace name %q in %s", metas[0], metaInfo)
-					continue
-				}
-				c.Name = namespaceName[0]
-				c.Namespace = namespaceName[1]
-				c.SessionName = metas[1]
-
-				sessionInfo := strings.Split(metas[1], "_")
-				if len(sessionInfo) < 3 {
-					logrus.Warnf("Skip invalid session info %q in %s", metas[1], metaInfo)
-					continue
-				}
-				date := sessionInfo[1]
-				dataTime := sessionInfo[2]
-
-				createTime, err := time.Parse("2006-01-02_15-04-05", date+"_"+dataTime)
+				key := aws.ToString(object.Key)
+				c, err := clustermetadata.DecodePath(key, r.S3RootDir)
 				if err != nil {
-					logrus.Errorf("Failed to parse time %s: %v", date+"_"+dataTime, err)
+					logrus.Errorf("Failed to parse meta file path: %s, error: %v", key, err)
 					continue
 				}
-				c.CreateTimeStamp = createTime.Unix()
-				c.CreateTime = createTime.UTC().Format(("2006-01-02T15:04:05Z"))
-				clusters = append(clusters, *c)
+				logrus.Infof("Parsed cluster %s for session %s to list", c.Name, c.SessionName)
+				clusters = append(clusters, c)
 			}
 		}
 	}
@@ -218,14 +205,16 @@ func (r *RayLogsHandler) List() (res []utils.ClusterInfo) {
 	return clusters
 }
 
-func (r *RayLogsHandler) GetContent(clusterId string, fileName string) io.Reader {
-	ctx := context.Background()
-	fullPath := path.Join(r.S3RootDir, clusterId, fileName)
+func (r *RayLogsHandler) GetContent(prefix string, fileName string) io.Reader {
+	fullPath := path.Join(r.S3RootDir, prefix, fileName)
 	logrus.Infof("Prepare to get object %s info ...", fullPath)
 
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	result, err := r.S3Client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(r.S3Bucket),
-		Key:    aws.String(fullPath),
+		Bucket: new(r.S3Bucket),
+		Key:    new(fullPath),
 	})
 	if err != nil {
 		// Close the first result's Body if it exists to prevent connection leak
@@ -235,13 +224,19 @@ func (r *RayLogsHandler) GetContent(clusterId string, fileName string) io.Reader
 		logrus.Errorf("Failed to get object %s: %v", fullPath, err)
 		dirPath := path.Dir(fullPath)
 		allFiles := r._listFiles(dirPath, "", false)
+
+		// Use a fresh context for the retry. The _listFiles above has its own
+		// timeout budget and may have consumed most of the parent ctx.
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), timeout)
+		defer retryCancel()
+
 		found := false
 		for _, f := range allFiles {
 			if path.Base(f) == path.Base(fullPath) {
 				logrus.Infof("Get object %s info success", f)
-				result, err = r.S3Client.GetObject(ctx, &s3.GetObjectInput{
-					Bucket: aws.String(r.S3Bucket),
-					Key:    aws.String(f),
+				result, err = r.S3Client.GetObject(retryCtx, &s3.GetObjectInput{
+					Bucket: new(r.S3Bucket),
+					Key:    new(f),
 				})
 				if err != nil {
 					if result != nil && result.Body != nil {
@@ -270,38 +265,46 @@ func (r *RayLogsHandler) GetContent(clusterId string, fileName string) io.Reader
 	return bytes.NewReader(data)
 }
 
-func NewReader(c *types.RayHistoryServerConfig, jd map[string]interface{}) (storage.StorageReader, error) {
+func NewReader(c *types.RayHistoryServerConfig, jd map[string]any) (storage.StorageReader, error) {
 	config := &config{}
 	config.completeHSConfig(c, jd)
 
 	return New(config)
 }
 
-func NewWriter(c *types.RayCollectorConfig, jd map[string]interface{}) (storage.StorageWriter, error) {
+func NewWriter(c *types.RayCollectorConfig, jd map[string]any) (storage.StorageWriter, error) {
 	config := &config{}
 	config.complete(c, jd)
 
 	return New(config)
 }
 
-func createBucketIfNotExists(ctx context.Context, s3Client *s3.Client, bucketName string) error {
+// TODO: refactor this
+func createBucketIfNotExists(s3Client *s3.Client, bucketName string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// Check if bucket exists
 	_, err := s3Client.HeadBucket(ctx, &s3.HeadBucketInput{
-		Bucket: aws.String(bucketName),
+		Bucket: new(bucketName),
 	})
 	if err != nil {
+		// Check if the error is because bucket doesn't exist
 		var apiErr interface{ ErrorCode() string }
 		if errors.As(err, &apiErr) {
 			switch apiErr.ErrorCode() {
 			case "NoSuchBucket", "NotFound", "404":
+				// Bucket doesn't exist, create it
 				logrus.Infof("Bucket %s does not exist, creating...", bucketName)
 				_, createErr := s3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-					Bucket: aws.String(bucketName),
+					Bucket: new(bucketName),
 				})
 				if createErr != nil {
-					var createAPIError interface{ ErrorCode() string }
-					if errors.As(createErr, &createAPIError) {
-						if createAPIError.ErrorCode() == "BucketAlreadyExists" ||
-							createAPIError.ErrorCode() == "BucketAlreadyOwnedByYou" {
+					// Check if bucket already exists (race condition)
+					var createAPIErr interface{ ErrorCode() string }
+					if errors.As(createErr, &createAPIErr) {
+						if createAPIErr.ErrorCode() == "BucketAlreadyExists" ||
+							createAPIErr.ErrorCode() == "BucketAlreadyOwnedByYou" {
 							logrus.Infof("Bucket %s already exists", bucketName)
 							return nil
 						}
@@ -320,13 +323,13 @@ func createBucketIfNotExists(ctx context.Context, s3Client *s3.Client, bucketNam
 		// Try to create the bucket anyway (might be a permission issue for HeadBucket)
 		logrus.Infof("Attempting to create bucket %s...", bucketName)
 		_, createErr := s3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-			Bucket: aws.String(bucketName),
+			Bucket: new(bucketName),
 		})
 		if createErr != nil {
-			var createAPIError interface{ ErrorCode() string }
-			if errors.As(createErr, &createAPIError) {
-				if createAPIError.ErrorCode() == "BucketAlreadyExists" ||
-					createAPIError.ErrorCode() == "BucketAlreadyOwnedByYou" {
+			var createAPIErr interface{ ErrorCode() string }
+			if errors.As(createErr, &createAPIErr) {
+				if createAPIErr.ErrorCode() == "BucketAlreadyExists" ||
+					createAPIErr.ErrorCode() == "BucketAlreadyOwnedByYou" {
 					logrus.Infof("Bucket %s already exists", bucketName)
 					return nil
 				}
@@ -342,15 +345,24 @@ func createBucketIfNotExists(ctx context.Context, s3Client *s3.Client, bucketNam
 	return nil
 }
 
-func createS3Client(ctx context.Context, c *config) (*s3.Client, error) {
-	httpClient := &http.Client{
-		Timeout: 5 * time.Second,
+// resolveEndpoint returns the S3 endpoint as a full URL. SDK v2 requires BaseEndpoint to carry a
+// scheme, while SDK v1 accepted a bare "host:port" and derived the scheme from DisableSSL.
+func resolveEndpoint(endpoint string, disableSSL bool) string {
+	if strings.Contains(endpoint, "://") {
+		return endpoint
 	}
+	if disableSSL {
+		return "http://" + endpoint
+	}
+	return "https://" + endpoint
+}
 
+func createS3Client(ctx context.Context, c *config) (*s3.Client, error) {
 	loadOptions := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(c.S3Region),
-		awsconfig.WithHTTPClient(httpClient),
 	}
+	// Only use static credentials when explicitly provided; otherwise let the
+	// SDK fall back to the default credential chain (IRSA, instance role, etc.).
 	if c.AccessKeyID != "" {
 		credsProvider := credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)
 		loadOptions = append(loadOptions, awsconfig.WithCredentialsProvider(credsProvider))
@@ -361,26 +373,29 @@ func createS3Client(ctx context.Context, c *config) (*s3.Client, error) {
 		return nil, fmt.Errorf("failed to load AWS configuration: %w", err)
 	}
 
-	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.UsePathStyle = aws.ToBool(c.S3ForcePathStyle)
 		o.EndpointOptions.DisableHTTPS = aws.ToBool(c.DisableSSL)
 		if c.S3Endpoint != "" {
-			o.BaseEndpoint = aws.String(c.S3Endpoint)
+			o.BaseEndpoint = new(resolveEndpoint(c.S3Endpoint, aws.ToBool(c.DisableSSL)))
 		}
-	})
-	return s3Client, nil
+	}), nil
 }
 
 func New(c *config) (*RayLogsHandler, error) {
 	logrus.Infof("Begin to create s3 client ...")
-	ctx := context.Background()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	s3Client, err := createS3Client(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 
+	// Ensure bucket exists, create if not
 	logrus.Infof("Checking if bucket %s exists...", c.S3Bucket)
-	if err := createBucketIfNotExists(ctx, s3Client, c.S3Bucket); err != nil {
+	if err := createBucketIfNotExists(s3Client, c.S3Bucket); err != nil {
 		return nil, fmt.Errorf("failed to ensure bucket exists: %w", err)
 	}
 

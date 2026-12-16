@@ -240,7 +240,7 @@ func (rayClusterConfig *RayClusterConfig) generateRayClusterSpec() *rayv1ac.RayC
 			if i != 0 {
 				name = fmt.Sprintf("default-group-%d", i)
 			}
-			workerGroup.Name = ptr.To(name)
+			workerGroup.Name = new(name)
 		}
 
 		workerRequestResources := generateRequestResources(workerGroup.CPU, workerGroup.Memory, workerGroup.EphemeralStorage, workerGroup.GPU, workerGroup.TPU)
@@ -265,7 +265,7 @@ func (rayClusterConfig *RayClusterConfig) generateRayClusterSpec() *rayv1ac.RayC
 		}
 
 		if rayClusterConfig.ServiceAccount != nil && *rayClusterConfig.ServiceAccount != "" {
-			workerGroupSpecs[i].Template.Spec.ServiceAccountName = ptr.To(*rayClusterConfig.ServiceAccount)
+			workerGroupSpecs[i].Template.Spec.ServiceAccountName = new(*rayClusterConfig.ServiceAccount)
 		}
 	}
 
@@ -293,7 +293,7 @@ func (rayClusterConfig *RayClusterConfig) generateRayClusterSpec() *rayv1ac.RayC
 	}
 
 	if rayClusterConfig.ServiceAccount != nil && *rayClusterConfig.ServiceAccount != "" {
-		rayClusterSpec.HeadGroupSpec.Template.Spec.ServiceAccountName = ptr.To(*rayClusterConfig.ServiceAccount)
+		rayClusterSpec.HeadGroupSpec.Template.Spec.ServiceAccountName = new(*rayClusterConfig.ServiceAccount)
 	}
 
 	if rayClusterConfig.GKE != nil {
@@ -417,14 +417,14 @@ func ConvertRayJobApplyConfigToYaml(rayJobac *rayv1ac.RayJobApplyConfiguration) 
 func newRayClusterConfigWithDefaults() *RayClusterConfig {
 	return &RayClusterConfig{
 		RayVersion: ptr.To(util.RayVersion),
-		Image:      ptr.To(fmt.Sprintf("rayproject/ray:%s", util.RayVersion)),
+		Image:      new(fmt.Sprintf("rayproject/ray:%s", util.RayVersion)),
 		Head: &Head{
 			CPU:    ptr.To(util.DefaultHeadCPU),
 			Memory: ptr.To(util.DefaultHeadMemory),
 		},
 		WorkerGroups: []WorkerGroup{
 			{
-				Name:     ptr.To("default-group"),
+				Name:     new("default-group"),
 				Replicas: util.DefaultWorkerReplicas,
 				CPU:      ptr.To(util.DefaultWorkerCPU),
 				Memory:   ptr.To(util.DefaultWorkerMemory),
@@ -452,8 +452,9 @@ func ParseConfigFile(filePath string) (*RayClusterConfig, error) {
 	return config, nil
 }
 
-// ValidateConfig validates the RayClusterConfig object
-func ValidateConfig(config *RayClusterConfig) error {
+// ValidateConfig validates the RayClusterConfig object. If skipTPUValidation is true,
+// TPU accelerator/topology/num-of-hosts checks are skipped.
+func ValidateConfig(config *RayClusterConfig, skipTPUValidation bool) error {
 	// Validate head resource quantities
 	resourceFields := map[string]*string{
 		"cpu":               config.Head.CPU,
@@ -490,8 +491,10 @@ func ValidateConfig(config *RayClusterConfig) error {
 			}
 		}
 
-		if err := util.ValidateTPU(workerGroup.TPU, workerGroup.NumOfHosts, workerGroup.NodeSelectors); err != nil {
-			return fmt.Errorf("%w", err)
+		if !skipTPUValidation {
+			if err := util.ValidateTPU(workerGroup.TPU, workerGroup.NumOfHosts, workerGroup.NodeSelectors); err != nil {
+				return fmt.Errorf("%w", err)
+			}
 		}
 	}
 
