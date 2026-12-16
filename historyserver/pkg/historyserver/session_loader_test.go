@@ -790,3 +790,126 @@ func TestRevalidate_CheckErrorKeepsGracePeriod(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "fresh", snap.SessionKey)
 }
+
+// newStoppedAfterLiveLoader returns a loader that was asked for a session while its
+// RayCluster was running, which leaves no cache entry, and then again right after the
+// cluster stopped, while the collector may still be uploading. That second load yields
+// a "partial" snapshot; later loads go to reloadFn.
+func newStoppedAfterLiveLoader(t *testing.T, reloadFn func(ctx context.Context) (SessionStatus, *eventserver.SessionSnapshot, error)) (*SessionLoader, *fakeProcessor) {
+	t.Helper()
+	fp := &fakeProcessor{}
+	fp.setFn(func(ctx context.Context, _ utils.ClusterInfo) (SessionStatus, *eventserver.SessionSnapshot, error) {
+		switch fp.callCount() {
+		case 1:
+			return SessionStatusLive, nil, nil
+		case 2:
+			return SessionStatusProcessed, testSnapshot("partial"), nil
+		default:
+			return reloadFn(ctx)
+		}
+	})
+	sl := newTestLoader(t, fp, loaderTestConfig{})
+
+	live, err := sl.LoadSession(context.Background(), testClusterInfo())
+	require.NoError(t, err)
+	require.True(t, live)
+	requireSnapshotCached(t, sl, testClusterSessionKey(), false)
+	return sl, fp
+}
+
+// TestLoadSession_RevalidatesSnapshotOfJustStoppedCluster verifies that the first
+// snapshot of a cluster that was live a moment ago is not final: the RayCluster CR is
+// gone, but the collector may still be uploading. The load counts as the first NotFound
+// sighting, so the next one reloads the snapshot and only then marks it final.
+func TestLoadSession_RevalidatesSnapshotOfJustStoppedCluster(t *testing.T) {
+	sl, fp := newStoppedAfterLiveLoader(t, func(context.Context) (SessionStatus, *eventserver.SessionSnapshot, error) {
+		return SessionStatusProcessed, testSnapshot("complete"), nil
+	})
+	fp.dead.Store(true)
+	key := testClusterSessionKey()
+
+	live, err := sl.LoadSession(context.Background(), testClusterInfo())
+	require.NoError(t, err)
+	require.False(t, live)
+	snap, ok := sl.GetSnapshot(key)
+	require.True(t, ok)
+	require.Equal(t, "partial", snap.SessionKey)
+
+	entry, _ := sl.cache.Peek(key)
+	entry.livenessMu.Lock()
+	require.True(t, entry.needsRevalidation, "a snapshot taken right after the cluster stopped must be revalidated")
+	require.True(t, entry.seenDead, "the load already saw the cluster gone")
+	entry.livenessMu.Unlock()
+
+	// Within the interval the partial snapshot keeps serving and nothing is reloaded.
+	sl.Revalidate(key)
+	sl.Wait()
+	require.Equal(t, int32(2), fp.callCount())
+
+	// One interval later the collector is done: reload, and stop revalidating.
+	expireLivenessThrottle(t, sl)
+	sl.Revalidate(key)
+	sl.Wait()
+
+	snap, ok = sl.GetSnapshot(key)
+	require.True(t, ok)
+	require.Equal(t, "complete", snap.SessionKey)
+	require.Equal(t, int32(3), fp.callCount())
+	entry, _ = sl.cache.Peek(key)
+	entry.livenessMu.Lock()
+	require.False(t, entry.needsRevalidation, "background reload marks the entry final")
+	entry.livenessMu.Unlock()
+
+	// A final entry is left alone.
+	expireLivenessThrottle(t, sl)
+	sl.Revalidate(key)
+	sl.Wait()
+	require.Equal(t, int32(3), fp.callCount())
+}
+
+// TestLoadSession_SnapshotIsFinalOnceRecentlyLiveWindowPassed verifies that a cluster
+// that stopped long ago is not processed twice only because this server once saw it
+// running.
+func TestLoadSession_SnapshotIsFinalOnceRecentlyLiveWindowPassed(t *testing.T) {
+	sl, fp := newStoppedAfterLiveLoader(t, func(context.Context) (SessionStatus, *eventserver.SessionSnapshot, error) {
+		return SessionStatusUnknown, nil, errors.New("a final snapshot must not be reloaded")
+	})
+	fp.dead.Store(true)
+	key := testClusterSessionKey()
+
+	// Stands in for recentlyLiveWindow passing.
+	sl.recentlyLive.Remove(key)
+
+	_, err := sl.LoadSession(context.Background(), testClusterInfo())
+	require.NoError(t, err)
+	entry := expireLivenessThrottle(t, sl)
+	entry.livenessMu.Lock()
+	require.False(t, entry.needsRevalidation)
+	entry.livenessMu.Unlock()
+
+	sl.Revalidate(key)
+	sl.Wait()
+	require.Equal(t, int32(2), fp.callCount())
+	require.Equal(t, int32(0), fp.deadCalls.Load(), "a final snapshot needs no liveness check")
+}
+
+// TestLoadSession_DeadSessionNeverSeenLiveIsFinal verifies that a session whose cluster
+// was already gone the first time it was asked for is cached as final right away.
+func TestLoadSession_DeadSessionNeverSeenLiveIsFinal(t *testing.T) {
+	fp := &fakeProcessor{}
+	fp.dead.Store(true)
+	sl := newTestLoader(t, fp, loaderTestConfig{})
+	key := testClusterSessionKey()
+
+	_, err := sl.LoadSession(context.Background(), testClusterInfo())
+	require.NoError(t, err)
+	entry := expireLivenessThrottle(t, sl)
+	entry.livenessMu.Lock()
+	require.False(t, entry.needsRevalidation)
+	entry.livenessMu.Unlock()
+
+	sl.Revalidate(key)
+	sl.Wait()
+	require.Equal(t, int32(1), fp.callCount())
+	require.Equal(t, int32(0), fp.deadCalls.Load())
+}
