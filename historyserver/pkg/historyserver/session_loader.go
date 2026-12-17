@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver"
+	"github.com/ray-project/kuberay/historyserver/pkg/telemetry"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
 
@@ -108,7 +109,7 @@ type SessionLoader struct {
 func NewSessionLoader(serverCtx context.Context, p processor, processTimeout time.Duration, cacheSize, cacheMaxBytes int, cacheTTL time.Duration) *SessionLoader {
 	return &SessionLoader{
 		processor:      p,
-		cache:          expirable.NewLRU[string, *cacheEntry](cacheSize, nil, cacheTTL),
+		cache:          expirable.NewLRU[string, *cacheEntry](cacheSize, func(_ string, _ *cacheEntry) { telemetry.Evictions.Inc() }, cacheTTL),
 		maxBytes:       cacheMaxBytes,
 		serverCtx:      serverCtx,
 		processTimeout: processTimeout,
@@ -252,10 +253,16 @@ func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force 
 
 	clusterSessionKey := utils.BuildClusterSessionKey(info.Name, info.Namespace, info.SessionName)
 	if !force {
-		if _, ok := s.cache.Get(clusterSessionKey); ok {
+		if entry, ok := s.cache.Get(clusterSessionKey); ok {
+			telemetry.Hits.Inc()
+			measurement := telemetry.New()
+			measurement.SnapshotSize(len(entry.encoded))
+			measurement.Finish(clusterSessionKey, "success", true)
 			return false, nil
 		}
 	}
+
+	telemetry.Misses.Inc()
 
 	// TODO(jiangjiawei1103): No graceful drain on shutdown. When the pod receives
 	// SIGTERM, serverCtx is canceled immediately, causing any in-flight cold-load
@@ -286,8 +293,23 @@ func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force 
 // doLoadSession is the singleflight body invoked by load.
 // live is true when the cluster is still alive.
 func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInfo, clusterSessionKey string, force bool) (live bool, err error) {
+	measurement := telemetry.New()
+	ctx = telemetry.WithLoad(ctx, measurement)
+	hit := false
+	telemetry.InFlight.Inc()
+	defer func() {
+		telemetry.InFlight.Dec()
+		outcome := "success"
+		if err != nil {
+			outcome = "failure"
+		}
+		measurement.Finish(clusterSessionKey, outcome, hit)
+	}()
+
 	if !force {
-		if _, ok := s.cache.Get(clusterSessionKey); ok {
+		if entry, ok := s.cache.Get(clusterSessionKey); ok {
+			measurement.SnapshotSize(len(entry.encoded))
+			hit = true
 			return false, nil
 		}
 	}
@@ -316,7 +338,7 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 			// sighting and Revalidate reloads after one more interval instead of two.
 			seenDead = needsRevalidation && status == SessionStatusProcessed
 		}
-		if err := s.putSnapshot(clusterSessionKey, snap, info, needsRevalidation, seenDead); err != nil {
+		if err := s.putSnapshot(clusterSessionKey, snap, info, needsRevalidation, seenDead, measurement); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -335,13 +357,22 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 //
 // Use JSON, not gob since snapshots have map[string]any CustomFields and gob requires
 // registering concrete types and fails to round-trip the arbitrary nested values reliably.
-func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, info utils.ClusterInfo, needsRevalidation, seenDead bool) error {
+func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, info utils.ClusterInfo, needsRevalidation, seenDead bool, measurements ...*telemetry.Load) error {
+	var measurement *telemetry.Load
+	if len(measurements) > 0 {
+		measurement = measurements[0]
+	}
+	start := time.Now()
 	encoded, err := json.Marshal(snap)
+	measurement.Phase("snapshot_encode", start)
+	measurement.SnapshotSize(len(encoded))
 	if err != nil {
 		logrus.Errorf("Failed to encode snapshot for session %q: %v", clusterSessionKey, err)
 		return fmt.Errorf("encode snapshot for session %q: %w", clusterSessionKey, err)
 	}
 
+	storeStart := time.Now()
+	defer measurement.Phase("cache_store", storeStart)
 	entry := &cacheEntry{
 		encoded:           encoded,
 		decoded:           weak.Make(snap),

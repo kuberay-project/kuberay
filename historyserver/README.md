@@ -263,3 +263,18 @@ per first-time cold-path call. Warm-path calls produce no parse log lines.
 
 History Server can be deployed in Kubernetes using the manifests in the `config/` directory.
 Examples are provided for different storage backends including S3 (RustFS) and Aliyun OSS.
+
+## Load diagnostics
+
+The HTTP server exposes Prometheus metrics at `/metrics`. Session load latency,
+source bytes and objects, events by supported type, cache hits/misses/removals,
+cache occupancy, and in-flight loads use no session labels. Unknown event types
+share the `unsupported` metric label. Each load emits a `Session load summary`
+structured log with its session, outcome, phase durations, source counts, event
+counts (including unknown types), and encoded snapshot size. Phase durations
+measure time spent in each operation; the total includes liveness checks and
+other work as well.
+
+Set `--enable-pprof` to expose `/debug/pprof/` on the same HTTP listener for CPU
+and heap profiling. Profiling is disabled by default. Restrict access to this
+listener when enabling profiling, because profiles can contain application data.
