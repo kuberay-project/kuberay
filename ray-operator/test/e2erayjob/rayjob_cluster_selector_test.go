@@ -6,6 +6,7 @@ import (
 
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -114,6 +115,41 @@ env_vars:
 			gg.Expect(err).ToNot(HaveOccurred())
 			gg.Expect(rayJob.Status.JobDeploymentStatus).To(Equal(rayv1.JobDeploymentStatusNew))
 		}, time.Second*3, time.Millisecond*500).Should(Succeed())
+	})
+
+	test.T().Run("RayJob fails when its selected RayCluster is deleted while Running", func(_ *testing.T) {
+		// Use a dedicated RayCluster so that deleting it does not affect the other subtests.
+		toDeleteAC := rayv1ac.RayCluster("raycluster-to-delete", namespace.Name).
+			WithSpec(NewRayClusterSpec())
+		toDelete, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), toDeleteAC, TestApplyOptions)
+		g.Expect(err).NotTo(HaveOccurred())
+		LogWithTimestamp(test.T(), "Created RayCluster %s/%s successfully", toDelete.Namespace, toDelete.Name)
+
+		g.Eventually(RayCluster(test, toDelete.Namespace, toDelete.Name), TestTimeoutMedium).
+			Should(WithTransform(RayClusterState, Equal(rayv1.Ready)))
+
+		rayJobAC := rayv1ac.RayJob("deleted-raycluster", namespace.Name).
+			WithSpec(rayv1ac.RayJobSpec().
+				WithClusterSelector(map[string]string{utils.RayClusterLabelKey: toDelete.Name}).
+				WithEntrypoint("sleep 600").
+				WithSubmitterPodTemplate(JobSubmitterPodTemplateApplyConfiguration()))
+
+		rayJob, err := test.Client().Ray().RayV1().RayJobs(namespace.Name).Apply(test.Ctx(), rayJobAC, TestApplyOptions)
+		g.Expect(err).NotTo(HaveOccurred())
+		LogWithTimestamp(test.T(), "Created RayJob %s/%s successfully", rayJob.Namespace, rayJob.Name)
+
+		LogWithTimestamp(test.T(), "Waiting for RayJob %s/%s to be 'Running'", rayJob.Namespace, rayJob.Name)
+		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutMedium).
+			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusRunning)))
+
+		err = test.Client().Ray().RayV1().RayClusters(namespace.Name).Delete(test.Ctx(), toDelete.Name, metav1.DeleteOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+		LogWithTimestamp(test.T(), "Deleted RayCluster %s/%s successfully", toDelete.Namespace, toDelete.Name)
+
+		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutShort).
+			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusFailed)))
+		g.Expect(GetRayJob(test, rayJob.Namespace, rayJob.Name)).
+			To(WithTransform(RayJobReason, Equal(rayv1.RayClusterNotFound)))
 	})
 
 	test.T().Run("RayJob should not be created due to managedBy invalid value", func(_ *testing.T) {
