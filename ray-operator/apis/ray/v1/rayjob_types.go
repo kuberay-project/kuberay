@@ -76,6 +76,7 @@ const (
 	JobStatusCheckTimeoutExceeded                    JobFailedReason = "JobStatusCheckTimeoutExceeded"
 	ValidationFailed                                 JobFailedReason = "ValidationFailed"
 	RayClusterNotFound                               JobFailedReason = "RayClusterNotFound"
+	SelectedRayClusterSuspended                      JobFailedReason = "SelectedRayClusterSuspended"
 )
 
 type JobSubmissionMode string

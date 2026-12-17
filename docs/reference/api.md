@@ -589,6 +589,7 @@ _Appears in:_
 | `JobStatusCheckTimeoutExceeded` |  |
 | `ValidationFailed` |  |
 | `RayClusterNotFound` |  |
+| `SelectedRayClusterSuspended` |  |
 
 
 #### JobStatus

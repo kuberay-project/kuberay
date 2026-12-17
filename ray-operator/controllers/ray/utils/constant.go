@@ -88,6 +88,9 @@ const (
 	// RayJob default cluster selector key
 	RayJobClusterSelectorKey = "ray.io/cluster"
 
+	// KueueQueueNameLabelKey is the label Kueue reads to find the LocalQueue of a workload.
+	KueueQueueNameLabelKey = "kueue.x-k8s.io/queue-name"
+
 	// Finalizers for GCS fault tolerance
 	GCSFaultToleranceRedisCleanupFinalizer = "ray.io/gcs-ft-redis-cleanup-finalizer"
 
