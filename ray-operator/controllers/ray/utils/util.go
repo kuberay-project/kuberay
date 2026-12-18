@@ -1102,7 +1102,8 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 		}
 
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: noFollowRedirect,
 		}
 		dashboardURL := fmt.Sprintf("http://%s", url)
 
@@ -1129,7 +1130,8 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 	return func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: noFollowRedirect,
 		}
 		httpProxyURL := fmt.Sprintf("http://%s:%d/", hostIp, port)
 
@@ -1153,6 +1155,12 @@ func rayHTTPClientTimeout(useKubernetesProxy bool) time.Duration {
 		return RayHTTPClientProxyTimeoutSeconds * time.Second
 	}
 	return RayHTTPClientDirectTimeoutSeconds * time.Second
+}
+
+// noFollowRedirect prevents the Kubernetes transport from sending operator
+// credentials to a redirect target chosen by the Ray backend.
+func noFollowRedirect(req *http.Request, _ []*http.Request) error {
+	return fmt.Errorf("refusing to follow redirect to %q: Ray HTTP clients do not follow redirects", req.URL.Redacted())
 }
 
 func HasSubmitter(rayJobInstance *rayv1.RayJob) bool {

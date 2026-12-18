@@ -3,7 +3,12 @@ package utils
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +18,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -2640,4 +2647,92 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+// fakeHTTPManager provides only the manager methods used to build Ray HTTP clients.
+type fakeHTTPManager struct {
+	manager.Manager
+	config     *rest.Config
+	httpClient *http.Client
+}
+
+func (m *fakeHTTPManager) GetConfig() *rest.Config {
+	return m.config
+}
+
+func (m *fakeHTTPManager) GetHTTPClient() *http.Client {
+	return m.httpClient
+}
+
+func TestRayHTTPClientsDoNotFollowRedirects(t *testing.T) {
+	clients := []struct {
+		sendRequest func(ctx context.Context, mgr manager.Manager, useKubernetesProxy bool, backendURL *url.URL) error
+		name        string
+	}{
+		{
+			name: "dashboard client",
+			sendRequest: func(ctx context.Context, mgr manager.Manager, useKubernetesProxy bool, backendURL *url.URL) error {
+				rayCluster := &rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+				}
+				client, err := GetRayDashboardClientFunc(ctx, mgr, useKubernetesProxy)(rayCluster, backendURL.Host)
+				if err != nil {
+					return err
+				}
+				_, err = client.GetJobInfo(ctx, "test-job")
+				return err
+			},
+		},
+		{
+			name: "Serve proxy client",
+			sendRequest: func(ctx context.Context, mgr manager.Manager, useKubernetesProxy bool, backendURL *url.URL) error {
+				port, err := strconv.Atoi(backendURL.Port())
+				if err != nil {
+					return err
+				}
+				client := GetRayHttpProxyClientFunc(mgr, useKubernetesProxy)(backendURL.Hostname(), "default", "test-pod", port)
+				return client.CheckProxyActorHealth(ctx)
+			},
+		},
+	}
+	modes := []struct {
+		name               string
+		expectedAuthHeader string
+		useKubernetesProxy bool
+	}{
+		{name: "Kubernetes proxy", useKubernetesProxy: true, expectedAuthHeader: "Bearer test-token"},
+		{name: "direct connection", useKubernetesProxy: false, expectedAuthHeader: ""},
+	}
+
+	for _, client := range clients {
+		for _, mode := range modes {
+			t.Run(client.name+"/"+mode.name, func(t *testing.T) {
+				var targetHits atomic.Int32
+				target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					targetHits.Add(1)
+				}))
+				defer target.Close()
+
+				var backendAuthHeader atomic.Value
+				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					backendAuthHeader.Store(r.Header.Get("Authorization"))
+					http.Redirect(w, r, target.URL, http.StatusFound)
+				}))
+				defer backend.Close()
+				backendURL, err := url.Parse(backend.URL)
+				require.NoError(t, err)
+
+				config := &rest.Config{Host: backend.URL, BearerToken: "test-token"}
+				httpClient, err := rest.HTTPClientFor(config)
+				require.NoError(t, err)
+				mgr := &fakeHTTPManager{config: config, httpClient: httpClient}
+
+				err = client.sendRequest(t.Context(), mgr, mode.useKubernetesProxy, backendURL)
+
+				require.ErrorContains(t, err, "refusing to follow redirect")
+				assert.Equal(t, mode.expectedAuthHeader, backendAuthHeader.Load())
+				assert.Zero(t, targetHits.Load(), "redirect target must not be contacted")
+			})
+		}
+	}
 }
