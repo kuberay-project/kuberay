@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"reflect"
 	"runtime"
 	"slices"
@@ -196,6 +197,10 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 				"RayCluster spec warning %s/%s: %s", instance.Namespace, instance.Name, msg)
 		}
 	}
+
+	// Warn if in-tree autoscaling is enabled while the head Pod disables service account token
+	// automounting without explicitly providing Kubernetes API credentials to the autoscaler container.
+	r.warnIfHeadAutomountServiceAccountTokenDisabled(logger, instance)
 
 	// Fail fast when mTLS is requested but cert-manager is not installed.
 	if utils.IsTLSEnabled(&instance.Spec) && !r.options.CertManagerAvailable {
@@ -2411,10 +2416,162 @@ func (r *RayClusterReconciler) reconcileAutoscalerServiceAccount(ctx context.Con
 		}
 		logger.Info("Created service account for Ray Autoscaler", "name", serviceAccount.Name)
 		r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.CreatedServiceAccount), string(utils.CreateAction), "Created service account %s/%s", serviceAccount.Namespace, serviceAccount.Name)
+		r.warnIfServiceAccountAutomountTokenDisabled(logger, instance, serviceAccount)
 		return nil
 	}
 
+	r.warnIfServiceAccountAutomountTokenDisabled(logger, instance, serviceAccount)
+
 	return nil
+}
+
+const (
+	defaultServiceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	defaultServiceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+)
+
+const autoscalerTokenAutomountDisabledMsg = "automountServiceAccountToken is disabled for the head Pod or its ServiceAccount while enableInTreeAutoscaling is true; " +
+	"the in-tree autoscaler sidecar requires the Kubernetes ServiceAccount token and CA certificate at /var/run/secrets/kubernetes.io/serviceaccount to scale the cluster. " +
+	"Set headGroupSpec.template.spec.automountServiceAccountToken to true, enable automountServiceAccountToken on the ServiceAccount, " +
+	"or mount a projected ServiceAccountToken and CA certificate via autoscalerOptions.volumeMounts"
+
+func isValidRelativeProjectionPath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") {
+		return false
+	}
+	clean := path.Clean(p)
+	return clean != "." && clean != ".." && !strings.HasPrefix(clean, "../")
+}
+
+func keyToPathProvidesFile(items []corev1.KeyToPath, mountPath, subPath, targetPath string) bool {
+	if subPath != "" {
+		if path.Clean(mountPath) != targetPath {
+			return false
+		}
+		if len(items) == 0 {
+			return isValidRelativeProjectionPath(subPath)
+		}
+		for _, item := range items {
+			if isValidRelativeProjectionPath(item.Path) && path.Clean(item.Path) == path.Clean(subPath) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(items) == 0 {
+		return path.Clean(mountPath) == path.Dir(targetPath)
+	}
+	for _, item := range items {
+		if isValidRelativeProjectionPath(item.Path) && path.Join(mountPath, item.Path) == targetPath {
+			return true
+		}
+	}
+	return false
+}
+
+func volumeProvidesCAFile(vol corev1.Volume, vm corev1.VolumeMount) bool {
+	if vm.SubPathExpr != "" {
+		return false
+	}
+	if vol.Projected != nil {
+		for _, src := range vol.Projected.Sources {
+			if src.ConfigMap != nil && keyToPathProvidesFile(src.ConfigMap.Items, vm.MountPath, vm.SubPath, defaultServiceAccountCAPath) {
+				return true
+			}
+			if src.Secret != nil && keyToPathProvidesFile(src.Secret.Items, vm.MountPath, vm.SubPath, defaultServiceAccountCAPath) {
+				return true
+			}
+		}
+	}
+	if vol.ConfigMap != nil && keyToPathProvidesFile(vol.ConfigMap.Items, vm.MountPath, vm.SubPath, defaultServiceAccountCAPath) {
+		return true
+	}
+	if vol.Secret != nil && keyToPathProvidesFile(vol.Secret.Items, vm.MountPath, vm.SubPath, defaultServiceAccountCAPath) {
+		return true
+	}
+	return false
+}
+
+// hasExplicitAutoscalerProjectedCredentials reports whether the autoscaler sidecar mounts both
+// a projected ServiceAccountToken (without subPath, which prevents token rotation) and the API
+// server CA certificate at the standard in-cluster paths.
+func hasExplicitAutoscalerProjectedCredentials(spec *rayv1.RayClusterSpec) bool {
+	if spec.AutoscalerOptions == nil || len(spec.AutoscalerOptions.VolumeMounts) == 0 {
+		return false
+	}
+
+	volumesByName := make(map[string]corev1.Volume, len(spec.HeadGroupSpec.Template.Spec.Volumes))
+	for _, v := range spec.HeadGroupSpec.Template.Spec.Volumes {
+		volumesByName[v.Name] = v
+	}
+
+	var hasToken, hasCA bool
+	for _, vm := range spec.AutoscalerOptions.VolumeMounts {
+		vol, ok := volumesByName[vm.Name]
+		if !ok {
+			continue
+		}
+		if !hasToken && vm.SubPath == "" && vm.SubPathExpr == "" && vol.Projected != nil {
+			for _, src := range vol.Projected.Sources {
+				if src.ServiceAccountToken == nil || !isValidRelativeProjectionPath(src.ServiceAccountToken.Path) {
+					continue
+				}
+				if path.Join(vm.MountPath, src.ServiceAccountToken.Path) == defaultServiceAccountTokenPath {
+					hasToken = true
+					break
+				}
+			}
+		}
+		if !hasCA && volumeProvidesCAFile(vol, vm) {
+			hasCA = true
+		}
+		if hasToken && hasCA {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *RayClusterReconciler) emitAutoscalerTokenAutomountDisabledWarning(logger logr.Logger, instance *rayv1.RayCluster) {
+	logger.V(1).Info(autoscalerTokenAutomountDisabledMsg)
+	r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.AutoscalerTokenAutomountDisabled), string(utils.ValidateAction),
+		"RayCluster spec warning %s/%s: %s", instance.Namespace, instance.Name, autoscalerTokenAutomountDisabledMsg)
+}
+
+func (r *RayClusterReconciler) warnIfHeadAutomountServiceAccountTokenDisabled(logger logr.Logger, instance *rayv1.RayCluster) {
+	if !utils.IsAutoscalingEnabled(&instance.Spec) {
+		return
+	}
+	if utils.IsRayClusterSuspendOrIdleSuspend(instance) {
+		return
+	}
+	if instance.Spec.HeadGroupSpec.Template.Spec.AutomountServiceAccountToken == nil ||
+		*instance.Spec.HeadGroupSpec.Template.Spec.AutomountServiceAccountToken {
+		return
+	}
+	if hasExplicitAutoscalerProjectedCredentials(&instance.Spec) {
+		return
+	}
+
+	r.emitAutoscalerTokenAutomountDisabledWarning(logger, instance)
+}
+
+func (r *RayClusterReconciler) warnIfServiceAccountAutomountTokenDisabled(logger logr.Logger, instance *rayv1.RayCluster, serviceAccount *corev1.ServiceAccount) {
+	if utils.IsRayClusterSuspendOrIdleSuspend(instance) {
+		return
+	}
+	if instance.Spec.HeadGroupSpec.Template.Spec.AutomountServiceAccountToken != nil {
+		return
+	}
+	if serviceAccount.AutomountServiceAccountToken == nil || *serviceAccount.AutomountServiceAccountToken {
+		return
+	}
+	if hasExplicitAutoscalerProjectedCredentials(&instance.Spec) {
+		return
+	}
+
+	r.emitAutoscalerTokenAutomountDisabledWarning(logger, instance)
 }
 
 func (r *RayClusterReconciler) reconcileAutoscalerRole(ctx context.Context, instance *rayv1.RayCluster) error {

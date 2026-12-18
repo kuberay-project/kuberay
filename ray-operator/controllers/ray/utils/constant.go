@@ -560,6 +560,7 @@ const (
 	CreatedPVC                       K8sEventType = "CreatedPVC"
 	FailedToCreatePVC                K8sEventType = "FailedToCreatePVC"
 	AutoscalerServiceAccountNotFound K8sEventType = "AutoscalerServiceAccountNotFound"
+	AutoscalerTokenAutomountDisabled K8sEventType = "AutoscalerTokenAutomountDisabled"
 
 	// Role event list
 	CreatedRole        K8sEventType = "CreatedRole"
