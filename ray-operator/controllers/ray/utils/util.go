@@ -905,7 +905,7 @@ func IsGatewayReady(gatewayInstance *gwv1.Gateway) bool {
 // IsHTTPRouteReady checks if an HTTPRoute is considered ready for a given Gateway.
 //
 // It returns true only if the route's parent status entry matching the Gateway has both
-// the 'Accepted' and 'ResolvedRefs' conditions set to 'True'.
+// the 'Accepted' and 'ResolvedRefs' conditions set to 'True' for the current HTTPRoute generation.
 //
 //  1. 'Accepted': Signifies that the Gateway controller has validated the HTTPRoute's
 //     configuration (e.g. syntax, filters, matching rules). An 'Accepted' status of
@@ -924,10 +924,12 @@ func IsHTTPRouteReady(gatewayInstance *gwv1.Gateway, httpRouteInstance *gwv1.HTT
 		if parent.ParentRef.Namespace != nil && *parent.ParentRef.Namespace != gwv1.Namespace(gatewayInstance.Namespace) {
 			continue
 		}
-		hasAccepted := meta.IsStatusConditionTrue(parent.Conditions, string(gwv1.RouteConditionAccepted))
-		hasResolved := meta.IsStatusConditionTrue(parent.Conditions, string(gwv1.RouteConditionResolvedRefs))
-
-		if hasAccepted && hasResolved {
+		// After a weight change, True conditions can still refer to the previous split.
+		isCurrentAndTrue := func(conditionType gwv1.RouteConditionType) bool {
+			condition := meta.FindStatusCondition(parent.Conditions, string(conditionType))
+			return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == httpRouteInstance.Generation
+		}
+		if isCurrentAndTrue(gwv1.RouteConditionAccepted) && isCurrentAndTrue(gwv1.RouteConditionResolvedRefs) {
 			return true
 		}
 	}
