@@ -2,6 +2,7 @@ package historyserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -68,19 +69,27 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
-				Transport: rt,
+				Timeout:       30 * time.Second,
+				Transport:     rt,
+				CheckRedirect: noFollowRedirect,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:       30 * time.Second,
+				CheckRedirect: noFollowRedirect,
 			}
 			handler.useKubernetesProxy = false
 		}
 	}
 	return handler, nil
+}
+
+// noFollowRedirect prevents the Kubernetes transport from sending the History
+// Server's credentials to a redirect target chosen by the Ray backend.
+func noFollowRedirect(*http.Request, []*http.Request) error {
+	return errors.New("refusing to follow redirect")
 }
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {
