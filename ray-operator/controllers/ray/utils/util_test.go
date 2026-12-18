@@ -3,7 +3,12 @@ package utils
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +18,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -2640,4 +2647,58 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+// fakeHTTPManager provides only the manager methods used to build the operator's clients for Ray Pods.
+type fakeHTTPManager struct {
+	manager.Manager
+	config     *rest.Config
+	httpClient *http.Client
+}
+
+func (m *fakeHTTPManager) GetConfig() *rest.Config {
+	return m.config
+}
+
+func (m *fakeHTTPManager) GetHTTPClient() *http.Client {
+	return m.httpClient
+}
+
+// The operator must stop when a Ray Pod responds with a redirect
+func TestOperatorDoesNotFollowRedirectsFromRayPods(t *testing.T) {
+	for _, useKubernetesProxy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("useKubernetesProxy=%t", useKubernetesProxy), func(t *testing.T) {
+			redirectTarget := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("operator followed the redirect")
+			}))
+			defer redirectTarget.Close()
+
+			redirectingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Only the Kubernetes proxy mode sends the operator's token.
+				assert.Equal(t, useKubernetesProxy, r.Header.Get("Authorization") == "Bearer operator-token")
+				http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+			}))
+			defer redirectingServer.Close()
+
+			config := &rest.Config{Host: redirectingServer.URL, BearerToken: "operator-token"}
+			httpClient, err := rest.HTTPClientFor(config)
+			require.NoError(t, err)
+			mgr := &fakeHTTPManager{config: config, httpClient: httpClient}
+
+			serverURL, err := url.Parse(redirectingServer.URL)
+			require.NoError(t, err)
+			port, err := strconv.Atoi(serverURL.Port())
+			require.NoError(t, err)
+
+			rayCluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}}
+			dashboardClient, err := GetRayDashboardClientFunc(t.Context(), mgr, useKubernetesProxy)(rayCluster, serverURL.Host)
+			require.NoError(t, err)
+			_, err = dashboardClient.GetJobInfo(t.Context(), "test-job")
+			require.ErrorContains(t, err, "refusing to follow redirect")
+
+			serveProxyClient := GetRayHttpProxyClientFunc(mgr, useKubernetesProxy)(serverURL.Hostname(), "default", "test-pod", port)
+			err = serveProxyClient.CheckProxyActorHealth(t.Context())
+			require.ErrorContains(t, err, "refusing to follow redirect")
+		})
+	}
 }
