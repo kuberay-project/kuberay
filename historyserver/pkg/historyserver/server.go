@@ -68,19 +68,27 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
-				Transport: rt,
+				Timeout:       30 * time.Second,
+				Transport:     rt,
+				CheckRedirect: noFollowRedirect,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:       30 * time.Second,
+				CheckRedirect: noFollowRedirect,
 			}
 			handler.useKubernetesProxy = false
 		}
 	}
 	return handler, nil
+}
+
+// noFollowRedirect returns backend redirects to the browser without reusing
+// the Kubernetes credential-bearing transport against the redirect target.
+func noFollowRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {
