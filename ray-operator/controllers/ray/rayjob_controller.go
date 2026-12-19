@@ -31,6 +31,7 @@ import (
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/metrics"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils/dashboardclient"
+	utiltypes "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils/types"
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
 
@@ -38,6 +39,7 @@ const (
 	RayJobDefaultRequeueDuration    = 3 * time.Second
 	PythonUnbufferedEnvVarName      = "PYTHONUNBUFFERED"
 	DefaultSubmitterFinishedTimeout = 30 * time.Second
+	sidecarResultLookupTimeout      = 5 * time.Minute
 )
 
 // RayJobReconciler reconciles a RayJob object
@@ -220,16 +222,28 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		// Check the current status of RayCluster before submitting.
 		if clientURL := rayJobInstance.Status.DashboardURL; clientURL == "" {
 			if rayClusterInstance.Status.State != rayv1.Ready {
-				logger.Info("Wait for the RayCluster.Status.State to be ready before submitting the job.", "RayCluster", rayClusterInstance.Name, "State", rayClusterInstance.Status.State)
-				// The nonready RayCluster status should be reflected in the RayJob's status.
-				// Breaking from the switch statement will drop directly to the status update code
-				// and return a default requeue duration and no error.
-				rayJobInstance.Status.RayClusterStatus = rayClusterInstance.Status
-				break
+				allowEarlySidecarCheck := false
+				if rayJobInstance.Spec.SubmissionMode == rayv1.SidecarMode {
+					headPod, headErr := common.GetRayClusterHeadPod(ctx, r.Client, rayClusterInstance)
+					if headErr != nil {
+						logger.Error(headErr, "Failed to get Ray head pod while checking early SidecarMode completion", "RayCluster", rayClusterInstance.Name)
+						return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, headErr
+					}
+					allowEarlySidecarCheck = isSidecarSubmitterFinished(headPod, rayJobInstance)
+				}
+				if !allowEarlySidecarCheck {
+					logger.Info("Wait for the RayCluster.Status.State to be ready before submitting the job.", "RayCluster", rayClusterInstance.Name, "State", rayClusterInstance.Status.State)
+					// The nonready RayCluster status should be reflected in the RayJob's status.
+					// Breaking from the switch statement will drop directly to the status update code
+					// and return a default requeue duration and no error.
+					rayJobInstance.Status.RayClusterStatus = rayClusterInstance.Status
+					break
+				}
+				logger.Info("SidecarMode submitter finished before RayCluster became ready; proceeding to observe job result.", "RayCluster", rayClusterInstance.Name, "State", rayClusterInstance.Status.State)
 			}
 
 			if clientURL, err = utils.FetchHeadServiceURL(ctx, r.Client, rayClusterInstance, utils.DashboardPortName); err != nil || clientURL == "" {
-				logger.Error(err, "Failed to get the dashboard URL after the RayCluster is ready!", "RayCluster", rayClusterInstance.Name)
+				logger.Error(err, "Failed to get the dashboard URL for the RayCluster!", "RayCluster", rayClusterInstance.Name)
 				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
 			}
 			rayJobInstance.Status.DashboardURL = clientURL
@@ -296,11 +310,11 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
 			}
 
-			if checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJobInstance, finishedAt) {
+			if shouldUpdate {
 				break
 			}
 
-			if shouldUpdate {
+			if checkSubmitterFinishedTimeoutAndUpdateStatusIfNeeded(ctx, rayJobInstance, finishedAt) {
 				break
 			}
 		}
@@ -1106,41 +1120,35 @@ func (r *RayJobReconciler) checkSubmitterAndUpdateStatusIfNeeded(ctx context.Con
 		// Only check exit code when the feature gate is disabled.
 		// When SidecarSubmitterRestart is enabled, the container restarts on non-zero exit,
 		// so a terminated container is transient — not a permanent failure.
+		var fallbackMsg string
 		if !features.Enabled(features.SidecarSubmitterRestart) {
 			shouldUpdate, submitterContainerStatus = checkSidecarContainerStatus(headPod)
 			if shouldUpdate {
-				logger.Info("The submitter sidecar container has failed. Attempting to transition the status to `Failed`.",
+				logger.Info("The submitter sidecar container has failed. Checking Dashboard result before classifying.",
 					"Submitter sidecar container", submitterContainerStatus.Name, "Reason", submitterContainerStatus.State.Terminated.Reason, "Message", submitterContainerStatus.State.Terminated.Message)
-				rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusFailed
-				// The submitter sidecar container needs to wait for the user code to finish and retrieve its logs.
-				// Therefore, a failed Submitter sidecar container indicates that the submission itself has failed or the user code has thrown an error.
-				// If the failure is due to user code, the JobStatus and Job message will be updated accordingly from the previous reconciliation.
-				if rayJob.Status.JobStatus == rayv1.JobStatusFailed {
-					rayJob.Status.Reason = rayv1.AppFailed
-				} else {
-					rayJob.Status.Reason = rayv1.SubmissionFailed
-					rayJob.Status.Message = fmt.Sprintf("Ray head pod container %s terminated with exit code %d: %s",
-						submitterContainerStatus.Name, submitterContainerStatus.State.Terminated.ExitCode, submitterContainerStatus.State.Terminated.Reason)
-				}
+				fallbackMsg = fmt.Sprintf("Ray head pod container %s terminated with exit code %d: %s",
+					submitterContainerStatus.Name, submitterContainerStatus.State.Terminated.ExitCode, submitterContainerStatus.State.Terminated.Reason)
 			}
 		} else {
-			submitterBackoffLimit := int32(2)
-			if rayJob.Spec.SubmitterConfig != nil && rayJob.Spec.SubmitterConfig.BackoffLimit != nil {
-				submitterBackoffLimit = *rayJob.Spec.SubmitterConfig.BackoffLimit
-			}
+			submitterBackoffLimit := sidecarSubmitterBackoffLimit(rayJob)
 			shouldUpdate, submitterContainerStatus = checkIsRestartCountExceeded(headPod, submitterBackoffLimit)
 			if shouldUpdate {
-				logger.Info("The submitter sidecar container has exceeded the max restart count. Attempting to transition the status to `Failed`.",
+				logger.Info("The submitter sidecar container has exceeded the max restart count. Checking Dashboard result before classifying.",
 					"Submitter sidecar container", submitterContainerStatus.Name,
 					"RestartCount", submitterContainerStatus.RestartCount)
-				rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusFailed
-				if rayJob.Status.JobStatus == rayv1.JobStatusFailed {
-					rayJob.Status.Reason = rayv1.AppFailed
-				} else {
-					rayJob.Status.Reason = rayv1.SubmissionFailed
-					rayJob.Status.Message = fmt.Sprintf("Ray head pod submitter container %s terminated after exceeding the maximum restart count",
-						submitterContainerStatus.Name)
+				fallbackMsg = fmt.Sprintf("Ray head pod submitter container %s terminated after exceeding the maximum restart count",
+					submitterContainerStatus.Name)
+			}
+		}
+
+		if shouldUpdate {
+			var shouldRetry bool
+			shouldRetry, err = r.classifyFailedSidecarResult(ctx, rayJob, rayClusterInstance, submitterContainerStatus, fallbackMsg)
+			if err != nil {
+				if shouldRetry {
+					shouldUpdate = false
 				}
+				return
 			}
 		}
 
@@ -1207,6 +1215,100 @@ func getJobFinishedCondition(job *batchv1.Job) *batchv1.JobCondition {
 		}
 	}
 	return nil
+}
+
+func sidecarSubmitterBackoffLimit(rayJob *rayv1.RayJob) int32 {
+	if rayJob.Spec.SubmitterConfig != nil && rayJob.Spec.SubmitterConfig.BackoffLimit != nil {
+		return *rayJob.Spec.SubmitterConfig.BackoffLimit
+	}
+	return 2
+}
+
+func isSidecarSubmitterFinished(headPod *corev1.Pod, rayJob *rayv1.RayJob) bool {
+	if headPod == nil {
+		return false
+	}
+	for _, containerStatus := range headPod.Status.ContainerStatuses {
+		if containerStatus.Name != utils.SubmitterContainerName {
+			continue
+		}
+		if containerStatus.State.Terminated != nil {
+			if !features.Enabled(features.SidecarSubmitterRestart) || containerStatus.State.Terminated.ExitCode == 0 {
+				return true
+			}
+		}
+		if features.Enabled(features.SidecarSubmitterRestart) {
+			exceeded, _ := checkIsRestartCountExceeded(headPod, sidecarSubmitterBackoffLimit(rayJob))
+			return exceeded
+		}
+		return false
+	}
+	return false
+}
+
+// classifyFailedSidecarResult queries the Ray Dashboard before marking a nonzero
+// SidecarMode submitter exit as SubmissionFailed so terminal application outcomes
+// (including SUCCEEDED/STOPPED followed by a CLI/log-tail error) are preserved.
+func (r *RayJobReconciler) classifyFailedSidecarResult(
+	ctx context.Context,
+	rayJob *rayv1.RayJob,
+	rayCluster *rayv1.RayCluster,
+	submitterStatus *corev1.ContainerStatus,
+	fallbackMsg string,
+) (shouldRetry bool, err error) {
+	logger := ctrl.LoggerFrom(ctx)
+	if !rayv1.IsJobTerminal(rayJob.Status.JobStatus) {
+		var jobInfo *utiltypes.RayJobInfo
+		jobNotFound := false
+		dashboardClient, lookupErr := r.dashboardClientFunc(rayCluster, rayJob.Status.DashboardURL)
+		if lookupErr == nil {
+			jobInfo, lookupErr = dashboardClient.GetJobInfo(ctx, rayJob.Status.JobId)
+			jobNotFound = errors.IsBadRequest(lookupErr)
+		}
+		if lookupErr == nil {
+			if jobInfo == nil || jobInfo.JobStatus == "" {
+				lookupErr = fmt.Errorf("dashboard returned no job status for %s", rayJob.Status.JobId)
+			} else if !rayv1.IsJobTerminal(jobInfo.JobStatus) {
+				lookupErr = fmt.Errorf("dashboard still reports %s after submitter failure", jobInfo.JobStatus)
+			} else {
+				rayJob.Status.JobStatus = jobInfo.JobStatus
+				rayJob.Status.Message = jobInfo.Message
+			}
+		}
+		if lookupErr != nil && !jobNotFound {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			var finishedAt metav1.Time
+			if submitterStatus != nil {
+				if submitterStatus.State.Terminated != nil {
+					finishedAt = submitterStatus.State.Terminated.FinishedAt
+				} else if submitterStatus.LastTerminationState.Terminated != nil {
+					finishedAt = submitterStatus.LastTerminationState.Terminated.FinishedAt
+				}
+			}
+			if !finishedAt.IsZero() && time.Now().Before(finishedAt.Add(sidecarResultLookupTimeout)) {
+				return true, lookupErr
+			}
+			fallbackMsg = fmt.Sprintf("%s; result lookup could not be confirmed within %s of sidecar exit (finishedAt=%s): %v",
+				fallbackMsg, sidecarResultLookupTimeout, finishedAt.String(), lookupErr)
+			logger.Error(lookupErr, "Sidecar result lookup budget exhausted; falling back to SubmissionFailed", "FinishedAt", finishedAt)
+		}
+	}
+
+	switch rayJob.Status.JobStatus {
+	case rayv1.JobStatusSucceeded, rayv1.JobStatusStopped:
+		rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusComplete
+		rayJob.Status.Reason = ""
+	case rayv1.JobStatusFailed:
+		rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusFailed
+		rayJob.Status.Reason = rayv1.AppFailed
+	default:
+		rayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusFailed
+		rayJob.Status.Reason = rayv1.SubmissionFailed
+		rayJob.Status.Message = fallbackMsg
+	}
+	return false, nil
 }
 
 func checkSidecarContainerStatus(headPod *corev1.Pod) (bool, *corev1.ContainerStatus) {
