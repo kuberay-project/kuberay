@@ -3256,6 +3256,124 @@ func TestBuildCollectorContainerAndPodInjection(t *testing.T) {
 	assert.Equal(t, utils.DEFAULT_RAY_EXPOSABLE_EVENT_TYPES, workerEventTypesV2Env.Value)
 }
 
+func TestCollectorInjectionCustomTempDir(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayClusterHistoryServer, true)
+	ctx := context.Background()
+	fqdnRayIP := "test-cluster-head-svc.default.svc.cluster.local"
+
+	newCluster := func(params map[string]string, volumes []corev1.Volume, mounts []corev1.VolumeMount, collectorEnv []corev1.EnvVar) *rayv1.RayCluster {
+		return &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "default",
+			},
+			Spec: rayv1.RayClusterSpec{
+				HistoryServerOptions: &rayv1.HistoryServerOptions{
+					CollectorOptions: &rayv1.CollectorOptions{
+						Image: new("quay.io/kuberay/collector:latest"),
+						Env:   collectorEnv,
+					},
+				},
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					RayStartParams: params,
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: volumes,
+							Containers: []corev1.Container{
+								{
+									Name:         "ray-head",
+									Image:        "rayproject/ray:latest",
+									VolumeMounts: mounts,
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("default temp-dir keeps /tmp/ray without RAY_TMP_ROOT", func(t *testing.T) {
+		cluster := newCluster(map[string]string{}, nil, nil, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		assert.True(t, utils.VolumeExists(RayLogVolumeName, pod.Spec.Volumes))
+		assert.False(t, utils.EnvVarExists(RayTmpRootEnvVar, pod.Spec.Containers[1].Env))
+		assert.Equal(t, RayLogVolumeMountPath, pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+	})
+
+	t.Run("custom temp-dir without user mount creates shared emptyDir and sets RAY_TMP_ROOT", func(t *testing.T) {
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray/"}, nil, nil, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		rayTmpEnv, ok := utils.EnvVarByName(RayTmpRootEnvVar, pod.Spec.Containers[1].Env)
+		assert.True(t, ok)
+		assert.Equal(t, "/mnt/ray", rayTmpEnv.Value)
+		assert.Equal(t, RayLogVolumeName, pod.Spec.Containers[1].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+		assert.True(t, checkIfVolumeMounted(&pod.Spec.Containers[utils.RayContainerIndex], "/mnt/ray"))
+	})
+
+	t.Run("custom temp-dir reuses most specific existing mount including subPath", func(t *testing.T) {
+		volumes := []corev1.Volume{
+			{Name: "user-root", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "user-logs", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		}
+		mounts := []corev1.VolumeMount{
+			{Name: "user-root", MountPath: "/mnt"},
+			{Name: "user-logs", MountPath: "/mnt/ray", SubPath: "session-data"},
+		}
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray/logs"}, volumes, mounts, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		rayTmpEnv, ok := utils.EnvVarByName(RayTmpRootEnvVar, pod.Spec.Containers[1].Env)
+		assert.True(t, ok)
+		assert.Equal(t, "/mnt/ray/logs", rayTmpEnv.Value)
+		assert.False(t, utils.VolumeExists(RayLogVolumeName, pod.Spec.Volumes))
+		assert.False(t, utils.VolumeExists(RayHistorySessionVolumeName, pod.Spec.Volumes))
+		assert.Len(t, pod.Spec.Containers[1].VolumeMounts, 1)
+		assert.Equal(t, "user-logs", pod.Spec.Containers[1].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+		assert.Equal(t, "session-data", pod.Spec.Containers[1].VolumeMounts[0].SubPath)
+	})
+
+	t.Run("existing unrelated ray-logs volume does not collide", func(t *testing.T) {
+		volumes := []corev1.Volume{
+			{Name: RayLogVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		}
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray"}, volumes, nil, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		assert.True(t, utils.VolumeExists(RayHistorySessionVolumeName, pod.Spec.Volumes))
+		assert.Equal(t, RayHistorySessionVolumeName, pod.Spec.Containers[1].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+	})
+
+	t.Run("explicit user RAY_TMP_ROOT is preserved without duplication", func(t *testing.T) {
+		collectorEnv := []corev1.EnvVar{
+			{Name: RayTmpRootEnvVar, Value: "/custom/override"},
+		}
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray"}, nil, nil, collectorEnv)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		count := 0
+		val := ""
+		for _, env := range pod.Spec.Containers[1].Env {
+			if env.Name == RayTmpRootEnvVar {
+				count++
+				val = env.Value
+			}
+		}
+		assert.Equal(t, 1, count)
+		assert.Equal(t, "/custom/override", val)
+	})
+}
+
 func TestBuildCollectorContainerSecurityContext(t *testing.T) {
 	fqdnRayIP := "test-cluster-head-svc.default.svc.cluster.local"
 	baseOptions := func() *rayv1.CollectorOptions {

@@ -689,3 +689,11 @@ func TestAtomicInt64Type(t *testing.T) {
 	x.Store(5)
 	assert.Equal(t, int64(5), x.Load())
 }
+
+func TestNewEventCollectorDefaultDataDirUsesRayTmpRoot(t *testing.T) {
+	customRoot := filepath.Join(t.TempDir(), "custom-ray")
+	t.Setenv("RAY_TMP_ROOT", customRoot)
+
+	ec := NewEventCollector(&mockWriter{}, "history", filepath.Join(customRoot, "session_latest"), "node-1", "cluster", "ns", "session_abc", "", "", Options{})
+	assert.Equal(t, filepath.Join(customRoot, "event-data"), ec.dataDir)
+}
