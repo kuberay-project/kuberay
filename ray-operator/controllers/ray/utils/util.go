@@ -925,11 +925,10 @@ func IsHTTPRouteReady(gatewayInstance *gwv1.Gateway, httpRouteInstance *gwv1.HTT
 			continue
 		}
 		// After a weight change, True conditions can still refer to the previous split.
-		isCurrentAndTrue := func(conditionType gwv1.RouteConditionType) bool {
-			condition := meta.FindStatusCondition(parent.Conditions, string(conditionType))
-			return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == httpRouteInstance.Generation
-		}
-		if isCurrentAndTrue(gwv1.RouteConditionAccepted) && isCurrentAndTrue(gwv1.RouteConditionResolvedRefs) {
+		acceptedCond := meta.FindStatusCondition(parent.Conditions, string(gwv1.RouteConditionAccepted))
+		resolvedCond := meta.FindStatusCondition(parent.Conditions, string(gwv1.RouteConditionResolvedRefs))
+		if acceptedCond != nil && acceptedCond.Status == metav1.ConditionTrue && acceptedCond.ObservedGeneration == httpRouteInstance.Generation &&
+			resolvedCond != nil && resolvedCond.Status == metav1.ConditionTrue && resolvedCond.ObservedGeneration == httpRouteInstance.Generation {
 			return true
 		}
 	}
