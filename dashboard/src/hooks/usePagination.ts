@@ -21,11 +21,11 @@ export const usePagination = ({
   currentPage,
   siblingCount = 2,
 }: PaginationParams) => {
-  const paginationRange = useMemo(() => {
+  return useMemo<(number | typeof DOTS)[]>(() => {
     const totalPageCount = Math.ceil(totalCount / pageSize);
 
-    // Pages count is determined as siblingCount + firstPage + lastPage + currentPage + 2*DOTS
-    const totalPageNumbers = siblingCount + 5;
+    // Count siblings on both sides, the current page, both endpoints, and two ellipses.
+    const totalPageNumbers = 2 * siblingCount + 5;
 
     /*
             Case 1:
@@ -77,11 +77,7 @@ export const usePagination = ({
       return [firstPageIndex, DOTS, ...rightRange];
     }
 
-    if (shouldShowLeftDots && shouldShowRightDots) {
-      const middleRange = range(leftSiblingIndex, rightSiblingIndex);
-      return [firstPageIndex, DOTS, ...middleRange, DOTS, lastPageIndex];
-    }
+    const middleRange = range(leftSiblingIndex, rightSiblingIndex);
+    return [firstPageIndex, DOTS, ...middleRange, DOTS, lastPageIndex];
   }, [totalCount, pageSize, currentPage, siblingCount]);
-
-  return paginationRange;
 };
