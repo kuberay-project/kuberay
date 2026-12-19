@@ -4,8 +4,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DOTS, usePagination } from "./usePagination.ts";
 
-function getPages(options) {
-  let pages;
+function getPages(options: Parameters<typeof usePagination>[0]) {
+  let pages: ReturnType<typeof usePagination> | undefined;
   function PaginationProbe() {
     pages = usePagination(options);
     return null;
