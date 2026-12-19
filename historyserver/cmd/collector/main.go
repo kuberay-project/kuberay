@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +43,7 @@ func main() {
 	dashboardAddress := defaultDashboardAddress
 
 	// Event collector disk-first storage flags.
-	eventDataDir := "/tmp/ray/event-data"
+	eventDataDir := filepath.Join(utils.GetTmpRayRoot(), "event-data")
 	eventRotationInterval := 5 * time.Minute
 	eventMaxFileSizeMB := 100
 	eventMaxDiskMB := 200

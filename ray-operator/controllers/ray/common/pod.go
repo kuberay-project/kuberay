@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,8 +28,11 @@ const (
 	SharedMemoryVolumeName      = "shared-mem"
 	SharedMemoryVolumeMountPath = "/dev/shm"
 	PlasmaDirectoryParamKey     = "plasma-directory"
+	TempDirParamKey             = "temp-dir"
 	RayLogVolumeName            = "ray-logs"
 	RayLogVolumeMountPath       = "/tmp/ray"
+	RayHistorySessionVolumeName = "ray-history-session"
+	RayTmpRootEnvVar            = "RAY_TMP_ROOT"
 	AutoscalerContainerName     = "autoscaler"
 	RayHeadContainer            = "ray-head"
 	ObjectStoreMemoryKey        = "object-store-memory"
@@ -908,8 +912,14 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	}
 	if features.Enabled(features.RayClusterHistoryServer) {
 		if collectorContainerIndex := getCollectorContainerIndex(pod); collectorContainerIndex != -1 {
-			addEmptyDir(ctx, &pod.Spec.Containers[utils.RayContainerIndex], &pod, RayLogVolumeName, RayLogVolumeMountPath, corev1.StorageMediumDefault)
-			addEmptyDir(ctx, &pod.Spec.Containers[collectorContainerIndex], &pod, RayLogVolumeName, RayLogVolumeMountPath, corev1.StorageMediumDefault)
+			sessionRoot := raySessionRoot(rayStartParams)
+			shareRaySessionVolume(ctx, &pod, collectorContainerIndex, sessionRoot)
+			if sessionRoot != RayLogVolumeMountPath && !utils.EnvVarExists(RayTmpRootEnvVar, pod.Spec.Containers[collectorContainerIndex].Env) {
+				pod.Spec.Containers[collectorContainerIndex].Env = append(
+					pod.Spec.Containers[collectorContainerIndex].Env,
+					corev1.EnvVar{Name: RayTmpRootEnvVar, Value: sessionRoot},
+				)
+			}
 		}
 	}
 
@@ -1611,6 +1621,46 @@ func convertParamMap(rayStartParams map[string]string) (s string) {
 		}
 	}
 	return flags.String()
+}
+
+func raySessionRoot(rayStartParams map[string]string) string {
+	if root := strings.Trim(strings.TrimSpace(rayStartParams[TempDirParamKey]), "'\""); root != "" {
+		return path.Clean(root)
+	}
+	return RayLogVolumeMountPath
+}
+
+// shareRaySessionVolume ensures the sidecar container can read the Ray session root.
+// It reuses the most specific existing volume mount on the Ray container covering root
+// (including subPath) so an injected emptyDir does not shadow session files.
+func shareRaySessionVolume(ctx context.Context, pod *corev1.Pod, sidecarIndex int, root string) {
+	rayContainer := &pod.Spec.Containers[utils.RayContainerIndex]
+	var mount *corev1.VolumeMount
+	bestLen := -1
+	for i := range rayContainer.VolumeMounts {
+		m := &rayContainer.VolumeMounts[i]
+		mountPath := path.Clean(m.MountPath)
+		if root == mountPath || mountPath == "/" || strings.HasPrefix(root, mountPath+"/") {
+			if len(mountPath) > bestLen {
+				mount = m
+				bestLen = len(mountPath)
+			}
+		}
+	}
+	if mount != nil {
+		sidecar := &pod.Spec.Containers[sidecarIndex]
+		if !checkIfVolumeMounted(sidecar, mount.MountPath) {
+			sidecar.VolumeMounts = append(sidecar.VolumeMounts, *mount.DeepCopy())
+		}
+		return
+	}
+
+	volumeName := RayLogVolumeName
+	if checkIfVolumeExists(pod, volumeName) {
+		volumeName = RayHistorySessionVolumeName
+	}
+	addEmptyDir(ctx, rayContainer, pod, volumeName, root, corev1.StorageMediumDefault)
+	addEmptyDir(ctx, &pod.Spec.Containers[sidecarIndex], pod, volumeName, root, corev1.StorageMediumDefault)
 }
 
 // addEmptyDir adds an emptyDir volume to the pod and a corresponding volume mount to the container
