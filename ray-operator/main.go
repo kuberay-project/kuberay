@@ -441,7 +441,7 @@ func main() {
 			Reasons: config.NodeEventForwarder.Reasons,
 			Types:   config.NodeEventForwarder.Types,
 		}
-		eventForwarder, err := ray.NewEventForwarderReconciler(mgr, eventForwarderOptions)
+		eventForwarder, err := ray.NewEventForwarderReconciler(mgr, eventForwarderOptions, watchNamespaceLabelSelector)
 		exitOnError(err, "unable to create controller", "controller", "EventForwarder")
 		exitOnError(eventForwarder.SetupWithManager(mgr, config.ReconcileConcurrency),
 			"unable to setup controller", "controller", "EventForwarder")

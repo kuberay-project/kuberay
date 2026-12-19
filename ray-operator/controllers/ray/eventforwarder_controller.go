@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -104,6 +105,11 @@ type EventForwarderReconciler struct {
 
 	filter eventFilter
 
+	// namespaceSelector restricts forwarding to RayClusters in matching namespaces.
+	// nil matches every namespace. The manager cache is cluster-wide when
+	// --watch-namespace-selector is used, so this must be enforced explicitly.
+	namespaceSelector labels.Selector
+
 	mu sync.Mutex
 
 	// forwarded tracks, per source Event object, the occurrence that was last
@@ -142,7 +148,7 @@ func (r *EventForwarderReconciler) eventPredicate() predicate.Predicate {
 
 // NewEventForwarderReconciler returns a new EventForwarderReconciler or an error
 // if the options are invalid.
-func NewEventForwarderReconciler(mgr manager.Manager, options EventForwarderOptions) (*EventForwarderReconciler, error) {
+func NewEventForwarderReconciler(mgr manager.Manager, options EventForwarderOptions, namespaceSelector labels.Selector) (*EventForwarderReconciler, error) {
 	if err := options.Validate(); err != nil {
 		return nil, err
 	}
@@ -152,6 +158,7 @@ func NewEventForwarderReconciler(mgr manager.Manager, options EventForwarderOpti
 		Recorder:  mgr.GetEventRecorder("kuberay-node-event-forwarder"),
 		filter:    newEventFilter(options),
 		forwarded: make(map[types.NamespacedName]forwardedRecord),
+		namespaceSelector: namespaceSelector,
 	}, nil
 }
 
@@ -273,6 +280,13 @@ func (r *EventForwarderReconciler) resolveTargets(ctx context.Context, clusterKe
 	var targets []client.Object
 
 	for clusterKey := range clusterKeys {
+		matches, err := utils.NamespaceMatchesSelector(ctx, r.Client, r.namespaceSelector, clusterKey.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		if !matches {
+			continue
+		}
 		cluster := &rayv1.RayCluster{}
 		if err := r.Get(ctx, clusterKey, cluster); err != nil {
 			if errors.IsNotFound(err) {
