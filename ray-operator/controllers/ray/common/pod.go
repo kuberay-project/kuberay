@@ -1568,7 +1568,7 @@ func getResourcesMap(rayStartParams map[string]string) (map[string]float64, erro
 	} else {
 		// Trim any surrounding quotes (single, double, or backticks) and spaces
 		resourcesStr = strings.Trim(resourcesStr, "'\"` ")
-		// Unescape shell-quoted JSON, e.g. "{\"CPU\": 1}"; plain JSON fails Unquote and is kept as is.
+		// Unescape shell-quoted JSON, e.g. "{\"Custom1\": 1}".
 		if unquoted, err := strconv.Unquote(`"` + resourcesStr + `"`); err == nil {
 			resourcesStr = unquoted
 		}

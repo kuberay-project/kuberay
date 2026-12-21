@@ -2482,6 +2482,19 @@ func TestGenerateRayStartCommand(t *testing.T) {
 			expected: `ray start --head  --resources='{"custom_resource":2,"neuron_cores":4}' `,
 		},
 		{
+			name:     "WorkerNode with GPU and existing resources in escaped JSON",
+			nodeType: rayv1.WorkerNode,
+			rayStartParams: map[string]string{
+				"resources": `"{\"custom_resource\":2}"`,
+			},
+			resource: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/gpu": resource.MustParse("2"),
+				},
+			},
+			expected: `ray start  --num-gpus=2  --resources="{\"custom_resource\":2}" `,
+		},
+		{
 			name:     "HeadNode with existing neuron_cores resources",
 			nodeType: rayv1.HeadNode,
 			rayStartParams: map[string]string{
