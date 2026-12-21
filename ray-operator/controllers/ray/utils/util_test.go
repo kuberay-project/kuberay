@@ -3,7 +3,10 @@ package utils
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +16,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -2640,4 +2645,47 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+// proxyModeManager provides the two things the Ray HTTP client constructors read from the manager.
+type proxyModeManager struct {
+	manager.Manager
+	apiServerURL string
+}
+
+func (m *proxyModeManager) GetHTTPClient() *http.Client { return &http.Client{} }
+func (m *proxyModeManager) GetConfig() *rest.Config     { return &rest.Config{Host: m.apiServerURL} }
+
+// In Kubernetes proxy mode the clients carry the operator's credentials, so a redirect relayed from a
+// Ray head must come back as an error and no request may reach the redirect target.
+func TestRayHTTPClientsDoNotFollowRedirectsInKubernetesProxyMode(t *testing.T) {
+	var targetRequests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetRequests.Add(1)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer target.Close()
+
+	// Stands in for the API server proxy relaying the Ray head's response.
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer apiServer.Close()
+
+	ctx := context.Background()
+	mgr := &proxyModeManager{apiServerURL: apiServer.URL}
+	rayCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "raycluster", Namespace: "default"},
+		Status:     rayv1.RayClusterStatus{Head: rayv1.HeadInfo{ServiceName: "raycluster-head-svc"}},
+	}
+
+	dashboardClient, err := GetRayDashboardClientFunc(ctx, mgr, true)(rayCluster, "")
+	require.NoError(t, err)
+	_, err = dashboardClient.GetServeDetails(ctx)
+	require.ErrorContains(t, err, "302 Found")
+
+	httpProxyClient := GetRayHttpProxyClientFunc(mgr, true)("", "default", "head-pod", 8000)
+	require.ErrorContains(t, httpProxyClient.CheckProxyActorHealth(ctx), "302 Found")
+
+	assert.Zero(t, targetRequests.Load())
 }

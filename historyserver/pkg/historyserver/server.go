@@ -68,8 +68,9 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
-				Transport: rt,
+				Timeout:       30 * time.Second,
+				Transport:     rt,
+				CheckRedirect: doNotFollowRedirects,
 			}
 			handler.useKubernetesProxy = true
 		} else {
@@ -81,6 +82,13 @@ func NewServerHandler(
 		}
 	}
 	return handler, nil
+}
+
+// doNotFollowRedirects returns 3xx responses as they are instead of following them.
+// The Ray head runs a user-supplied image and can redirect anywhere, and the Kubernetes
+// transport would attach the History Server's credentials to the redirected request.
+func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {

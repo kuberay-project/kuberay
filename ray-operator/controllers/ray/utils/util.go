@@ -1118,6 +1118,7 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 			}
 			// Use the manager transport for TLS and API server authentication.
 			httpClient.Transport = mgr.GetHTTPClient().Transport
+			httpClient.CheckRedirect = doNotFollowRedirects
 			dashboardURL = fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s:dashboard/proxy", mgr.GetConfig().Host, rayCluster.Namespace, headSvcName)
 		}
 		dashboardClient.InitClient(httpClient, dashboardURL, authToken)
@@ -1136,6 +1137,7 @@ func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) fun
 		if useKubernetesProxy {
 			// Use the manager's transport for TLS and API server authentication.
 			httpClient.Transport = mgr.GetHTTPClient().Transport
+			httpClient.CheckRedirect = doNotFollowRedirects
 			httpProxyURL = fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%d/proxy/", mgr.GetConfig().Host, podNamespace, podName, port)
 		}
 
@@ -1144,6 +1146,13 @@ func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) fun
 			httpProxyURL: httpProxyURL,
 		}
 	}
+}
+
+// doNotFollowRedirects returns 3xx responses as they are instead of following them.
+// The Ray head runs a user-supplied image and can redirect anywhere, and the manager's
+// transport would attach the operator's credentials to the redirected request.
+func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // rayHTTPClientTimeout returns the request deadline for Ray HTTP clients.
