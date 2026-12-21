@@ -112,6 +112,16 @@ func (r *RayCronJobReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		return ctrl.Result{RequeueAfter: scheduleTime.Sub(now)}, nil
 	}
 
+	// If multiple schedules were missed (for example while suspended or while the
+	// operator was down), only create the RayJob for the most recent missed tick.
+	for {
+		nextScheduleTime := schedule.Next(scheduleTime)
+		if nextScheduleTime.After(now) {
+			break
+		}
+		scheduleTime = nextScheduleTime
+	}
+
 	// create ray job
 	rayJob, err := r.constructRayJob(rayCronJobInstance, scheduleTime)
 	if err != nil {

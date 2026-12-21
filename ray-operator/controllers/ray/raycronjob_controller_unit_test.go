@@ -268,6 +268,64 @@ func TestRayCronJobReconcile_CreateRayJob(t *testing.T) {
 		expectedScheduleTime, updatedCronJob.Status.LastScheduleTime.Time)
 }
 
+func TestRayCronJobReconcile_MissedSchedulesScheduleOnlyLatest(t *testing.T) {
+	ctx := context.Background()
+
+	cronSchedule := "*/5 * * * *" // Every 5 minutes
+	lastScheduleTime := metav1.NewTime(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	fakeCurrTime := time.Date(2024, 1, 1, 0, 22, 30, 0, time.UTC)
+
+	rayCronJob := rayCronJobTemplate("test-cronjob", "default", cronSchedule)
+	rayCronJob.Status.LastScheduleTime = &lastScheduleTime
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRuntimeObjects(rayCronJob).
+		WithStatusSubresource(rayCronJob).
+		Build()
+
+	reconciler := &RayCronJobReconciler{
+		Client:   fakeClient,
+		Scheme:   scheme,
+		Recorder: &events.FakeRecorder{},
+		clock:    clocktesting.NewFakeClock(fakeCurrTime),
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-cronjob", Namespace: "default"}}
+
+	result, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+
+	expectedScheduleTime := time.Date(2024, 1, 1, 0, 20, 0, 0, time.UTC)
+	parsedSchedule, err := cron.ParseStandard(cronSchedule)
+	require.NoError(t, err)
+	expectedNextSchedule := parsedSchedule.Next(expectedScheduleTime)
+	assert.Equal(t, expectedNextSchedule.Sub(fakeCurrTime), result.RequeueAfter)
+
+	rayJobList := &rayv1.RayJobList{}
+	require.NoError(t, fakeClient.List(ctx, rayJobList))
+	require.Len(t, rayJobList.Items, 1, "only the most recent missed tick should create a RayJob")
+	rayJob := rayJobList.Items[0]
+	assert.Equal(t, expectedScheduleTime.UTC().Format(time.RFC3339), rayJob.Annotations[utils.RayCronJobTimestampAnnotationKey])
+	assert.Equal(t, getRayJobName("test-cronjob", expectedScheduleTime), rayJob.Name)
+
+	updatedCronJob := &rayv1.RayCronJob{}
+	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, updatedCronJob))
+	require.NotNil(t, updatedCronJob.Status.LastScheduleTime)
+	assert.True(t, expectedScheduleTime.Equal(updatedCronJob.Status.LastScheduleTime.Time))
+
+	// A second reconcile at the same time must not replay older missed ticks.
+	result, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	assert.Equal(t, expectedNextSchedule.Sub(fakeCurrTime), result.RequeueAfter)
+	rayJobList = &rayv1.RayJobList{}
+	require.NoError(t, fakeClient.List(ctx, rayJobList))
+	assert.Len(t, rayJobList.Items, 1, "older missed ticks must not create more RayJobs")
+}
+
 func TestRayCronJobReconcile_Suspend(t *testing.T) {
 	ctx := context.Background()
 
