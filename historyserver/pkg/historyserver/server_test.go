@@ -2,6 +2,8 @@ package historyserver
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -15,10 +17,10 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 )
 
-// In Kubernetes proxy mode the proxy client carries the History Server's Kubernetes credentials, so a
-// redirect relayed from a live cluster must go back to the caller as it is and no request may reach the
-// redirect target.
-func TestRedirectRequestDoesNotFollowRedirectsInKubernetesProxyMode(t *testing.T) {
+// A redirect from a live cluster must go back to the caller as it is, and no request may reach the
+// redirect target. In Kubernetes proxy mode the proxy client also carries the History Server's
+// Kubernetes credentials.
+func TestRedirectRequestDoesNotFollowRedirects(t *testing.T) {
 	var targetRequests atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetRequests.Add(1)
@@ -26,23 +28,40 @@ func TestRedirectRequestDoesNotFollowRedirectsInKubernetesProxyMode(t *testing.T
 	}))
 	defer target.Close()
 
-	// Stands in for the API server proxy relaying the Ray head's response.
-	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Stands in for the Ray head, or for the API server proxy relaying the Ray head's response.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
-	defer apiServer.Close()
+	defer redirector.Close()
 
-	clientManager := &ClientManager{configs: []*rest.Config{{Host: apiServer.URL}}}
-	handler, err := NewServerHandler(&types.RayHistoryServerConfig{}, "", nil, clientManager, nil, true, false, true)
-	require.NoError(t, err)
+	for _, useKubernetesProxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("useKubernetesProxy=%t", useKubernetesProxy), func(t *testing.T) {
+			targetRequests.Store(0)
 
-	req := restful.NewRequest(httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v0/tasks", nil))
-	req.SetAttribute(ATTRIBUTE_SERVICE_NAME, ServiceInfo{ServiceName: "raycluster-head-svc", Namespace: "default", Port: 8265})
-	recorder := httptest.NewRecorder()
+			clientManager := &ClientManager{configs: []*rest.Config{{Host: redirector.URL}}}
+			handler, err := NewServerHandler(&types.RayHistoryServerConfig{}, "", nil, clientManager, nil, useKubernetesProxy, false, true)
+			require.NoError(t, err)
 
-	handler.redirectRequest(req, restful.NewResponse(recorder))
+			if !useKubernetesProxy {
+				// Direct mode addresses the head by its in-cluster DNS name; send that connection to the redirector.
+				transport := &http.Transport{
+					DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, network, redirector.Listener.Addr().String())
+					},
+				}
+				defer transport.CloseIdleConnections()
+				handler.httpClient.Transport = transport
+			}
 
-	assert.Equal(t, http.StatusFound, recorder.Code)
-	assert.Equal(t, target.URL, recorder.Header().Get("Location"))
-	assert.Zero(t, targetRequests.Load())
+			req := restful.NewRequest(httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v0/tasks", nil))
+			req.SetAttribute(ATTRIBUTE_SERVICE_NAME, ServiceInfo{ServiceName: "raycluster-head-svc", Namespace: "default", Port: 8265})
+			recorder := httptest.NewRecorder()
+
+			handler.redirectRequest(req, restful.NewResponse(recorder))
+
+			assert.Equal(t, http.StatusFound, recorder.Code)
+			assert.Equal(t, target.URL, recorder.Header().Get("Location"))
+			assert.Zero(t, targetRequests.Load())
+		})
+	}
 }

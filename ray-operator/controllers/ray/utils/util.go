@@ -1102,7 +1102,8 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 		}
 
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: doNotFollowRedirects,
 		}
 		dashboardURL := fmt.Sprintf("http://%s", url)
 
@@ -1118,7 +1119,6 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 			}
 			// Use the manager transport for TLS and API server authentication.
 			httpClient.Transport = mgr.GetHTTPClient().Transport
-			httpClient.CheckRedirect = doNotFollowRedirects
 			dashboardURL = fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s:dashboard/proxy", mgr.GetConfig().Host, rayCluster.Namespace, headSvcName)
 		}
 		dashboardClient.InitClient(httpClient, dashboardURL, authToken)
@@ -1130,14 +1130,14 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 	return func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: doNotFollowRedirects,
 		}
 		httpProxyURL := fmt.Sprintf("http://%s:%d/", hostIp, port)
 
 		if useKubernetesProxy {
 			// Use the manager's transport for TLS and API server authentication.
 			httpClient.Transport = mgr.GetHTTPClient().Transport
-			httpClient.CheckRedirect = doNotFollowRedirects
 			httpProxyURL = fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%d/proxy/", mgr.GetConfig().Host, podNamespace, podName, port)
 		}
 
@@ -1149,8 +1149,9 @@ func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) fun
 }
 
 // doNotFollowRedirects returns 3xx responses as they are instead of following them.
-// The Ray head runs a user-supplied image and can redirect anywhere, and the manager's
-// transport would attach the operator's credentials to the redirected request.
+// The Ray head runs a user-supplied image and can redirect anywhere, so following a redirect
+// would let it choose where the operator sends requests. In Kubernetes proxy mode the manager's
+// transport would also attach the operator's credentials to the redirected request.
 func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }

@@ -76,7 +76,8 @@ func NewServerHandler(
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:       30 * time.Second,
+				CheckRedirect: doNotFollowRedirects,
 			}
 			handler.useKubernetesProxy = false
 		}
@@ -85,8 +86,10 @@ func NewServerHandler(
 }
 
 // doNotFollowRedirects returns 3xx responses as they are instead of following them.
-// The Ray head runs a user-supplied image and can redirect anywhere, and the Kubernetes
-// transport would attach the History Server's credentials to the redirected request.
+// The Ray head runs a user-supplied image and can redirect anywhere, so following a redirect
+// would let it choose where the History Server sends requests and what it returns to the caller.
+// In Kubernetes proxy mode the Kubernetes transport would also attach the History Server's
+// credentials to the redirected request.
 func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }

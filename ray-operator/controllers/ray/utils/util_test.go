@@ -3,9 +3,12 @@ package utils
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -2656,9 +2659,9 @@ type proxyModeManager struct {
 func (m *proxyModeManager) GetHTTPClient() *http.Client { return &http.Client{} }
 func (m *proxyModeManager) GetConfig() *rest.Config     { return &rest.Config{Host: m.apiServerURL} }
 
-// In Kubernetes proxy mode the clients carry the operator's credentials, so a redirect relayed from a
-// Ray head must come back as an error and no request may reach the redirect target.
-func TestRayHTTPClientsDoNotFollowRedirectsInKubernetesProxyMode(t *testing.T) {
+// A redirect from a Ray head must come back as an error, and no request may reach the redirect target.
+// In Kubernetes proxy mode the clients also carry the operator's credentials.
+func TestRayHTTPClientsDoNotFollowRedirects(t *testing.T) {
 	var targetRequests atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetRequests.Add(1)
@@ -2666,26 +2669,37 @@ func TestRayHTTPClientsDoNotFollowRedirectsInKubernetesProxyMode(t *testing.T) {
 	}))
 	defer target.Close()
 
-	// Stands in for the API server proxy relaying the Ray head's response.
-	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Stands in for the Ray head, or for the API server proxy relaying the Ray head's response.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
-	defer apiServer.Close()
+	defer redirector.Close()
+
+	redirectorURL, err := url.Parse(redirector.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(redirectorURL.Port())
+	require.NoError(t, err)
 
 	ctx := context.Background()
-	mgr := &proxyModeManager{apiServerURL: apiServer.URL}
+	mgr := &proxyModeManager{apiServerURL: redirector.URL}
 	rayCluster := &rayv1.RayCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "raycluster", Namespace: "default"},
 		Status:     rayv1.RayClusterStatus{Head: rayv1.HeadInfo{ServiceName: "raycluster-head-svc"}},
 	}
 
-	dashboardClient, err := GetRayDashboardClientFunc(ctx, mgr, true)(rayCluster, "")
-	require.NoError(t, err)
-	_, err = dashboardClient.GetServeDetails(ctx)
-	require.ErrorContains(t, err, "302 Found")
+	for _, useKubernetesProxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("useKubernetesProxy=%t", useKubernetesProxy), func(t *testing.T) {
+			targetRequests.Store(0)
 
-	httpProxyClient := GetRayHttpProxyClientFunc(mgr, true)("", "default", "head-pod", 8000)
-	require.ErrorContains(t, httpProxyClient.CheckProxyActorHealth(ctx), "302 Found")
+			dashboardClient, err := GetRayDashboardClientFunc(ctx, mgr, useKubernetesProxy)(rayCluster, redirectorURL.Host)
+			require.NoError(t, err)
+			_, err = dashboardClient.GetServeDetails(ctx)
+			require.ErrorContains(t, err, "302 Found")
 
-	assert.Zero(t, targetRequests.Load())
+			httpProxyClient := GetRayHttpProxyClientFunc(mgr, useKubernetesProxy)(redirectorURL.Hostname(), "default", "head-pod", port)
+			require.ErrorContains(t, httpProxyClient.CheckProxyActorHealth(ctx), "302 Found")
+
+			assert.Zero(t, targetRequests.Load())
+		})
+	}
 }
