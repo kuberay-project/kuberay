@@ -76,7 +76,7 @@ func RayJobClusterName(job *rayv1.RayJob) string {
 
 // ApplyRayJobAndWaitForTerminal applies the given RayJob configuration and waits for the
 // resulting RayJob to reach a terminal job status (Succeeded, Failed, or Stopped).
-// Returns the RayJob returned by the apply call.
+// Returns the RayJob fetched after the wait, so its Status holds the terminal job status.
 //
 // Tests that need a stricter completion state (e.g. Succeeded only) should chain an
 // additional assertion on the returned RayJob.
@@ -91,6 +91,9 @@ func ApplyRayJobAndWaitForTerminal(t Test, rayJobAC *rayv1ac.RayJobApplyConfigur
 	LogWithTimestamp(t.T(), "Waiting for RayJob %s/%s to complete", rayJob.Namespace, rayJob.Name)
 	g.Eventually(RayJob(t, rayJob.Namespace, rayJob.Name), TestTimeoutMedium).
 		Should(WithTransform(RayJobStatus, Satisfy(rayv1.IsJobTerminal)))
+
+	rayJob, err = GetRayJob(t, rayJob.Namespace, rayJob.Name)
+	g.Expect(err).NotTo(HaveOccurred())
 
 	return rayJob
 }
