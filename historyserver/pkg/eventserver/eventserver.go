@@ -526,19 +526,25 @@ func (h *EventHandler) getClusterLogPathPrefix(clusterInfo utils.ClusterInfo) st
 }
 
 // getAllJobEventFiles get all the job event files for the given cluster.
-func (h *EventHandler) getAllJobEventFiles(clusterInfo utils.ClusterInfo) []string {
+func (h *EventHandler) getAllJobEventFiles(ctx context.Context, clusterInfo utils.ClusterInfo, nodeIDs []string) []string {
 	var allJobFiles []string
 	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
 
 	// Check candidate prefixes under each node (<sessionName>/<nodeName>/job_events/)
 	var candidatePrefixes []string
-	for _, nodeName := range clusterlogs.ListSessionNodeDirs(h.reader, clusterLogPathPrefix, clusterInfo.SessionName) {
+	for _, nodeName := range nodeIDs {
 		candidatePrefixes = append(candidatePrefixes, clusterlogs.RelJobEventsDir(clusterInfo.SessionName, nodeName, "")+"/")
 	}
 
 	for _, jobEventDirPrefix := range candidatePrefixes {
+		if ctx.Err() != nil {
+			return nil
+		}
 		jobDirList := h.reader.ListFiles(clusterLogPathPrefix, jobEventDirPrefix)
 		for _, jobDir := range jobDirList {
+			if ctx.Err() != nil {
+				return nil
+			}
 			if !strings.HasSuffix(jobDir, "/") {
 				continue
 			}
@@ -555,17 +561,20 @@ func (h *EventHandler) getAllJobEventFiles(clusterInfo utils.ClusterInfo) []stri
 }
 
 // getAllNodeEventFiles retrieves all node event files for the given cluster
-func (h *EventHandler) getAllNodeEventFiles(clusterInfo utils.ClusterInfo) []string {
+func (h *EventHandler) getAllNodeEventFiles(ctx context.Context, clusterInfo utils.ClusterInfo, nodeIDs []string) []string {
 	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
 
 	// Check candidate prefixes under each node (<sessionName>/<nodeName>/node_events/)
 	var candidatePrefixes []string
-	for _, nodeName := range clusterlogs.ListSessionNodeDirs(h.reader, clusterLogPathPrefix, clusterInfo.SessionName) {
+	for _, nodeName := range nodeIDs {
 		candidatePrefixes = append(candidatePrefixes, clusterlogs.RelNodeEventsDir(clusterInfo.SessionName, nodeName)+"/")
 	}
 
 	var nodeEventFiles []string
 	for _, nodeEventDirPrefix := range candidatePrefixes {
+		if ctx.Err() != nil {
+			return nil
+		}
 		nodeEventFileNames := h.reader.ListFiles(clusterLogPathPrefix, nodeEventDirPrefix)
 		for _, fileName := range nodeEventFileNames {
 			if isValidEventFile(fileName) {
@@ -1141,18 +1150,35 @@ func (h *EventHandler) getNodeMap(clusterSessionID string) map[string]types.Node
 // TODO(jiangjiawei1103): Empty event file list vs ListFiles outage is ambiguous without
 // StorageReader interface surfacing errors.
 func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo utils.ClusterInfo) error {
-	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
+	files, _, err := h.listSessionEvents(ctx, clusterInfo)
+	if err != nil {
+		return err
+	}
+	return h.readRayEvents(ctx, clusterInfo, files, false)
+}
+
+func (h *EventHandler) listSessionEvents(ctx context.Context, clusterInfo utils.ClusterInfo) ([]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
 
-	// ClusterLogEventMap backs only the /events endpoint, so log event read failures must not
-	// block marking the session as loaded and force subsequent Ray event re-processing.
-	logEventReader := NewLogEventReader(h.reader)
-	if err := logEventReader.ReadLogEvents(clusterInfo, clusterSessionKey, h.ClusterLogEventMap); err != nil {
+	// Log events back only /events. A partial read must not prevent Ray event replay.
+	nodeIDs := clusterlogs.ListSessionNodeDirs(h.reader, h.getClusterLogPathPrefix(clusterInfo), clusterInfo.SessionName)
+	err := NewLogEventReader(h.reader).readNodeLogEvents(ctx, clusterInfo, clusterSessionKey, h.ClusterLogEventMap, nodeIDs)
+	if err != nil {
 		logrus.Errorf("Incomplete Log Events read for %s: %v. /events endpoint may serve partial data.",
 			clusterSessionKey, err)
 	}
 
-	eventFileList := append(h.getAllJobEventFiles(clusterInfo), h.getAllNodeEventFiles(clusterInfo)...)
+	files := append(h.getAllJobEventFiles(ctx, clusterInfo, nodeIDs), h.getAllNodeEventFiles(ctx, clusterInfo, nodeIDs)...)
+	return files, err == nil, ctx.Err()
+}
+
+// A refresh must not replace a cached snapshot with a partial read.
+func (h *EventHandler) readRayEvents(ctx context.Context, clusterInfo utils.ClusterInfo, eventFileList []string, requireAll bool) error {
+	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
+	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
 	logrus.Debugf("current eventFileList for cluster %s is: %v", clusterInfo.Name, eventFileList)
 
 	rayEventsTotal := len(eventFileList)
@@ -1210,9 +1236,9 @@ func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo uti
 		}
 	}
 
-	if rayEventsTotal > 0 && rayEventsRead == 0 {
-		return fmt.Errorf("read 0 of %d event files for %s: likely transient storage outage",
-			rayEventsTotal, clusterSessionKey)
+	if rayEventsRead < rayEventsTotal && (requireAll || rayEventsRead == 0) {
+		return fmt.Errorf("read %d of %d event files for %s: likely transient storage outage",
+			rayEventsRead, rayEventsTotal, clusterSessionKey)
 	}
-	return nil
+	return ctx.Err()
 }

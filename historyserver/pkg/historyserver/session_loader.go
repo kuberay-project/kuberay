@@ -67,6 +67,12 @@ type processor interface {
 	IsDead(ctx context.Context, info utils.ClusterInfo) (bool, error)
 }
 
+// A processor can opt into storage checks independently of RayCluster liveness.
+type storageRefresher interface {
+	refreshInterval() time.Duration
+	readStorageSnapshot(context.Context, utils.ClusterInfo, *eventserver.SessionSnapshot, bool) (*eventserver.SessionSnapshot, error)
+}
+
 // cacheEntry holds the snapshot as JSON bytes plus a weak reference to its decoded form.
 type cacheEntry struct {
 	encoded []byte
@@ -75,13 +81,14 @@ type cacheEntry struct {
 
 	// info is kept so Revalidate can reload the session in the background.
 	info utils.ClusterInfo
-	// livenessMu guards needsRevalidation, lastLivenessCheck and seenDead.
+	// livenessMu guards the state of background checks.
 	livenessMu sync.Mutex
+	refreshing bool
 	// needsRevalidation marks a snapshot taken while the RayCluster CR still existed,
 	// so the collector may upload more data. Revalidate reloads it once the cluster
 	// is gone and then clears it via markFinal, which ends revalidation.
 	needsRevalidation bool
-	// lastLivenessCheck throttles Revalidate's Kubernetes GET.
+	// lastLivenessCheck throttles Kubernetes or storage checks.
 	lastLivenessCheck time.Time
 	// seenDead is set after one NotFound; a second consecutive one triggers the reload.
 	seenDead bool
@@ -123,7 +130,10 @@ func (s *SessionLoader) GetSnapshot(clusterSessionKey string) (*eventserver.Sess
 		return nil, false
 	}
 	s.renewTTL(clusterSessionKey)
+	return s.decodeSnapshot(clusterSessionKey, entry)
+}
 
+func (s *SessionLoader) decodeSnapshot(clusterSessionKey string, entry *cacheEntry) (*eventserver.SessionSnapshot, bool) {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if snap := entry.decoded.Value(); snap != nil {
@@ -135,7 +145,9 @@ func (s *SessionLoader) GetSnapshot(clusterSessionKey string) (*eventserver.Sess
 		// If it ever happens, report a miss so it can be re-processed.
 		logrus.Errorf("Dropping corrupt cache entry for session %q: %v", clusterSessionKey, err)
 		s.mu.Lock()
-		s.cache.Remove(clusterSessionKey)
+		if current, ok := s.cache.Peek(clusterSessionKey); ok && current == entry {
+			s.cache.Remove(clusterSessionKey)
+		}
 		s.mu.Unlock()
 		return nil, false
 	}
@@ -170,15 +182,16 @@ func (s *SessionLoader) Reload(ctx context.Context, info utils.ClusterInfo) (liv
 	return s.load(ctx, info, true)
 }
 
-// Revalidate refreshes a snapshot built while its RayCluster was running once
-// the cluster is gone, so users see the collector's final upload. It is called
-// on every dashboard request: the Kubernetes check and the reload both run in
-// the background, and the check happens at most once per livenessCheckInterval
-// per entry.
+// Revalidate is called on dashboard requests. Storage-only sessions check for
+// new data while in use. Other sessions reload once after RayCluster deletion.
 func (s *SessionLoader) Revalidate(clusterSessionKey string) {
 	// Peek: a liveness check must not count as a use for LRU ordering.
 	entry, ok := s.cache.Peek(clusterSessionKey)
 	if !ok {
+		return
+	}
+	if p, ok := s.processor.(storageRefresher); ok && p.refreshInterval() > 0 {
+		s.refreshFromStorage(clusterSessionKey, entry, p)
 		return
 	}
 
@@ -223,6 +236,41 @@ func (s *SessionLoader) Revalidate(clusterSessionKey string) {
 		}
 		s.markFinal(clusterSessionKey)
 		logrus.Infof("Reloaded session %q after its RayCluster was deleted", clusterSessionKey)
+	})
+}
+
+// Refresh on demand, never on a timer per cached session. Keep serving the
+// previous snapshot while storage is slow or unavailable. A manual reload must
+// always read the files, even if a background check finds no changes.
+func (s *SessionLoader) refreshFromStorage(key string, entry *cacheEntry, p storageRefresher) {
+	entry.livenessMu.Lock()
+	if entry.refreshing || time.Since(entry.lastLivenessCheck) < p.refreshInterval() || s.serverCtx.Err() != nil {
+		entry.livenessMu.Unlock()
+		return
+	}
+	entry.refreshing = true
+	entry.livenessMu.Unlock()
+
+	s.wg.Go(func() {
+		defer func() {
+			entry.livenessMu.Lock()
+			entry.refreshing = false
+			entry.lastLivenessCheck = time.Now()
+			entry.livenessMu.Unlock()
+		}()
+		previous, ok := s.decodeSnapshot(key, entry)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.serverCtx, s.processTimeout)
+		defer cancel()
+		next, err := p.readStorageSnapshot(ctx, entry.info, previous, false)
+		if err == nil && next != previous && ctx.Err() == nil {
+			err = s.storeSnapshot(key, next, &cacheEntry{info: entry.info}, entry)
+		}
+		if err != nil && s.serverCtx.Err() == nil {
+			logrus.Warnf("Storage refresh for %q failed, keeping previous snapshot: %v", key, err)
+		}
 	})
 }
 
@@ -292,6 +340,17 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 		}
 	}
 
+	// A forced read bypasses the unchanged-file shortcut, but a partial
+	// listing must not replace the snapshot that was already being served.
+	if p, ok := s.processor.(storageRefresher); force && ok && p.refreshInterval() > 0 {
+		previous, _ := s.GetSnapshot(clusterSessionKey)
+		next, err := p.readStorageSnapshot(ctx, info, previous, true)
+		if err != nil {
+			return false, err
+		}
+		return false, s.putSnapshot(clusterSessionKey, next, info, false, false)
+	}
+
 	status, snap, err := s.processor.ProcessSession(ctx, info)
 	if err != nil {
 		return false, err
@@ -336,24 +395,32 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 // Use JSON, not gob since snapshots have map[string]any CustomFields and gob requires
 // registering concrete types and fails to round-trip the arbitrary nested values reliably.
 func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, info utils.ClusterInfo, needsRevalidation, seenDead bool) error {
+	return s.storeSnapshot(clusterSessionKey, snap, &cacheEntry{
+		info:              info,
+		needsRevalidation: needsRevalidation,
+		seenDead:          seenDead,
+	}, nil)
+}
+
+// If expected is set, discard a slow refresh after eviction or a manual reload.
+func (s *SessionLoader) storeSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, entry, expected *cacheEntry) error {
 	encoded, err := json.Marshal(snap)
 	if err != nil {
 		logrus.Errorf("Failed to encode snapshot for session %q: %v", clusterSessionKey, err)
 		return fmt.Errorf("encode snapshot for session %q: %w", clusterSessionKey, err)
 	}
 
-	entry := &cacheEntry{
-		encoded:           encoded,
-		decoded:           weak.Make(snap),
-		info:              info,
-		needsRevalidation: needsRevalidation,
-		seenDead:          seenDead,
-		// ProcessSession just checked liveness, so the first Revalidate waits a full interval.
-		lastLivenessCheck: time.Now(),
-	}
+	entry.encoded = encoded
+	entry.decoded = weak.Make(snap)
+	entry.lastLivenessCheck = time.Now()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if expected != nil {
+		if current, ok := s.cache.Peek(clusterSessionKey); !ok || current != expected {
+			return nil
+		}
+	}
 	s.cache.Add(clusterSessionKey, entry)
 	s.evictToByteBudget()
 	return nil
