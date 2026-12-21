@@ -106,6 +106,48 @@ func TestRayCronJobReconcile_InvalidSchedule(t *testing.T) {
 	}
 }
 
+func TestRayCronJobReconcile_UnsatisfiableSchedule(t *testing.T) {
+	ctx := context.Background()
+
+	rayCronJob := rayCronJobTemplate("unsatisfiable-cronjob", "default", "0 0 30 2 *")
+	rayCronJob.CreationTimestamp = metav1.NewTime(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRuntimeObjects(rayCronJob).
+		WithStatusSubresource(rayCronJob).
+		Build()
+	fakeRecorder := events.NewFakeRecorder(10)
+	reconciler := &RayCronJobReconciler{
+		Client:   fakeClient,
+		Scheme:   scheme,
+		Recorder: fakeRecorder,
+		clock:    clocktesting.NewFakeClock(time.Date(2024, 1, 1, 0, 5, 0, 0, time.UTC)),
+	}
+
+	result, err := reconciler.Reconcile(ctx, ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "unsatisfiable-cronjob", Namespace: "default"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+
+	select {
+	case event := <-fakeRecorder.Events:
+		assert.Contains(t, event, "Warning")
+		assert.Contains(t, event, "Unsatisfiable cron schedule")
+	default:
+		t.Error("Expected an unsatisfiable cron schedule event to be recorded, but none was found")
+	}
+
+	rayJobList := &rayv1.RayJobList{}
+	require.NoError(t, fakeClient.List(ctx, rayJobList))
+	assert.Empty(t, rayJobList.Items, "an unsatisfiable schedule must not create a RayJob")
+}
+
 func TestRayCronJobReconcile_FirstSchedule(t *testing.T) {
 	ctx := context.Background()
 

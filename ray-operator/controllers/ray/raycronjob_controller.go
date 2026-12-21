@@ -107,6 +107,12 @@ func (r *RayCronJobReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	}
 
 	scheduleTime := schedule.Next(earlistTime)
+	if scheduleTime.IsZero() {
+		logger.Error(fmt.Errorf("unsatisfiable cron schedule: %s", rayCronJobInstance.Spec.Schedule), "The cron schedule cannot be satisfied")
+		r.Recorder.Eventf(rayCronJobInstance, nil, corev1.EventTypeWarning, string(utils.InvalidRayCronJobSpec), string(utils.ValidateAction),
+			"Unsatisfiable cron schedule: %s", rayCronJobInstance.Spec.Schedule)
+		return ctrl.Result{}, nil
+	}
 	// if scheduleTime is after now, requeue it with their time difference
 	if scheduleTime.After(now) {
 		return ctrl.Result{RequeueAfter: scheduleTime.Sub(now)}, nil
@@ -116,7 +122,7 @@ func (r *RayCronJobReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	// operator was down), only create the RayJob for the most recent missed tick.
 	for {
 		nextScheduleTime := schedule.Next(scheduleTime)
-		if nextScheduleTime.After(now) {
+		if nextScheduleTime.IsZero() || nextScheduleTime.After(now) {
 			break
 		}
 		scheduleTime = nextScheduleTime
