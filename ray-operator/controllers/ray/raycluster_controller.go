@@ -1156,7 +1156,7 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			}
 			deletedWorkers[workerPod.Name] = deleted
 			terminatingPodNames = append(terminatingPodNames, workerPod.Name)
-			if isStuckTerminatingPod(&workerPod) {
+			if expectations.IsStuckTerminatingPod(&workerPod) {
 				stuckPodNames = append(stuckPodNames, workerPod.Name)
 			} else {
 				scaleWorkerPods = append(scaleWorkerPods, workerPod)
@@ -1385,11 +1385,6 @@ func getReplicaIndicesInUse(pods []corev1.Pod) map[int]bool {
 		}
 	}
 	return replicaIndices
-}
-
-func isStuckTerminatingPod(pod *corev1.Pod) bool {
-	return !pod.DeletionTimestamp.IsZero() &&
-		time.Now().After(pod.DeletionTimestamp.Time.Add(expectations.ExpectationsTimeout))
 }
 
 // reconcileMultiHostWorkerGroup handles reconciliation and Pod deletion for worker groups with NumOfHosts > 1 when

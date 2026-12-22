@@ -278,6 +278,7 @@ func TestIsPodScaledTimeout(t *testing.T) {
 // that never clears) is released after the timeout instead of blocking forever.
 // Without this, IsSatisfied short-circuits on the unsatisfied Delete expectation and
 // freezes all scaling for the entire worker group indefinitely.
+// The timeout is measured from pod.DeletionTimestamp, matching IsStuckTerminatingPod().
 func TestIsPodScaledDeleteTimeout(t *testing.T) {
 	ctx := context.Background()
 
@@ -285,7 +286,8 @@ func TestIsPodScaledDeleteTimeout(t *testing.T) {
 	ExpectationsTimeout = time.Hour
 	defer func() { ExpectationsTimeout = originalTimeout }()
 
-	deletionTimestamp := metav1.Now()
+	// DeletionTimestamp is older than ExpectationsTimeout, so the Pod is treated as stuck.
+	deletionTimestamp := metav1.NewTime(time.Now().Add(-ExpectationsTimeout - time.Second))
 	testPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "stuck-pod",
@@ -312,10 +314,52 @@ func TestIsPodScaledDeleteTimeout(t *testing.T) {
 		recordTimestamp: time.Now(),
 	}
 
-	assert.False(t, exp.isPodScaled(ctx, rp))
-
-	rp.recordTimestamp = time.Now().Add(-ExpectationsTimeout - time.Second)
 	assert.True(t, exp.isPodScaled(ctx, rp))
+}
+
+// TestIsPodScaledDeleteDoesNotTimeoutWithinGracePeriod verifies that the Delete
+// expectation is timed from pod.DeletionTimestamp, not from recordTimestamp (when the
+// controller issued the delete call). Kubernetes sets pod.DeletionTimestamp to
+// requestTime + terminationGracePeriodSeconds, which is in the future for a Running Pod.
+// Timing from recordTimestamp would expire the expectation ~30s after the delete call,
+// while the Pod is still gracefully draining and before IsStuckTerminatingPod() turns
+// true — prematurely unblocking reconciliation and triggering extra scale-down deletions.
+func TestIsPodScaledDeleteDoesNotTimeoutWithinGracePeriod(t *testing.T) {
+	ctx := context.Background()
+
+	originalTimeout := ExpectationsTimeout
+	ExpectationsTimeout = time.Hour
+	defer func() { ExpectationsTimeout = originalTimeout }()
+
+	// Simulate a Pod requested for deletion with a grace period: DeletionTimestamp is in the future.
+	deletionTimestamp := metav1.NewTime(time.Now().Add(2 * ExpectationsTimeout))
+	testPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "graceful-pod",
+			Namespace:         "default",
+			DeletionTimestamp: &deletionTimestamp,
+			Finalizers:        []string{"test-finalizer"},
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPod).Build()
+
+	exp := &rayClusterScaleExpectationImpl{
+		Client:     fakeClient,
+		itemsCache: nil,
+	}
+
+	// recordTimestamp is already older than ExpectationsTimeout. The old implementation
+	// (recordTimestamp + ExpectationsTimeout) would expire the expectation here, but the
+	// Pod is still within its Kubernetes grace period and must keep blocking reconciliation.
+	rp := &rayPod{
+		name:            testPod.Name,
+		namespace:       testPod.Namespace,
+		action:          Delete,
+		recordTimestamp: time.Now().Add(-2 * ExpectationsTimeout),
+	}
+
+	assert.False(t, exp.isPodScaled(ctx, rp))
 }
 
 func TestIsPodScaledDeleteDoesNotTimeoutBeforeDeletion(t *testing.T) {

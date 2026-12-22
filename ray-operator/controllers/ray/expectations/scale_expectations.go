@@ -71,6 +71,15 @@ func (r *rayClusterScaleExpectationImpl) ExpectScalePod(namespace, rayClusterNam
 	}
 }
 
+// IsStuckTerminatingPod reports whether a terminating Pod has exceeded its termination grace
+// timeout and should be treated as stuck. Kubernetes sets pod.DeletionTimestamp to
+// requestTime + terminationGracePeriodSeconds (a future time for a Running Pod), so the timeout
+// is measured from that timestamp rather than from when the controller issued the delete call.
+func IsStuckTerminatingPod(pod *corev1.Pod) bool {
+	return !pod.DeletionTimestamp.IsZero() &&
+		time.Now().After(pod.DeletionTimestamp.Time.Add(ExpectationsTimeout))
+}
+
 func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *rayPod) bool {
 	pod := &corev1.Pod{}
 	switch rp.action {
@@ -94,8 +103,13 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 		//   short-circuits, it freezes ALL scaling (both scale-up and scale-down) for the whole worker
 		//   group indefinitely. Once Kubernetes has marked the Pod for deletion, let the expectation
 		//   expire after a timeout so reconciliation can make progress instead of deadlocking.
-		return !pod.DeletionTimestamp.IsZero() &&
-			rp.recordTimestamp.Add(ExpectationsTimeout).Before(time.Now())
+		//
+		// The timeout is measured from pod.DeletionTimestamp, not recordTimestamp, so the expectation
+		// stays in sync with IsStuckTerminatingPod(). Measuring from recordTimestamp would expire the
+		// expectation while the Pod is still within its Kubernetes grace period, before
+		// IsStuckTerminatingPod() turns true, which unblocks reconciliation early and can trigger
+		// extra scale-down deletions.
+		return IsStuckTerminatingPod(pod)
 	}
 	return false
 }
