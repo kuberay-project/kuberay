@@ -1422,13 +1422,19 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// 2. Clean up incomplete replica groups with deleted Pods caused by external deletion.
 	for replicaName, podList := range replicaMap {
 		if len(podList) < int(worker.NumOfHosts) {
-			logger.Info("Found incomplete multi-host replica group, deleting all remaining pods to maintain atomicity.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
 			activePodsToDelete := make([]corev1.Pod, 0, len(podList))
 			for _, pod := range podList {
 				if pod.DeletionTimestamp.IsZero() {
 					activePodsToDelete = append(activePodsToDelete, pod)
 				}
 			}
+			// If every remaining Pod is already terminating (all have DeletionTimestamp set),
+			// deletePods is a no-op. Logging a cleanup and returning a requeue error here would
+			// loop until the Pods disappear and block the rest of this reconciliation, so skip.
+			if len(activePodsToDelete) == 0 {
+				continue
+			}
+			logger.Info("Found incomplete multi-host replica group, deleting all remaining pods to maintain atomicity.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
 			if err := r.deletePods(ctx, instance, activePodsToDelete, worker.GroupName, "cleanup of incomplete multi-host group"); err != nil {
 				return err
 			}

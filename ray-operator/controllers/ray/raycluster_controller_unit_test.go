@@ -1358,6 +1358,83 @@ func TestReconcileMultiHostTerminatingReplicaNotCountedForScaleDown(t *testing.T
 	assert.Equal(t, 2, activeReplicaPods, "the active multi-host replica must not be deleted")
 }
 
+// TestReconcileMultiHostIncompleteReplicaWithOnlyTerminatingPodsDoesNotRequeue verifies that an
+// incomplete multi-host replica whose remaining Pods are all already terminating (they have a
+// DeletionTimestamp) does not return a requeue error. r.deletePods is a no-op for such Pods, yet
+// the controller used to log a cleanup and return "cleaned up incomplete replica group ...
+// requeueing" on every reconciliation, blocking the rest of reconcileMultiHostWorkerGroup until
+// the Pod finished terminating.
+func TestReconcileMultiHostIncompleteReplicaWithOnlyTerminatingPodsDoesNotRequeue(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	// The sibling of replica-a is already gone; the only remaining Pod is gracefully terminating.
+	terminatingPod := testPods[1].(*corev1.Pod).DeepCopy()
+	terminatingPod.Labels[utils.RayWorkerReplicaNameKey] = "replica-a"
+	terminatingPod.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+	terminatingPod.Labels[utils.RayHostIndexKey] = "0"
+	deletionTimestamp := metav1.Now()
+	terminatingPod.DeletionTimestamp = &deletionTimestamp
+	terminatingPod.Finalizers = append(terminatingPod.Finalizers, "test-finalizer")
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(headPod, terminatingPod).Build()
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 2
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](1)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	ctx := context.Background()
+	err := reconciler.reconcilePods(ctx, cluster)
+	require.NoError(t, err, "an incomplete replica whose remaining Pods are already terminating must not return a requeue error")
+}
+
+// TestReconcileMultiHostIncompleteReplicaWithActivePodStillRequeues ensures that the existing
+// cleanup behavior is preserved when the incomplete replica still has an active Pod to delete.
+func TestReconcileMultiHostIncompleteReplicaWithActivePodStillRequeues(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	activePod := testPods[1].(*corev1.Pod).DeepCopy()
+	activePod.Labels[utils.RayWorkerReplicaNameKey] = "replica-a"
+	activePod.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+	activePod.Labels[utils.RayHostIndexKey] = "0"
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(headPod, activePod).Build()
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 2
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](1)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	ctx := context.Background()
+	err := reconciler.reconcilePods(ctx, cluster)
+	require.ErrorContains(t, err, "cleaned up incomplete replica group replica-a")
+
+	workerPods := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &workerPods, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	}))
+	assert.Empty(t, workerPods.Items, "the active Pod in the incomplete replica should be deleted")
+}
+
 func TestReconcilePodsStuckDeleteDoesNotReuseReplicaIndex(t *testing.T) {
 	tests := []struct {
 		name        string
