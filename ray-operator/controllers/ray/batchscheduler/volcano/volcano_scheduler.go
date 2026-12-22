@@ -170,6 +170,11 @@ func (v *VolcanoBatchScheduler) syncPodGroup(ctx context.Context, owner metav1.O
 			return
 		}
 
+		// A zero size releases an existing reservation. There is nothing to release if the PodGroup is gone.
+		if size == 0 {
+			return false, nil
+		}
+
 		podGroup, err = createPodGroup(owner, podGroupName, size, totalResource, subGroupPolicy)
 		if err != nil {
 			logger.Error(err, "Failed to create pod group specification", "PodGroup.Error", err)
@@ -201,6 +206,9 @@ func (v *VolcanoBatchScheduler) syncPodGroup(ctx context.Context, owner metav1.O
 		podGroup.Spec.MinResources = &totalResource
 		podGroup.Spec.SubGroupPolicy = subGroupPolicy
 		if err = v.cli.Update(ctx, &podGroup); err != nil {
+			if size == 0 && errors.IsNotFound(err) {
+				return false, nil
+			}
 			logger.Error(err, "failed to update PodGroup", "name", podGroupName, "ownerKind", utils.GetCRDType(owner.GetLabels()[utils.RayOriginatedFromCRDLabelKey]), "ownerName", owner.GetName(), "ownerNamespace", owner.GetNamespace())
 			return
 		}
@@ -377,15 +385,6 @@ func (v *VolcanoBatchScheduler) cleanupRayClusterPodGroup(ctx context.Context, r
 	// A RayCluster created by a RayJob shares the RayJob's PodGroup, which the RayJob reconciler owns.
 	if crdType, ok := rayCluster.Labels[utils.RayOriginatedFromCRDLabelKey]; ok && crdType == utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD) {
 		return false, nil
-	}
-
-	// Skip clusters without a PodGroup so syncPodGroup does not create an empty one.
-	podGroupName := getAppPodGroupName(rayCluster)
-	if err := v.cli.Get(ctx, types.NamespacedName{Namespace: rayCluster.Namespace, Name: podGroupName}, &volcanoschedulingv1beta1.PodGroup{}); err != nil {
-		if errors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, err
 	}
 
 	// Clear the subgroups too: calculateSubGroupPolicy ignores spec.suspend.

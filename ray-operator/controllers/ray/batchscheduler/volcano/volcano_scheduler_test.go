@@ -15,6 +15,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	volcanobatchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	volcanoschedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
@@ -991,6 +992,52 @@ func TestCleanupOnCompletion(t *testing.T) {
 		didUpdate, err := scheduler.CleanupOnCompletion(ctx, &rayJob)
 		require.NoError(err)
 		a.False(didUpdate) // No cleanup when RayClusterName is empty
+	})
+
+	t.Run("RayJob - missing RayCluster and PodGroup, skips cleanup", func(t *testing.T) {
+		ctx := context.Background()
+		rayJob := createTestRayJob(1)
+		rayJob.Status.RayClusterName = "nonexistent-cluster"
+		scheme := runtime.NewScheme()
+		require.NoError(t, rayv1.AddToScheme(scheme))
+		require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
+		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		didUpdate, err := scheduler.CleanupOnCompletion(ctx, &rayJob)
+		require.NoError(t, err)
+		assert.False(t, didUpdate)
+		key := client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}
+		err = fakeCli.Get(ctx, key, &volcanoschedulingv1beta1.PodGroup{})
+		assert.True(t, errors.IsNotFound(err), "cleanup must not create a PodGroup, got err=%v", err)
+	})
+
+	t.Run("RayJob - PodGroup deleted during cleanup of a terminating RayCluster", func(t *testing.T) {
+		ctx := context.Background()
+		rayJob := createTestRayJob(1)
+		cluster := createTestRayCluster(1)
+		cluster.Finalizers = []string{"test-finalizer"}
+		rayJob.Status.RayClusterName = cluster.Name
+		scheme := runtime.NewScheme()
+		require.NoError(t, rayv1.AddToScheme(scheme))
+		require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
+		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&cluster).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					require.NoError(t, c.Delete(ctx, obj))
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+		require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, &rayJob))
+		require.NoError(t, fakeCli.Delete(ctx, &cluster))
+
+		didUpdate, err := scheduler.CleanupOnCompletion(ctx, &rayJob)
+		require.NoError(t, err)
+		assert.False(t, didUpdate)
+		key := client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}
+		err = fakeCli.Get(ctx, key, &volcanoschedulingv1beta1.PodGroup{})
+		assert.True(t, errors.IsNotFound(err))
 	})
 
 	t.Run("RayJob - RayCluster not found, updates existing PodGroup with empty resources", func(t *testing.T) {
