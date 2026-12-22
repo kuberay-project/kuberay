@@ -830,6 +830,28 @@ func ValidateClusterUpgradeOptions(rayService *rayv1.RayService) error {
 	return nil
 }
 
+// ValidateAllowedGatewayRef checks that a single allowedGatewayRefs entry is
+// "*", "<namespace>/*", or "<namespace>/<name>", where <namespace> is a valid
+// DNS-1123 label and <name> is "*" or a valid DNS-1123 subdomain.
+func ValidateAllowedGatewayRef(entry string) error {
+	if entry == "*" {
+		return nil
+	}
+	namespace, name, ok := strings.Cut(entry, "/")
+	if !ok || strings.Contains(name, "/") {
+		return fmt.Errorf("allowedGatewayRefs entry %q must be \"*\", \"<namespace>/*\", or \"<namespace>/<name>\"", entry)
+	}
+	if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
+		return fmt.Errorf("allowedGatewayRefs entry %q has invalid namespace %q: %s", entry, namespace, strings.Join(errs, "; "))
+	}
+	if name != "*" {
+		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+			return fmt.Errorf("allowedGatewayRefs entry %q has invalid gateway name %q: %s", entry, name, strings.Join(errs, "; "))
+		}
+	}
+	return nil
+}
+
 // validateDeletionConfiguration validates both deletion strategy and TTL configuration
 func validateDeletionConfiguration(rayJob *rayv1.RayJob) error {
 	if !rayJob.Spec.ShutdownAfterJobFinishes && rayJob.Spec.TTLSecondsAfterFinished > 0 {

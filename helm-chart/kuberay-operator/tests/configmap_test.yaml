@@ -505,3 +505,34 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: "- topology.kubernetes.io/zone"
+
+  - it: Should not include allowedGatewayRefs when empty
+    set:
+      configuration:
+        enabled: true
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedGatewayRefs:"
+
+  - it: Should include allowedGatewayRefs in Configuration when set
+    set:
+      configuration:
+        enabled: true
+      allowedGatewayRefs:
+        - gateway/shared-gateway
+        - platform/*
+        - "*"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedGatewayRefs:"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- gateway/shared-gateway"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- platform/\\*"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- '\\*'"

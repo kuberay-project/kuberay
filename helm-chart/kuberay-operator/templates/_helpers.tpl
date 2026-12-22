@@ -92,6 +92,22 @@ true
 {{- end -}}
 {{- end }}
 
+{{/*
+Whether the RayServiceIncrementalUpgrade feature gate is enabled in .Values.featureGates.
+Defaults to true to match the operator's feature gate default when omitted.
+*/}}
+{{- define "kuberay.rayServiceIncrementalUpgradeEnabled" -}}
+{{- $enabled := true -}}
+{{- range .Values.featureGates -}}
+{{- if eq .name "RayServiceIncrementalUpgrade" -}}
+{{- $enabled = .enabled -}}
+{{- end -}}
+{{- end -}}
+{{- if $enabled -}}
+true
+{{- end -}}
+{{- end }}
+
 {{- /* Names shared by the admission webhook templates and the Deployment. */ -}}
 {{- define "kuberay-operator.webhook.serviceName" -}}
 {{- include "kuberay-operator.fullname" . -}}-webhook
@@ -357,6 +373,7 @@ rules:
   - patch
   - update
   - watch
+{{- if .rayServiceIncrementalUpgradeEnabled }}
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
@@ -369,6 +386,7 @@ rules:
   - list
   - update
   - watch
+{{- end }}
 - apiGroups:
   - networking.k8s.io
   resources:

@@ -81,6 +81,7 @@ func main() {
 	var nodeEventForwarderSources string
 	var nodeEventForwarderReasons string
 	var nodeEventForwarderTypes string
+	var allowedGatewayRefs string
 	var allowedNodeLabels string
 	var collectorImage string
 
@@ -125,6 +126,8 @@ func main() {
 		"Comma-separated list of event reasons to forward, e.g. XIDError,KernelDeadlock. Empty means all reasons.")
 	flag.StringVar(&nodeEventForwarderTypes, "node-event-forwarder-types", "",
 		"Comma-separated list of event types to forward (Warning, Normal). Empty means all types.")
+	flag.StringVar(&allowedGatewayRefs, "allowed-gateway-refs", "",
+		"Comma-separated list of cross-namespace Gateway references permitted for RayService gatewayRef (\"<namespace>/<name>\", \"<namespace>/*\", or \"*\"). Same-namespace references are always allowed. Empty disallows cross-namespace references.")
 	flag.StringVar(&allowedNodeLabels, "allowed-node-labels", "",
 		"Comma-separated list of node label keys worker groups may deliver as Ray node labels through workerGroupSpecs[].labelRefs. If left empty, every labelRef is rejected.")
 	flag.StringVar(&collectorImage, "collector-image", configapi.DefaultCollectorImage,
@@ -165,6 +168,7 @@ func main() {
 		config.NodeEventForwarder.Sources = splitCommaSeparated(nodeEventForwarderSources)
 		config.NodeEventForwarder.Reasons = splitCommaSeparated(nodeEventForwarderReasons)
 		config.NodeEventForwarder.Types = splitCommaSeparated(nodeEventForwarderTypes)
+		config.AllowedGatewayRefs = parseAllowedGatewayRefsFlag(allowedGatewayRefs)
 		config.AllowedNodeLabels = splitCommaSeparated(allowedNodeLabels)
 		config.CollectorImage = collectorImage
 	}
@@ -219,6 +223,9 @@ func main() {
 	// exit with error if the configs is invalid.
 	if err := configapi.ValidateBatchSchedulerConfig(setupLog, config); err != nil {
 		exitOnError(err, "batch scheduler configs validation failed")
+	}
+	if err := validateAllowedGatewayRefs(config.AllowedGatewayRefs); err != nil {
+		exitOnError(err, "allowedGatewayRefs validation failed")
 	}
 	// every allowedNodeLabels entry must be a valid label key
 	for _, key := range config.AllowedNodeLabels {
@@ -373,7 +380,10 @@ func main() {
 		setupLog.Info("RayClusterMTLS feature gate is disabled, skipping mTLS controller setup")
 	}
 
-	exitOnError(ray.NewRayServiceReconciler(ctx, mgr, config).SetupWithManager(mgr, config.ReconcileConcurrency),
+	rayServiceOptions := ray.RayServiceReconcilerOptions{
+		AllowedGatewayRefs: config.AllowedGatewayRefs,
+	}
+	exitOnError(ray.NewRayServiceReconciler(ctx, mgr, rayServiceOptions, config).SetupWithManager(mgr, config.ReconcileConcurrency),
 		"unable to create controller", "controller", "RayService")
 
 	rayJobOptions := ray.RayJobReconcilerOptions{
@@ -463,6 +473,25 @@ func certManagerAPIAvailable(restConfig *rest.Config) bool {
 		}
 	}
 	return false
+}
+
+// parseAllowedGatewayRefsFlag splits a comma-separated --allowed-gateway-refs
+// flag value without dropping empty or whitespace-only elements so subsequent
+// validation rejects malformed entries. An empty raw flag returns nil.
+func parseAllowedGatewayRefsFlag(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return strings.Split(value, ",")
+}
+
+func validateAllowedGatewayRefs(refs []string) error {
+	for _, entry := range refs {
+		if err := utils.ValidateAllowedGatewayRef(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // splitCommaSeparated splits a comma-separated flag value into its non-empty,

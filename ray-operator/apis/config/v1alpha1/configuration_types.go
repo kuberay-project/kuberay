@@ -108,6 +108,12 @@ type Configuration struct {
 	// surface in the Ray Dashboard.
 	NodeEventForwarder NodeEventForwarderConfiguration `json:"nodeEventForwarder,omitempty"`
 
+	// AllowedGatewayRefs lists the cross-namespace Gateway references permitted for
+	// RayService gatewayRef ("<namespace>/<name>", "<namespace>/*", or "*").
+	// Same-namespace references (omitted namespace or matching the RayService namespace)
+	// are always allowed. Empty (the default) disallows cross-namespace gatewayRef values.
+	AllowedGatewayRefs []string `json:"allowedGatewayRefs,omitempty"`
+
 	// AllowedNodeLabels lists the node label keys worker groups may deliver through workerGroupSpecs[].labelRefs.
 	// Empty rejects every mapping and disables delivery.
 	AllowedNodeLabels []string `json:"allowedNodeLabels,omitempty"`
