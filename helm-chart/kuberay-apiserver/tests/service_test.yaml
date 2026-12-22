@@ -44,3 +44,43 @@ tests:
           kind: Service
           name: kuberay-apiserver-custom-api-service
           namespace: kuberay-system
+
+  - it: Should target default APIServer ports when `security` is not set
+    asserts:
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 8888
+      - equal:
+          path: spec.ports[1].targetPort
+          value: 8887
+
+  - it: Should target configured sidecar ports when `security` is set
+    set:
+      security:
+        proxy:
+          repository: test-repository/test-image
+          tag: test-tag
+        env:
+          HTTP_LOCAL_PORT: 9088
+          GRPC_LOCAL_PORT: 9087
+    asserts:
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 9088
+      - equal:
+          path: spec.ports[1].targetPort
+          value: 9087
+
+  - it: Should default sidecar target ports when `security.env` is omitted
+    set:
+      security:
+        proxy:
+          repository: test-repository/test-image
+          tag: test-tag
+    asserts:
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 8988
+      - equal:
+          path: spec.ports[1].targetPort
+          value: 8987

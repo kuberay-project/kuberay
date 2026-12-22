@@ -36,15 +36,16 @@ import (
 )
 
 var (
-	rpcPortFlag        = flag.String("rpcPortFlag", ":8887", "RPC Port")
-	httpPortFlag       = flag.String("httpPortFlag", ":8888", "Http Proxy Port")
-	collectMetricsFlag = flag.Bool("collectMetricsFlag", true, "Whether to collect Prometheus metrics in API server.")
-	logFile            = flag.String("logFilePath", "", "Synchronize logs to local file")
-	localSwaggerPath   = flag.String("localSwaggerPath", "", "Specify the root directory for `*.swagger.json` the swagger files.")
-	grpcTimeout        = flag.Duration("grpc_timeout", util.GRPCServerDefaultTimeout, "gRPC server timeout duration")
-	enableAPIServerV2  = flag.Bool("enable-api-server-v2", true, "Enable API server V2")
-	corsAllowOrigin    = flag.String("cors-allow-origin", "", "Set the Access-Control-Allow-Origin response header for the HTTP proxy.")
-	healthy            atomic.Int32
+	rpcPortFlag            = flag.String("rpcPortFlag", ":8887", "RPC bind address (e.g. :8887 or 127.0.0.1:8887)")
+	httpPortFlag           = flag.String("httpPortFlag", ":8888", "HTTP proxy bind address (e.g. :8888 or 127.0.0.1:8888)")
+	healthProbeBindAddress = flag.String("health-probe-bind-address", "", "Bind address for the dedicated /healthz probe server (e.g. :8889). When empty, /healthz is only served on the HTTP proxy address.")
+	collectMetricsFlag     = flag.Bool("collectMetricsFlag", true, "Whether to collect Prometheus metrics in API server.")
+	logFile                = flag.String("logFilePath", "", "Synchronize logs to local file")
+	localSwaggerPath       = flag.String("localSwaggerPath", "", "Specify the root directory for `*.swagger.json` the swagger files.")
+	grpcTimeout            = flag.Duration("grpc_timeout", util.GRPCServerDefaultTimeout, "gRPC server timeout duration")
+	enableAPIServerV2      = flag.Bool("enable-api-server-v2", true, "Enable API server V2")
+	corsAllowOrigin        = flag.String("cors-allow-origin", "", "Set the Access-Control-Allow-Origin response header for the HTTP proxy.")
+	healthy                atomic.Int32
 )
 
 func main() {
@@ -64,6 +65,9 @@ func main() {
 	healthy.Store(1)
 	klog.Infof("Setting gRPC server timeout to %v", *grpcTimeout)
 	go startRPCServer(resourceManager, *grpcTimeout)
+	if *healthProbeBindAddress != "" {
+		go startHealthServer(*healthProbeBindAddress)
+	}
 	startHttpProxy()
 	// See also https://gist.github.com/enricofoltran/10b4a980cd07cb02836f70a4ab3e72d7
 	quit := make(chan os.Signal, 1)
@@ -213,6 +217,29 @@ func startHttpProxy() {
 	klog.Info("Http Proxy started")
 }
 
+func newHealthMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", serveHealth)
+	return mux
+}
+
+func startHealthServer(addr string) {
+	klog.Infof("Starting health probe server at %s", addr)
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newHealthMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+
+	if err := srv.ListenAndServe(); err != nil {
+		klog.Fatalf("Failed to start health probe server: %v", err)
+	}
+}
+
 func serveHealth(w http.ResponseWriter, _ *http.Request) {
 	if healthy.Load() == 1 {
 		w.WriteHeader(http.StatusOK)
@@ -256,8 +283,24 @@ func serveSwaggerUI(mux *http.ServeMux) {
 	mux.Handle(prefix, http.StripPrefix(prefix, fileServer))
 }
 
+func resolveRPCEndpoint(rpcAddr string) string {
+	host, port, err := net.SplitHostPort(rpcAddr)
+	if err != nil {
+		return "localhost" + rpcAddr
+	}
+	switch host {
+	case "":
+		host = "localhost"
+	case "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func registerHttpHandlerFromEndpoint(ctx context.Context, handler RegisterHttpHandlerFromEndpoint, serviceName string, mux *runtime.ServeMux) {
-	endpoint := "localhost" + *rpcPortFlag
+	endpoint := resolveRPCEndpoint(*rpcPortFlag)
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32))}
 
 	if err := handler(ctx, mux, endpoint, opts); err != nil {

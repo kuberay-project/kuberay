@@ -21,37 +21,13 @@ helm version
 
 ## Install KubeRay APIServer
 
-### Without security proxy
+By default, the chart deploys only the `kuberay-apiserver` container with no proxy sidecar.
 
 - Install a stable version via Helm repository
 
 ```sh
 helm repo add kuberay https://ray-project.github.io/kuberay-helm/
 helm repo update
-# Install KubeRay APIServer without security proxy
-helm install kuberay-apiserver kuberay/kuberay-apiserver --version 1.4.2 --set security=null
-```
-
-- Install the nightly version
-
-```sh
-# Step1: Clone KubeRay repository
-
-# Step2: Navigate to `helm-chart/kuberay-apiserver`
-cd helm-chart/kuberay-apiserver
-
-# Step3: Install the KubeRay APIServer
-helm install kuberay-apiserver . --set security=null
-```
-
-### With security proxy
-
-- Install a stable version via Helm repository
-
-```sh
-helm repo add kuberay https://ray-project.github.io/kuberay-helm/
-helm repo update
-# Install KubeRay APIServer
 helm install kuberay-apiserver kuberay/kuberay-apiserver --version 1.4.2
 ```
 
@@ -67,10 +43,21 @@ cd helm-chart/kuberay-apiserver
 helm install kuberay-apiserver .
 ```
 
-> [!IMPORTANT]
-> If you receive an "Unauthorized" error when making a request, please add an
-> authorization header to the request: `-H 'Authorization: 12345'` or install the
-> APIServer without a security proxy.
+### Running behind a sidecar proxy
+
+To place a reverse or auth proxy sidecar (such as [oauth2-proxy]) in front of the APIServer:
+
+- Set `bindAddress: "127.0.0.1"` so the APIServer HTTP and gRPC listeners only bind to loopback
+  (this happens automatically when `security` is configured). When binding to a loopback address,
+  liveness and readiness probes switch to the dedicated `/healthz` port configured via
+  `healthProbe.port` (default `8889`).
+- Configure your sidecar via `sidecarContainers` (and point `service.ports[*].targetPort` to the
+  sidecar ports), or configure a custom proxy image via `security.proxy.repository` and
+  `security.proxy.tag`.
+- Optionally set `networkPolicy.enabled: true` (and `networkPolicy.from` if needed) to create a
+  `NetworkPolicy` admitting ingress only to the exposed Service target ports.
+
+See [Setup APIServer with Security] for an example configuration.
 
 ## List the chart
 
@@ -95,6 +82,8 @@ kubectl get pods
 
 [existing CI tests]: https://github.com/ray-project/kuberay/blob/master/.github/workflows/helm.yaml
 [KubeRay APIServer V2 documentation]: https://github.com/ray-project/kuberay/blob/master/apiserversdk/README.md
+[oauth2-proxy]: https://github.com/oauth2-proxy/oauth2-proxy
+[Setup APIServer with Security]: https://github.com/ray-project/kuberay/blob/master/apiserver/SecuringImplementation.md
 
 ## Values
 
@@ -132,5 +121,10 @@ kubectl get pods
 | rbacEnable | bool | `true` | Install Default RBAC roles and bindings |
 | singleNamespaceInstall | bool | `false` | The chart can be installed by users with permissions to a single namespace only |
 | enableAPIServerV2 | bool | `true` | If set to true, APIServer v2 would be served on the same port as the APIServer v1. |
-| security.proxy | object | `{"pullPolicy":"IfNotPresent","repository":"quay.io/kuberay/security-proxy","tag":"nightly"}` | security proxy image. |
-| security.env | object | `{"ENABLE_GRPC":"true","GRPC_LOCAL_PORT":8987,"HTTP_LOCAL_PORT":8988,"SECURITY_PREFIX":"/"}` | security proxy environment variables. |
+| bindAddress | string | `""` | Bind address for the APIServer HTTP and gRPC listeners (e.g. "127.0.0.1" when using a sidecar proxy). Automatically defaults to "127.0.0.1" when `security` is configured. |
+| healthProbe | object | `{"port":8889}` | Health probe configuration for the APIServer container. |
+| healthProbe.port | int | `8889` | Dedicated port serving only /healthz when the APIServer binds to a loopback address. |
+| networkPolicy | object | `{"enabled":false,"from":[]}` | Optional NetworkPolicy restricting ingress traffic to the APIServer pod. |
+| networkPolicy.enabled | bool | `false` | Create a NetworkPolicy admitting ingress traffic only to the exposed Service target ports. |
+| networkPolicy.from | list | `[]` | Optional list of NetworkPolicyPeer entries allowed to access the exposed ports. |
+| security | object | `{}` | Optional sidecar proxy configuration. When set, provide `proxy.repository` and `proxy.tag`; APIServer automatically binds HTTP and gRPC listeners to `127.0.0.1`. |

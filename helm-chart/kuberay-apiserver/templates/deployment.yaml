@@ -27,6 +27,11 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
+      {{- $bindAddr := include "kuberay-apiserver.effectiveBindAddress" . | trim }}
+      {{- $isLoopback := eq (include "kuberay-apiserver.isLoopbackBind" . | trim) "true" }}
+      {{- $httpPort := include "kuberay-apiserver.httpContainerPort" . | trim }}
+      {{- $grpcPort := include "kuberay-apiserver.grpcContainerPort" . | trim }}
+      {{- $healthPort := include "kuberay-apiserver.healthProbePort" . | trim }}
       containers:
       - name: {{ .Values.name }}-container
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -36,6 +41,17 @@ spec:
         args:
           {{- $argList := list -}}
           {{- $argList = append $argList (printf "--enable-api-server-v2=%t" .Values.enableAPIServerV2) -}}
+          {{- if $bindAddr }}
+            {{- $formattedHost := $bindAddr -}}
+            {{- if and (contains ":" $bindAddr) (not (hasPrefix "[" $bindAddr)) -}}
+              {{- $formattedHost = printf "[%s]" $bindAddr -}}
+            {{- end -}}
+            {{- $argList = append $argList (printf "--httpPortFlag=%s:%d" $formattedHost ($httpPort | int)) -}}
+            {{- $argList = append $argList (printf "--rpcPortFlag=%s:%d" $formattedHost ($grpcPort | int)) -}}
+          {{- end }}
+          {{- if $isLoopback }}
+            {{- $argList = append $argList (printf "--health-probe-bind-address=:%d" ($healthPort | int)) -}}
+          {{- end }}
           {{- if .Values.cors }}
             {{- with .Values.cors.allowOrigin }}
               {{- $argList = append $argList (printf "--cors-allow-origin=%s" .) -}}
@@ -44,7 +60,13 @@ spec:
           {{- (printf "\n") -}}
           {{- $argList | toYaml | indent 10 }}
         ports:
+        {{- if $isLoopback }}
+        - name: healthz
+          containerPort: {{ $healthPort | int }}
+          protocol: TCP
+        {{- else }}
           {{- toYaml .Values.containerPort | nindent 8 }}
+        {{- end }}
         {{- with .Values.resources }}
         resources:
           {{- toYaml . | nindent 10 }}
@@ -52,26 +74,29 @@ spec:
         livenessProbe:
           httpGet:
             path: /healthz
-            port: http
+            port: {{ if $isLoopback }}healthz{{ else }}http{{ end }}
         readinessProbe:
           httpGet:
             path: /healthz
-            port: http
+            port: {{ if $isLoopback }}healthz{{ else }}http{{ end }}
       {{- if .Values.security }}
+      {{- $proxy := required "security.proxy must be set when security is enabled" .Values.security.proxy }}
+      {{- $proxyRepo := required "security.proxy.repository must be set when security is enabled" $proxy.repository }}
+      {{- $proxyTag := required "security.proxy.tag must be set when security is enabled" $proxy.tag }}
       - name: security-proxy-container
-        image: "{{ .Values.security.proxy.repository }}:{{ .Values.security.proxy.tag }}"
-        {{- with .Values.security.proxy.pullPolicy }}
+        image: "{{ $proxyRepo }}:{{ $proxyTag }}"
+        {{- with $proxy.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}
         ports:
         - name: http
-          containerPort: {{ .Values.security.env.HTTP_LOCAL_PORT }}
+          containerPort: {{ include "kuberay-apiserver.securityHttpLocalPort" . | trim | int }}
           protocol: TCP
         - name: grpc
-          containerPort: {{ .Values.security.env.GRPC_LOCAL_PORT }}
+          containerPort: {{ include "kuberay-apiserver.securityGrpcLocalPort" . | trim | int }}
           protocol: TCP
         env:
-        {{- range $key, $value := .Values.security.env }}
+        {{- range $key, $value := (.Values.security.env | default dict) }}
         - name: {{ $key }}
           value: {{ $value | quote }}
         {{- end }}

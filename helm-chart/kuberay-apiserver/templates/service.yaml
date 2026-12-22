@@ -15,19 +15,19 @@ spec:
     app.kubernetes.io/component: {{ include "kuberay-apiserver.name" . }}
     app.kubernetes.io/name: {{ .Release.Name }}
   ports:
-    {{- range $port := .Values.service.ports  }}
+    {{- range $port := .Values.service.ports }}
     - name: {{ $port.name }}
       port: {{ $port.port }}
       {{- if $.Values.security }}
         {{- if eq $port.name "http" }}
-      targetPort: {{ $.Values.security.env.HTTP_LOCAL_PORT }}
-        {{ else }}
-      targetPort: {{ $.Values.security.env.GRPC_LOCAL_PORT }}
-        {{ end }}
-      {{ else }}
+      targetPort: {{ include "kuberay-apiserver.securityHttpLocalPort" $ | trim | int }}
+        {{- else }}
+      targetPort: {{ include "kuberay-apiserver.securityGrpcLocalPort" $ | trim | int }}
+        {{- end }}
+      {{- else }}
       targetPort: {{ $port.targetPort }}
-      {{ end }}
+      {{- end }}
       {{- if $port.nodePort }}
       nodePort: {{ $port.nodePort }}
-      {{ end }}
-    {{ end }}
+      {{- end }}
+    {{- end }}
