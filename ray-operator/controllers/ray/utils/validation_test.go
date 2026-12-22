@@ -4492,3 +4492,130 @@ func TestValidateRayClusterSpec_LabelRefs(t *testing.T) {
 	spec.RayVersion = "2.45.0"
 	require.NoError(t, ValidateRayClusterSpec(spec, nil))
 }
+
+func TestValidateServiceExternalIPs(t *testing.T) {
+	serviceCases := []struct {
+		svc       *corev1.Service
+		name      string
+		expectErr bool
+	}{
+		{name: "nil service", svc: nil},
+		{name: "empty service", svc: &corev1.Service{}},
+		{name: "empty externalIPs", svc: &corev1.Service{Spec: corev1.ServiceSpec{ExternalIPs: []string{}}}},
+		{name: "non-empty externalIPs", svc: &corev1.Service{Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}}}, expectErr: true},
+	}
+
+	assertResult := func(t *testing.T, err error, expectErr bool, wantContains string) {
+		t.Helper()
+		if !expectErr {
+			require.NoError(t, err)
+			return
+		}
+		require.ErrorIs(t, err, ErrServiceExternalIPsNotAllowed)
+		require.ErrorContains(t, err, wantContains)
+	}
+
+	for _, tc := range serviceCases {
+		t.Run("RayCluster/"+tc.name, func(t *testing.T) {
+			spec := createBasicRayClusterSpec()
+			if tc.svc != nil {
+				spec.HeadGroupSpec.HeadService = tc.svc.DeepCopy()
+			}
+			assertResult(t, ValidateRayClusterSpec(spec, nil), tc.expectErr, "headGroupSpec.headService.spec.externalIPs should not be set")
+		})
+
+		t.Run("RayJob/"+tc.name, func(t *testing.T) {
+			spec := createBasicRayClusterSpec()
+			if tc.svc != nil {
+				spec.HeadGroupSpec.HeadService = tc.svc.DeepCopy()
+			}
+			job := &rayv1.RayJob{
+				Spec: rayv1.RayJobSpec{
+					Entrypoint:     "python test.py",
+					RayClusterSpec: spec,
+				},
+			}
+			assertResult(t, ValidateRayJobSpec(job), tc.expectErr, "The RayJob spec is invalid: headGroupSpec.headService.spec.externalIPs should not be set")
+		})
+
+		t.Run("RayService/headService/"+tc.name, func(t *testing.T) {
+			spec := createBasicRayClusterSpec()
+			if tc.svc != nil {
+				spec.HeadGroupSpec.HeadService = tc.svc.DeepCopy()
+			}
+			svc := &rayv1.RayService{
+				Spec: rayv1.RayServiceSpec{
+					RayClusterSpec: *spec,
+				},
+			}
+			assertResult(t, ValidateRayServiceSpec(svc), tc.expectErr, "The RayService spec is invalid: headGroupSpec.headService.spec.externalIPs should not be set")
+		})
+
+		t.Run("RayService/serveService/"+tc.name, func(t *testing.T) {
+			svc := &rayv1.RayService{
+				Spec: rayv1.RayServiceSpec{
+					RayClusterSpec: *createBasicRayClusterSpec(),
+				},
+			}
+			if tc.svc != nil {
+				svc.Spec.ServeService = tc.svc.DeepCopy()
+			}
+			assertResult(t, ValidateRayServiceSpec(svc), tc.expectErr, "The RayService spec is invalid: spec.serveService.spec.externalIPs should not be set")
+		})
+
+		t.Run("RayService/serveService/incrementalUpgrade/"+tc.name, func(t *testing.T) {
+			clusterSpec := createBasicRayClusterSpec()
+			clusterSpec.EnableInTreeAutoscaling = new(true)
+			svc := &rayv1.RayService{
+				Spec: rayv1.RayServiceSpec{
+					RayClusterSpec: *clusterSpec,
+					UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+						Type: new(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+						ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+							GatewayClassName: "istio",
+							MaxSurgePercent:  new(int32(50)),
+							StepSizePercent:  new(int32(50)),
+							IntervalSeconds:  new(int32(10)),
+						},
+					},
+				},
+			}
+			if tc.svc != nil {
+				svc.Spec.ServeService = tc.svc.DeepCopy()
+			}
+			assertResult(t, ValidateRayServiceSpec(svc), tc.expectErr, "The RayService spec is invalid: spec.serveService.spec.externalIPs should not be set")
+		})
+
+		t.Run("RayCronJob/"+tc.name, func(t *testing.T) {
+			spec := createBasicRayClusterSpec()
+			if tc.svc != nil {
+				spec.HeadGroupSpec.HeadService = tc.svc.DeepCopy()
+			}
+			cronJob := &rayv1.RayCronJob{
+				Spec: rayv1.RayCronJobSpec{
+					Schedule: "*/5 * * * *",
+					JobTemplate: rayv1.RayJobTemplateSpec{
+						Spec: rayv1.RayJobSpec{
+							Entrypoint:     "python test.py",
+							RayClusterSpec: spec,
+						},
+					},
+				},
+			}
+			assertResult(t, ValidateRayCronJobSpec(cronJob), tc.expectErr, "headGroupSpec.headService.spec.externalIPs should not be set")
+		})
+	}
+
+	t.Run("RayCluster/structural error checked before externalIPs", func(t *testing.T) {
+		spec := &rayv1.RayClusterSpec{
+			HeadGroupSpec: rayv1.HeadGroupSpec{
+				HeadService: &corev1.Service{
+					Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+				},
+			},
+		}
+		err := ValidateRayClusterSpec(spec, nil)
+		require.ErrorContains(t, err, "headGroupSpec should have at least one container")
+		require.NotErrorIs(t, err, ErrServiceExternalIPsNotAllowed)
+	})
+}

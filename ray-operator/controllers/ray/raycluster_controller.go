@@ -174,10 +174,13 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 	}
 
 	if err := utils.ValidateRayClusterSpec(&instance.Spec, instance.Annotations); err != nil {
-		logger.Error(err, "The RayCluster spec is invalid")
-		r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.InvalidRayClusterSpec), string(utils.ValidateAction),
-			"The RayCluster spec is invalid %s/%s: %v", instance.Namespace, instance.Name, err)
-		return ctrl.Result{}, nil
+		if instance.DeletionTimestamp.IsZero() || !errstd.Is(err, utils.ErrServiceExternalIPsNotAllowed) {
+			logger.Error(err, "The RayCluster spec is invalid")
+			r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.InvalidRayClusterSpec), string(utils.ValidateAction),
+				"The RayCluster spec is invalid %s/%s: %v", instance.Namespace, instance.Name, err)
+			return ctrl.Result{}, nil
+		}
+		logger.Info("Allowing deletion of RayCluster with unsupported headService.spec.externalIPs", "error", err)
 	}
 
 	// Validate the worker pod restartPolicy,
@@ -235,8 +238,7 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 			instance.Namespace, instance.Name)
 
 		// Remove finalizer to allow deletion to proceed
-		controllerutil.RemoveFinalizer(instance, utils.IdleTerminationCleanupFinalizer)
-		if err := r.Update(ctx, instance); err != nil {
+		if err := removeFinalizer(ctx, r.Client, instance, utils.IdleTerminationCleanupFinalizer); err != nil {
 			return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, err
 		}
 	}
@@ -260,8 +262,7 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 			"Removing the stale Redis cleanup finalizer from an embedded-backend RayCluster that is being deleted.",
 			"finalizer", utils.GCSFaultToleranceRedisCleanupFinalizer,
 		)
-		controllerutil.RemoveFinalizer(instance, utils.GCSFaultToleranceRedisCleanupFinalizer)
-		if err := r.Update(ctx, instance); err != nil {
+		if err := removeFinalizer(ctx, r.Client, instance, utils.GCSFaultToleranceRedisCleanupFinalizer); err != nil {
 			return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, err
 		}
 		return ctrl.Result{}, nil
@@ -330,8 +331,7 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 				logger.Info("Redis cleanup Job status", "Job name", redisCleanupJob.Name,
 					"Active", redisCleanupJob.Status.Active, "Succeeded", redisCleanupJob.Status.Succeeded, "Failed", redisCleanupJob.Status.Failed)
 				if condition, finished := utils.IsJobFinished(&redisCleanupJob); finished {
-					controllerutil.RemoveFinalizer(instance, utils.GCSFaultToleranceRedisCleanupFinalizer)
-					if err := r.Update(ctx, instance); err != nil {
+					if err := removeFinalizer(ctx, r.Client, instance, utils.GCSFaultToleranceRedisCleanupFinalizer); err != nil {
 						return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, err
 					}
 					switch condition {
@@ -2599,8 +2599,7 @@ func (r *RayClusterReconciler) forceRemoveGCSFTFinalizer(ctx context.Context, in
 		"timeout", getGCSFTDeletionTimeout(instance))
 
 	// Remove finalizer to allow deletion to proceed
-	controllerutil.RemoveFinalizer(instance, utils.GCSFaultToleranceRedisCleanupFinalizer)
-	if err := r.Update(ctx, instance); err != nil {
+	if err := removeFinalizer(ctx, r.Client, instance, utils.GCSFaultToleranceRedisCleanupFinalizer); err != nil {
 		return ctrl.Result{RequeueAfter: DefaultRequeueDuration}, err
 	}
 
@@ -2615,4 +2614,16 @@ func (r *RayClusterReconciler) forceRemoveGCSFTFinalizer(ctx context.Context, in
 // hasIdleTerminationCleanupFinalizer reports whether the idle termination cleanup finalizer is present in the RayCluster
 func (r *RayClusterReconciler) hasIdleTerminationCleanupFinalizer(cluster *rayv1.RayCluster) bool {
 	return controllerutil.ContainsFinalizer(cluster, utils.IdleTerminationCleanupFinalizer)
+}
+
+// removeFinalizer removes finalizer with an optimistic-lock merge patch taken right before
+// removing the entry so only metadata.finalizers and metadata.resourceVersion are sent.
+// This avoids full-object updates that serialize empty embedded Service metadata/status fields.
+func removeFinalizer(ctx context.Context, c client.Client, obj client.Object, finalizer string) error {
+	if !controllerutil.ContainsFinalizer(obj, finalizer) {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+	controllerutil.RemoveFinalizer(obj, finalizer)
+	return c.Patch(ctx, obj, patch)
 }

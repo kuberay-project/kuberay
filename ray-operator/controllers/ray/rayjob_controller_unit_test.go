@@ -1844,3 +1844,59 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 		})
 	}
 }
+
+func TestRayJobDeleteFinalizerPatchExcludesSpec(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	now := metav1.Now()
+	job := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "test-rayjob",
+			Namespace:         "default",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{utils.RayJobStopJobFinalizer},
+		},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint: "echo ok",
+			RayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					HeadService: &corev1.Service{
+						Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+					},
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head"}}},
+					},
+				},
+			},
+		},
+		Status: rayv1.RayJobStatus{
+			JobStatus: rayv1.JobStatusSucceeded,
+		},
+	}
+
+	var patches []map[string]any
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(job).
+		WithStatusSubresource(job).
+		WithInterceptorFuncs(finalizerPatchInterceptor(t, &patches)).
+		Build()
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+	require.NoError(t, err)
+	assertFinalizerRemovalPatch(t, patches)
+
+	err = fakeClient.Get(t.Context(), client.ObjectKeyFromObject(job), &rayv1.RayJob{})
+	assert.True(t, apierrors.IsNotFound(err))
+
+	var services corev1.ServiceList
+	require.NoError(t, fakeClient.List(t.Context(), &services, client.InNamespace(job.Namespace)))
+	assert.Empty(t, services.Items)
+}
