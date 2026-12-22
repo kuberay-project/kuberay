@@ -1178,6 +1178,186 @@ func TestReconcilePodsNormalDeleteWaitsForTermination(t *testing.T) {
 	assert.Equal(t, map[string]bool{"0": true, "1": true, "2": true}, replicaIndices)
 }
 
+// TestReconcilePodsTerminatingPodNotCountedForScaleDown verifies that a gracefully terminating
+// Pod (DeletionTimestamp set, not yet stuck) does not make the worker group look over-provisioned.
+// With desired replicas 2 and 2 active + 1 terminating Pod, a scale-down decision based on
+// scaleWorkerPods would compute diff = 2 - 3 = -1 and delete an active worker. The terminating
+// Pod is already on its way out and must not cause another active Pod to be deleted.
+func TestReconcilePodsTerminatingPodNotCountedForScaleDown(t *testing.T) {
+	setupTest(t)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	activePod1 := testPods[1].(*corev1.Pod).DeepCopy()
+	activePod2 := testPods[2].(*corev1.Pod).DeepCopy()
+	terminatingPod := testPods[3].(*corev1.Pod).DeepCopy()
+	deletionTimestamp := metav1.Now()
+	terminatingPod.DeletionTimestamp = &deletionTimestamp
+	terminatingPod.Finalizers = append(terminatingPod.Finalizers, "test-finalizer")
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithRuntimeObjects(headPod, activePod1, activePod2, terminatingPod).
+		Build()
+
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](2)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	ctx := context.Background()
+	require.NoError(t, reconciler.reconcilePods(ctx, cluster))
+
+	workerPods := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &workerPods, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	}))
+
+	activeWorkerCount := 0
+	for _, pod := range workerPods.Items {
+		if pod.DeletionTimestamp.IsZero() {
+			activeWorkerCount++
+		}
+	}
+	assert.Equal(t, 2, activeWorkerCount, "terminating Pod must not cause an active worker to be deleted")
+	assert.Len(t, workerPods.Items, 3, "the terminating Pod should remain until it is gone")
+}
+
+// TestReconcilePodsScaleDownExcludesTerminatingPods verifies that scale-down excess and deletion
+// candidates only come from active Pods. Desired replicas is 2; there are 3 active Pods and 1
+// terminating Pod. The controller should delete exactly 1 active Pod (3 - 2), never the
+// terminating Pod (which would reset its Delete expectation), and leave 2 active Pods.
+func TestReconcilePodsScaleDownExcludesTerminatingPods(t *testing.T) {
+	setupTest(t)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	activePod1 := testPods[1].(*corev1.Pod).DeepCopy()
+	activePod2 := testPods[2].(*corev1.Pod).DeepCopy()
+	activePod3 := testPods[3].(*corev1.Pod).DeepCopy()
+	terminatingPod := testPods[4].(*corev1.Pod).DeepCopy()
+	deletionTimestamp := metav1.Now()
+	terminatingPod.DeletionTimestamp = &deletionTimestamp
+	terminatingPod.Finalizers = append(terminatingPod.Finalizers, "test-finalizer")
+
+	deletedPodNames := []string{}
+	fakeClient := clientFake.NewClientBuilder().
+		WithRuntimeObjects(headPod, activePod1, activePod2, activePod3, terminatingPod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, next client.WithWatch, object client.Object, options ...client.DeleteOption) error {
+				deletedPodNames = append(deletedPodNames, object.GetName())
+				return next.Delete(ctx, object, options...)
+			},
+		}).
+		Build()
+
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](2)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	ctx := context.Background()
+	require.NoError(t, reconciler.reconcilePods(ctx, cluster))
+
+	assert.Len(t, deletedPodNames, 1, "only the excess active Pod should be deleted")
+	assert.NotContains(t, deletedPodNames, terminatingPod.Name, "the terminating Pod must not be deleted again")
+
+	workerPods := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &workerPods, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	}))
+	activeWorkerCount := 0
+	for _, pod := range workerPods.Items {
+		if pod.DeletionTimestamp.IsZero() {
+			activeWorkerCount++
+		}
+	}
+	assert.Equal(t, 2, activeWorkerCount, "2 active workers should remain after scaling down")
+}
+
+// TestReconcileMultiHostTerminatingReplicaNotCountedForScaleDown verifies that a terminating
+// multi-host replica (its Pods already have DeletionTimestamp) is not counted as scale-down
+// excess and is not chosen as a deletion candidate. Desired replicas is 1; one replica is active
+// and one is gracefully terminating. The active replica must not be deleted.
+func TestReconcileMultiHostTerminatingReplicaNotCountedForScaleDown(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	activePods := []*corev1.Pod{
+		testPods[1].(*corev1.Pod).DeepCopy(),
+		testPods[2].(*corev1.Pod).DeepCopy(),
+	}
+	terminatingPods := []*corev1.Pod{
+		testPods[3].(*corev1.Pod).DeepCopy(),
+		testPods[4].(*corev1.Pod).DeepCopy(),
+	}
+
+	runtimeObjects := []runtime.Object{headPod}
+	for i, pod := range activePods {
+		pod.Labels[utils.RayWorkerReplicaNameKey] = "replica-a"
+		pod.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+		pod.Labels[utils.RayHostIndexKey] = strconv.Itoa(i)
+		runtimeObjects = append(runtimeObjects, pod)
+	}
+	deletionTimestamp := metav1.Now()
+	for i, pod := range terminatingPods {
+		pod.Labels[utils.RayWorkerReplicaNameKey] = "replica-b"
+		pod.Labels[utils.RayWorkerReplicaIndexKey] = "1"
+		pod.Labels[utils.RayHostIndexKey] = strconv.Itoa(i)
+		pod.DeletionTimestamp = &deletionTimestamp
+		pod.Finalizers = append(pod.Finalizers, "test-finalizer")
+		runtimeObjects = append(runtimeObjects, pod)
+	}
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(runtimeObjects...).Build()
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 2
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](1)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = nil
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	ctx := context.Background()
+	// Repeat a few times so a map-order-dependent random deletion would be caught deterministically.
+	for range 10 {
+		require.NoError(t, reconciler.reconcilePods(ctx, cluster))
+	}
+
+	workerPods := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &workerPods, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	}))
+
+	activeReplicaPods := 0
+	for _, pod := range workerPods.Items {
+		if pod.Labels[utils.RayWorkerReplicaNameKey] == "replica-a" && pod.DeletionTimestamp.IsZero() {
+			activeReplicaPods++
+		}
+	}
+	assert.Equal(t, 2, activeReplicaPods, "the active multi-host replica must not be deleted")
+}
+
 func TestReconcilePodsStuckDeleteDoesNotReuseReplicaIndex(t *testing.T) {
 	tests := []struct {
 		name        string
