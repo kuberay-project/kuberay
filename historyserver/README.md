@@ -68,8 +68,10 @@ The history server can be configured using command-line flags:
 - `--kubeconfigs`: Path to kubeconfig file(s) for accessing Kubernetes clusters
 - `--dashboard-dir`: Directory containing dashboard assets (default: "/dashboard")
 - `--storage-backend-config-path`: Path to storage backend configuration file
-- `--session-timezone`: IANA time zone used to parse Ray session names and display **Created At**
-  on the cluster selection page (default `UTC`). Set it to the time zone used by your Ray heads.
+- `--session-timezone`: Time zone used to parse Ray session names and display **Created At**
+  on the cluster selection page. Omitting the flag or passing an empty value uses `UTC`.
+  Set it to the IANA time zone used by your Ray heads, or use `Local` if the History Server's
+  system time zone matches the heads' time zone.
   For example, with `--session-timezone=Asia/Shanghai`, a session named
   `session_2026-12-22_11-05-39_547468_77` appears as `2026-12-22 11:05:39` for all viewers.
   The `/clusters` API keeps `createTime` in UTC (`2026-12-22T03:05:39Z`) for that archived session
