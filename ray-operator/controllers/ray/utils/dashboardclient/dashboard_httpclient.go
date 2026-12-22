@@ -26,6 +26,43 @@ var (
 	JobPath = "/api/jobs/"
 )
 
+const (
+	defaultMaxResponseBodyBytes      int64 = 1 << 20  // 1 MiB
+	maxServeDetailsResponseBodyBytes int64 = 10 << 20 // 10 MiB
+	maxListJobsResponseBodyBytes     int64 = 10 << 20 // 10 MiB
+	maxJobLogResponseBodyBytes       int64 = 10 << 20 // 10 MiB
+	maxErrorBodySnippetBytes               = 1024
+)
+
+func readResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("response body size %d exceeds maximum allowed size of %d bytes", resp.ContentLength, maxBytes)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds maximum allowed size of %d bytes", maxBytes)
+	}
+	return body, nil
+}
+
+func readErrorResponseBody(r io.Reader) (string, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxErrorBodySnippetBytes+1))
+	if err != nil {
+		return "", err
+	}
+	return truncateBodyForError(body), nil
+}
+
+func truncateBodyForError(body []byte) string {
+	if len(body) <= maxErrorBodySnippetBytes {
+		return string(body)
+	}
+	return string(body[:maxErrorBodySnippetBytes]) + "...(truncated)"
+}
+
 type RayDashboardClientInterface interface {
 	UpdateDeployments(ctx context.Context, configJson []byte) error
 	// V2/multi-app Rest API
@@ -75,12 +112,15 @@ func (r *RayDashboardClient) UpdateDeployments(ctx context.Context, configJson [
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read response when updating deployments: %w", err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("UpdateDeployments fail: %s %s", resp.Status, string(body))
+		body, err := readErrorResponseBody(resp.Body)
+		if err != nil {
+			return fmt.Errorf("failed to read response when updating deployments: %w", err)
+		}
+		return fmt.Errorf("UpdateDeployments fail: %s %s", resp.Status, body)
+	}
+	if _, err := readResponseBody(resp, defaultMaxResponseBodyBytes); err != nil {
+		return fmt.Errorf("failed to read response when updating deployments: %w", err)
 	}
 
 	return nil
@@ -118,18 +158,22 @@ func (r *RayDashboardClient) GetServeDetails(ctx context.Context) (*utiltypes.Se
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, err := readErrorResponseBody(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response when getting serve details: %w", err)
+		}
+		return nil, fmt.Errorf("GetServeDetails fail: %s %s", resp.Status, body)
+	}
+
+	body, err := readResponseBody(resp, maxServeDetailsResponseBodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response when getting serve details: %w", err)
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("GetServeDetails fail: %s %s", resp.Status, string(body))
-	}
-
 	var serveDetails utiltypes.ServeDetails
 	if err = json.Unmarshal(body, &serveDetails); err != nil {
-		return nil, fmt.Errorf("GetServeDetails failed. Failed to unmarshal bytes: %s", string(body))
+		return nil, fmt.Errorf("GetServeDetails failed. Failed to unmarshal bytes: %s", truncateBodyForError(body))
 	}
 
 	return &serveDetails, nil
@@ -138,12 +182,12 @@ func (r *RayDashboardClient) GetServeDetails(ctx context.Context) (*utiltypes.Se
 func (r *RayDashboardClient) ConvertServeDetailsToApplicationStatuses(serveDetails *utiltypes.ServeDetails) (map[string]*utiltypes.ServeApplicationStatus, error) {
 	detailsJson, err := json.Marshal(serveDetails.Applications)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal serve details: %v", serveDetails.Applications)
+		return nil, fmt.Errorf("failed to marshal serve details: %w", err)
 	}
 
 	applicationStatuses := map[string]*utiltypes.ServeApplicationStatus{}
 	if err = json.Unmarshal(detailsJson, &applicationStatuses); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal serve details bytes into map of application statuses: %w. Bytes: %s", err, string(detailsJson))
+		return nil, fmt.Errorf("failed to unmarshal serve details bytes into map of application statuses: %w. Bytes: %s", err, truncateBodyForError(detailsJson))
 	}
 
 	return applicationStatuses, nil
@@ -168,16 +212,23 @@ func (r *RayDashboardClient) GetJobInfo(ctx context.Context, jobId string) (*uti
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, errors.NewBadRequest("Job " + jobId + " does not exist on the cluster")
 	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, err := readErrorResponseBody(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response when getting job info: %w", err)
+		}
+		return nil, fmt.Errorf("GetJobInfo fail: %s %s", resp.Status, body)
+	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBody(resp, defaultMaxResponseBodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response when getting job info: %w", err)
 	}
 
 	var jobInfo utiltypes.RayJobInfo
 	if err = json.Unmarshal(body, &jobInfo); err != nil {
-		// Maybe body is not valid json, raise an error with the body.
-		return nil, fmt.Errorf("GetJobInfo fail: %s", string(body))
+		// Maybe body is not valid json, raise an error with a truncated body snippet.
+		return nil, fmt.Errorf("GetJobInfo fail: %s", truncateBodyForError(body))
 	}
 
 	return &jobInfo, nil
@@ -200,16 +251,23 @@ func (r *RayDashboardClient) ListJobs(ctx context.Context) (*[]utiltypes.RayJobI
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, err := readErrorResponseBody(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response when listing jobs: %w", err)
+		}
+		return nil, fmt.Errorf("ListJobs fail: %s %s", resp.Status, body)
+	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBody(resp, maxListJobsResponseBodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response when listing jobs: %w", err)
 	}
 
 	var jobInfo []utiltypes.RayJobInfo
 	if err = json.Unmarshal(body, &jobInfo); err != nil {
-		// Maybe body is not valid json, raise an error with the body.
-		return nil, fmt.Errorf("GetJobInfo fail: %s", string(body))
+		// Maybe body is not valid json, raise an error with a truncated body snippet.
+		return nil, fmt.Errorf("ListJobs fail: %s", truncateBodyForError(body))
 	}
 
 	return &jobInfo, nil
@@ -243,7 +301,7 @@ func (r *RayDashboardClient) SubmitJobReq(ctx context.Context, request *utiltype
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBody(resp, defaultMaxResponseBodyBytes)
 	if err != nil {
 		return "", fmt.Errorf("failed to read response when submitting job: %w", err)
 	}
@@ -253,13 +311,13 @@ func (r *RayDashboardClient) SubmitJobReq(ctx context.Context, request *utiltype
 		if resp.StatusCode == http.StatusInternalServerError && strings.Contains(string(body), "Please use a different submission_id") {
 			return request.SubmissionId, fmt.Errorf("submission ID '%s' already used, Please use a different submission_id", request.SubmissionId)
 		}
-		return "", fmt.Errorf("SubmitJob fail: %s %s", resp.Status, string(body))
+		return "", fmt.Errorf("SubmitJob fail: %s %s", resp.Status, truncateBodyForError(body))
 	}
 
 	var jobResp utiltypes.RayJobResponse
 	if err = json.Unmarshal(body, &jobResp); err != nil {
-		// Maybe body is not valid json, raise an error with the body.
-		return "", fmt.Errorf("SubmitJob fail: %s", string(body))
+		// Maybe body is not valid json, raise an error with a truncated body snippet.
+		return "", fmt.Errorf("SubmitJob fail: %s", truncateBodyForError(body))
 	}
 
 	return jobResp.JobId, nil
@@ -285,16 +343,23 @@ func (r *RayDashboardClient) GetJobLog(ctx context.Context, jobName string) (*st
 		//		return nil, errors.NewBadRequest("Job " + jobId + " does not exist on the cluster")
 		return nil, nil
 	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, err := readErrorResponseBody(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response when getting job log: %w", err)
+		}
+		return nil, fmt.Errorf("GetJobLog fail: %s %s", resp.Status, body)
+	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBody(resp, maxJobLogResponseBodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response when getting job log: %w", err)
 	}
 
 	var jobLog utiltypes.RayJobLogsResponse
 	if err = json.Unmarshal(body, &jobLog); err != nil {
-		// Maybe body is not valid json, raise an error with the body.
-		return nil, fmt.Errorf("GetJobLog fail: %s", string(body))
+		// Maybe body is not valid json, raise an error with a truncated body snippet.
+		return nil, fmt.Errorf("GetJobLog fail: %s", truncateBodyForError(body))
 	}
 
 	return &jobLog.Logs, nil
@@ -315,7 +380,15 @@ func (r *RayDashboardClient) StopJob(ctx context.Context, jobName string) (err e
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, err := readErrorResponseBody(resp.Body)
+		if err != nil {
+			return fmt.Errorf("failed to read response when stopping job: %w", err)
+		}
+		return fmt.Errorf("StopJob fail: %s %s", resp.Status, body)
+	}
+
+	body, err := readResponseBody(resp, defaultMaxResponseBodyBytes)
 	if err != nil {
 		return fmt.Errorf("failed to read response when stopping job: %w", err)
 	}
@@ -332,7 +405,7 @@ func (r *RayDashboardClient) StopJob(ctx context.Context, jobName string) (err e
 		}
 		// StopJob only returns an error when JobStatus is not in terminal states (STOPPED / SUCCEEDED / FAILED)
 		if !rayv1.IsJobTerminal(jobInfo.JobStatus) {
-			return fmt.Errorf("failed to stop job: %v", jobInfo)
+			return fmt.Errorf("failed to stop job %s: status %s", jobName, jobInfo.JobStatus)
 		}
 	}
 	return nil

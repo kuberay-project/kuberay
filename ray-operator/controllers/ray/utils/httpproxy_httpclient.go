@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const maxProxyHealthResponseBytes = 4096
+
 type RayHttpProxyClientInterface interface {
 	CheckProxyActorHealth(ctx context.Context) error
 }
@@ -36,16 +38,19 @@ func (r *RayHttpProxyClient) CheckProxyActorHealth(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyHealthResponseBytes+1))
 		if err != nil {
 			return fmt.Errorf("CheckProxyActorHealth fails. status code: %d, status: %s, error reading body: %w", resp.StatusCode, resp.Status, err)
 		}
-		err = fmt.Errorf("CheckProxyActorHealth fails. status code: %d, status: %s, body: %s", resp.StatusCode, resp.Status, string(body))
-		return err
+		bodyStr := string(body)
+		if len(body) > maxProxyHealthResponseBytes {
+			bodyStr = string(body[:maxProxyHealthResponseBytes]) + "...(truncated)"
+		}
+		return fmt.Errorf("CheckProxyActorHealth fails. status code: %d, status: %s, body: %s", resp.StatusCode, resp.Status, bodyStr)
 	}
-	// For responses with status code 200, we don't need to allocate memory for the response body.
-	// Instead, we discard the contents directly to avoid unnecessary memory allocations.
-	_, _ = io.Copy(io.Discard, resp.Body)
+	// Drain up to maxProxyHealthResponseBytes so small responses reuse connections without
+	// reading unexpectedly large response bodies.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxProxyHealthResponseBytes))
 
 	return nil
 }
