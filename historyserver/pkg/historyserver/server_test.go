@@ -43,10 +43,14 @@ func TestRedirectRequestDoesNotFollowRedirects(t *testing.T) {
 			require.NoError(t, err)
 
 			if !useKubernetesProxy {
-				// Direct mode addresses the head by its in-cluster DNS name; send that connection to the redirector.
+				// Direct mode addresses the head by its in-cluster DNS name; send only that connection to the
+				// redirector, so that a followed redirect still reaches the target.
 				transport := &http.Transport{
-					DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-						return (&net.Dialer{}).DialContext(ctx, network, redirector.Listener.Addr().String())
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						if addr == "raycluster-head-svc.default.svc:8265" {
+							addr = redirector.Listener.Addr().String()
+						}
+						return (&net.Dialer{}).DialContext(ctx, network, addr)
 					},
 				}
 				defer transport.CloseIdleConnections()
