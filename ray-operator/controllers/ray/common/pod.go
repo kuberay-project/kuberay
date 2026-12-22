@@ -1625,7 +1625,10 @@ func convertParamMap(rayStartParams map[string]string) (s string) {
 
 func raySessionRoot(rayStartParams map[string]string) string {
 	if root := strings.Trim(strings.TrimSpace(rayStartParams[TempDirParamKey]), "'\""); root != "" {
-		return path.Clean(root)
+		cleaned := path.Clean(root)
+		if path.IsAbs(cleaned) && cleaned != "/" {
+			return cleaned
+		}
 	}
 	return RayLogVolumeMountPath
 }
@@ -1640,7 +1643,10 @@ func shareRaySessionVolume(ctx context.Context, pod *corev1.Pod, sidecarIndex in
 	for i := range rayContainer.VolumeMounts {
 		m := &rayContainer.VolumeMounts[i]
 		mountPath := path.Clean(m.MountPath)
-		if root == mountPath || mountPath == "/" || strings.HasPrefix(root, mountPath+"/") {
+		if mountPath == "/" {
+			continue
+		}
+		if root == mountPath || strings.HasPrefix(root, mountPath+"/") {
 			if len(mountPath) > bestLen {
 				mount = m
 				bestLen = len(mountPath)

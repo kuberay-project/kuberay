@@ -3372,6 +3372,34 @@ func TestCollectorInjectionCustomTempDir(t *testing.T) {
 		assert.Equal(t, 1, count)
 		assert.Equal(t, "/custom/override", val)
 	})
+
+	t.Run("relative or root temp-dir falls back to /tmp/ray", func(t *testing.T) {
+		for _, raw := range []string{"relative/ray", "/"} {
+			cluster := newCluster(map[string]string{TempDirParamKey: raw}, nil, nil, nil)
+			tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+			pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+			assert.False(t, utils.EnvVarExists(RayTmpRootEnvVar, pod.Spec.Containers[1].Env), "raw=%q", raw)
+			assert.Equal(t, RayLogVolumeMountPath, pod.Spec.Containers[1].VolumeMounts[0].MountPath, "raw=%q", raw)
+		}
+	})
+
+	t.Run("root volume mount is not copied to collector sidecar", func(t *testing.T) {
+		volumes := []corev1.Volume{
+			{Name: "rootfs-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		}
+		mounts := []corev1.VolumeMount{
+			{Name: "rootfs-vol", MountPath: "/"},
+		}
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray"}, volumes, mounts, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		assert.False(t, checkIfVolumeMounted(&pod.Spec.Containers[1], "/"))
+		assert.Equal(t, RayLogVolumeName, pod.Spec.Containers[1].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+		assert.True(t, checkIfVolumeMounted(&pod.Spec.Containers[utils.RayContainerIndex], "/mnt/ray"))
+	})
 }
 
 func TestBuildCollectorContainerSecurityContext(t *testing.T) {
