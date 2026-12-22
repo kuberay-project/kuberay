@@ -2,9 +2,13 @@ package historyserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -13,6 +17,78 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 )
+
+func noFollowRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+type apiServerRoundTripper struct {
+	base   http.RoundTripper
+	scheme string
+	host   string
+}
+
+func canonicalSchemeHost(u *url.URL) (string, string, error) {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return "", "", errors.New("URL userinfo is not allowed")
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return "", "", errors.New("URL host is empty")
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return scheme, net.JoinHostPort(hostname, port), nil
+}
+
+func newAPIServerRoundTripper(apiServerHost string, base http.RoundTripper) (http.RoundTripper, error) {
+	parsed, err := url.Parse(apiServerHost)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse API server URL: %w", err)
+	}
+	scheme, host, err := canonicalSchemeHost(parsed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid API server URL: %w", err)
+	}
+	return &apiServerRoundTripper{
+		base:   base,
+		scheme: scheme,
+		host:   host,
+	}, nil
+}
+
+func (rt *apiServerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil {
+		return nil, errors.New("request URL is nil")
+	}
+	scheme, host, err := canonicalSchemeHost(req.URL)
+	if err != nil {
+		return nil, err
+	}
+	if scheme != rt.scheme || host != rt.host {
+		return nil, fmt.Errorf("unexpected proxy target origin %s://%s", scheme, host)
+	}
+	if req.Host != "" {
+		_, reqHost, err := canonicalSchemeHost(&url.URL{Scheme: scheme, Host: req.Host})
+		if err != nil {
+			return nil, fmt.Errorf("invalid request Host header: %w", err)
+		}
+		if reqHost != rt.host {
+			return nil, fmt.Errorf("unexpected request Host header %s", reqHost)
+		}
+	}
+	return rt.base.RoundTrip(req)
+}
 
 type ServerHandler struct {
 	maxClusters  int
@@ -67,15 +143,22 @@ func NewServerHandler(
 				return nil, fmt.Errorf("failed to create Kubernetes-aware round tripper: %w", err)
 			}
 
+			scopedRT, err := newAPIServerRoundTripper(k8sRestConfig.Host, rt)
+			if err != nil {
+				return nil, err
+			}
+
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
-				Transport: rt,
+				Timeout:       30 * time.Second,
+				Transport:     scopedRT,
+				CheckRedirect: noFollowRedirect,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:       30 * time.Second,
+				CheckRedirect: noFollowRedirect,
 			}
 			handler.useKubernetesProxy = false
 		}
