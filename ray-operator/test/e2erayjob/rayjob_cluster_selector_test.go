@@ -119,18 +119,18 @@ env_vars:
 
 	test.T().Run("RayJob fails when its selected RayCluster is deleted while Running", func(_ *testing.T) {
 		// Use a dedicated RayCluster so that deleting it does not affect the other subtests.
-		toDeleteAC := rayv1ac.RayCluster("raycluster-to-delete", namespace.Name).
+		rayClusterToDeleteAC := rayv1ac.RayCluster("raycluster-to-delete", namespace.Name).
 			WithSpec(NewRayClusterSpec())
-		toDelete, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), toDeleteAC, TestApplyOptions)
+		rayClusterToDelete, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterToDeleteAC, TestApplyOptions)
 		g.Expect(err).NotTo(HaveOccurred())
-		LogWithTimestamp(test.T(), "Created RayCluster %s/%s successfully", toDelete.Namespace, toDelete.Name)
+		LogWithTimestamp(test.T(), "Created RayCluster %s/%s successfully", rayClusterToDelete.Namespace, rayClusterToDelete.Name)
 
-		g.Eventually(RayCluster(test, toDelete.Namespace, toDelete.Name), TestTimeoutMedium).
+		g.Eventually(RayCluster(test, rayClusterToDelete.Namespace, rayClusterToDelete.Name), TestTimeoutMedium).
 			Should(WithTransform(RayClusterState, Equal(rayv1.Ready)))
 
 		rayJobAC := rayv1ac.RayJob("deleted-raycluster", namespace.Name).
 			WithSpec(rayv1ac.RayJobSpec().
-				WithClusterSelector(map[string]string{utils.RayClusterLabelKey: toDelete.Name}).
+				WithClusterSelector(map[string]string{utils.RayClusterLabelKey: rayClusterToDelete.Name}).
 				WithEntrypoint("sleep 600").
 				WithSubmitterPodTemplate(JobSubmitterPodTemplateApplyConfiguration()))
 
@@ -138,14 +138,15 @@ env_vars:
 		g.Expect(err).NotTo(HaveOccurred())
 		LogWithTimestamp(test.T(), "Created RayJob %s/%s successfully", rayJob.Namespace, rayJob.Name)
 
-		LogWithTimestamp(test.T(), "Waiting for RayJob %s/%s to be 'Running'", rayJob.Namespace, rayJob.Name)
+		LogWithTimestamp(test.T(), "Waiting for the Ray job of RayJob %s/%s to be 'RUNNING'", rayJob.Namespace, rayJob.Name)
 		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutMedium).
-			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusRunning)))
+			Should(WithTransform(RayJobStatus, Equal(rayv1.JobStatusRunning)))
 
-		err = test.Client().Ray().RayV1().RayClusters(namespace.Name).Delete(test.Ctx(), toDelete.Name, metav1.DeleteOptions{})
+		err = test.Client().Ray().RayV1().RayClusters(namespace.Name).Delete(test.Ctx(), rayClusterToDelete.Name, metav1.DeleteOptions{})
 		g.Expect(err).NotTo(HaveOccurred())
-		LogWithTimestamp(test.T(), "Deleted RayCluster %s/%s successfully", toDelete.Namespace, toDelete.Name)
+		LogWithTimestamp(test.T(), "Deleted RayCluster %s/%s successfully", rayClusterToDelete.Namespace, rayClusterToDelete.Name)
 
+		// Assert the RayJob has failed after the RayCluster is deleted
 		g.Eventually(RayJob(test, rayJob.Namespace, rayJob.Name), TestTimeoutShort).
 			Should(WithTransform(RayJobDeploymentStatus, Equal(rayv1.JobDeploymentStatusFailed)))
 		g.Expect(GetRayJob(test, rayJob.Namespace, rayJob.Name)).
