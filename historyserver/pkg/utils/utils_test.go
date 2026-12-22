@@ -108,7 +108,7 @@ func TestGetDateTimeFromSessionID(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotTime, err := GetDateTimeFromSessionID(tc.sessionID)
+			gotTime, err := GetDateTimeFromSessionID(tc.sessionID, time.UTC)
 
 			if tc.expectErr {
 				if err == nil {

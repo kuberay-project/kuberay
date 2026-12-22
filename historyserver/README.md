@@ -68,6 +68,14 @@ The history server can be configured using command-line flags:
 - `--kubeconfigs`: Path to kubeconfig file(s) for accessing Kubernetes clusters
 - `--dashboard-dir`: Directory containing dashboard assets (default: "/dashboard")
 - `--storage-backend-config-path`: Path to storage backend configuration file
+- `--session-timezone`: IANA time zone used to parse Ray session names and display **Created At**
+  on the cluster selection page (default `UTC`). Set it to the time zone used by your Ray heads.
+  For example, with `--session-timezone=Asia/Shanghai`, a session named
+  `session_2026-12-22_11-05-39_547468_77` appears as `2026-12-22 11:05:39` for all viewers.
+  The `/clusters` API keeps `createTime` in UTC (`2026-12-22T03:05:39Z`) for that archived session
+  and returns the formatted value in `displayCreateTime` with the zone in the `X-Ray-Session-Timezone` header.
+  Session names omit the UTC offset, so one setting cannot disambiguate mixed time zones or
+  repeated local times when daylight saving time ends.
 - `--enable-live-clusters`: Serve RayClusters that are still running by reverse-proxying to their
   head dashboard (default: `false`). When disabled, a running RayCluster is served from storage
   using whatever the collector has uploaded so far. The cached snapshot does not refresh on its

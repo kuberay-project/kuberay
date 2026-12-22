@@ -8,6 +8,24 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver/types"
 )
 
+func TestParseSessionTimestampInLocation(t *testing.T) {
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		session string
+		want    string
+	}{
+		{"session_2026-01-01_20-00-00_000000_77", "2026-01-02T04:00:00Z"},
+		{"session_2026-07-01_20-00-00_000000_77", "2026-07-02T03:00:00Z"},
+	} {
+		if got := ParseSessionTimestamp(tc.session, location).Format(time.RFC3339); got != tc.want {
+			t.Errorf("ParseSessionTimestamp(%q) = %s, want %s", tc.session, got, tc.want)
+		}
+	}
+}
+
 func TestFormatStatus(t *testing.T) {
 	builder := NewClusterStatusBuilder()
 	builder.Timestamp = time.Date(2026, 1, 20, 22, 55, 56, 762825000, time.UTC)

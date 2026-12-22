@@ -22,13 +22,13 @@ func NewMockReader() *MockReader {
 			Name:            "cluster-1",
 			SessionName:     "session_2023-01-01_00-00-00_000000",
 			CreateTime:      "2023-01-01T00:00:00Z",
-			CreateTimeStamp: 1672531200000,
+			CreateTimeStamp: 1672531200,
 		},
 		{
 			Name:            "cluster-2",
 			SessionName:     "session_2023-01-02_00-00-00_000000",
 			CreateTime:      "2023-01-02T00:00:00Z",
-			CreateTimeStamp: 1672617600000,
+			CreateTimeStamp: 1672617600,
 		},
 	}
 

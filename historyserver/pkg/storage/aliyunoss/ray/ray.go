@@ -25,6 +25,7 @@ import (
 const timeout = 2 * time.Minute
 
 type RayLogsHandler struct {
+	sessionLocation     *time.Location
 	OssClient           *oss.Client
 	OssBucket           string
 	LogFiles            chan string
@@ -178,7 +179,7 @@ func (r *RayLogsHandler) List() (res []utils.ClusterInfo) {
 			logrus.Infof("[List]Returned objects in %v. length of Contents: %v, length of CommonPrefixes: %v", prefix, len(page.Contents),
 				len(page.CommonPrefixes))
 			for _, objects := range page.Contents {
-				c, err := clustermetadata.DecodePath(*objects.Key, r.OssRootDir)
+				c, err := clustermetadata.DecodePath(*objects.Key, r.OssRootDir, r.sessionLocation)
 				if err != nil {
 					logrus.Errorf("Failed to parse meta file path: %s, error: %v", *objects.Key, err)
 					continue
@@ -246,7 +247,12 @@ func NewReader(c *types.RayHistoryServerConfig, jd map[string]any) (storage.Stor
 	config := &config{}
 	config.completeHSConfig(c, jd)
 
-	return New(config)
+	reader, err := New(config)
+	if err != nil {
+		return nil, err
+	}
+	reader.sessionLocation = c.SessionLocation
+	return reader, nil
 }
 
 func NewWriter(c *types.RayCollectorConfig, jd map[string]any) (storage.StorageWriter, error) {
