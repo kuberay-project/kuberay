@@ -35,9 +35,14 @@ import (
 	api "github.com/ray-project/kuberay/proto/go_client"
 )
 
+const (
+	defaultRPCPort  = "8887"
+	defaultHTTPPort = "8888"
+)
+
 var (
-	rpcPortFlag        = flag.String("rpcPortFlag", ":8887", "RPC Port")
-	httpPortFlag       = flag.String("httpPortFlag", ":8888", "Http Proxy Port")
+	rpcPortFlag        = flag.String("rpcPortFlag", "", "RPC bind address (defaults to :8887 in-cluster, 127.0.0.1:8887 out-of-cluster)")
+	httpPortFlag       = flag.String("httpPortFlag", "", "HTTP proxy bind address (defaults to :8888 in-cluster, 127.0.0.1:8888 out-of-cluster)")
 	collectMetricsFlag = flag.Bool("collectMetricsFlag", true, "Whether to collect Prometheus metrics in API server.")
 	logFile            = flag.String("logFilePath", "", "Synchronize logs to local file")
 	localSwaggerPath   = flag.String("localSwaggerPath", "", "Specify the root directory for `*.swagger.json` the swagger files.")
@@ -61,10 +66,14 @@ func main() {
 	clientManager := manager.NewClientManager()
 	resourceManager := manager.NewResourceManager(&clientManager)
 
+	inCluster := isInCluster()
+	rpcAddr := resolveBindAddress(*rpcPortFlag, defaultRPCPort, inCluster)
+	httpAddr := resolveBindAddress(*httpPortFlag, defaultHTTPPort, inCluster)
+
 	healthy.Store(1)
 	klog.Infof("Setting gRPC server timeout to %v", *grpcTimeout)
-	go startRPCServer(resourceManager, *grpcTimeout)
-	startHttpProxy()
+	go startRPCServer(resourceManager, rpcAddr, *grpcTimeout)
+	startHttpProxy(httpAddr, rpcAddr)
 	// See also https://gist.github.com/enricofoltran/10b4a980cd07cb02836f70a4ab3e72d7
 	quit := make(chan os.Signal, 1)
 	// notify about interrupts
@@ -79,11 +88,11 @@ func main() {
 
 type RegisterHttpHandlerFromEndpoint func(ctx context.Context, mux *runtime.ServeMux, endpoint string, opts []grpc.DialOption) error
 
-func startRPCServer(resourceManager *manager.ResourceManager, grpcTimeout time.Duration) {
-	klog.Infof("Starting gRPC server at port %s", *rpcPortFlag)
+func startRPCServer(resourceManager *manager.ResourceManager, rpcAddr string, grpcTimeout time.Duration) {
+	klog.Infof("Starting gRPC server at %s", rpcAddr)
 
 	lc := net.ListenConfig{}
-	listener, err := lc.Listen(context.Background(), "tcp", *rpcPortFlag)
+	listener, err := lc.Listen(context.Background(), "tcp", rpcAddr)
 	if err != nil {
 		klog.Fatalf("Failed to start GPRC server: %v", err)
 	}
@@ -123,8 +132,8 @@ func startRPCServer(resourceManager *manager.ResourceManager, grpcTimeout time.D
 	klog.Info("gRPC server started")
 }
 
-func startHttpProxy() {
-	klog.Infof("Starting Http Proxy at port %s", *httpPortFlag)
+func startHttpProxy(httpAddr, rpcAddr string) {
+	klog.Infof("Starting Http Proxy at %s", httpAddr)
 
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
@@ -144,11 +153,11 @@ func startHttpProxy() {
 		runtime.WithErrorHandler(runtime.DefaultHTTPErrorHandler),
 	)
 	// Register endpoints
-	registerHttpHandlerFromEndpoint(ctx, api.RegisterClusterServiceHandlerFromEndpoint, "ClusterService", runtimeMux)
-	registerHttpHandlerFromEndpoint(ctx, api.RegisterComputeTemplateServiceHandlerFromEndpoint, "ComputeTemplateService", runtimeMux)
-	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayJobServiceHandlerFromEndpoint, "JobService", runtimeMux)
-	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayServeServiceHandlerFromEndpoint, "ServeService", runtimeMux)
-	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayJobSubmissionServiceHandlerFromEndpoint, "RayJobSubmissionService", runtimeMux)
+	registerHttpHandlerFromEndpoint(ctx, api.RegisterClusterServiceHandlerFromEndpoint, "ClusterService", rpcAddr, runtimeMux)
+	registerHttpHandlerFromEndpoint(ctx, api.RegisterComputeTemplateServiceHandlerFromEndpoint, "ComputeTemplateService", rpcAddr, runtimeMux)
+	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayJobServiceHandlerFromEndpoint, "JobService", rpcAddr, runtimeMux)
+	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayServeServiceHandlerFromEndpoint, "ServeService", rpcAddr, runtimeMux)
+	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayJobSubmissionServiceHandlerFromEndpoint, "RayJobSubmissionService", rpcAddr, runtimeMux)
 
 	// Create a top level mux to include both Http gRPC servers and other endpoints like metrics
 	var corsHandler func(http.Handler) http.Handler
@@ -198,7 +207,7 @@ func startHttpProxy() {
 
 	// Create a custom HTTP server with timeouts.
 	srv := &http.Server{
-		Addr:         *httpPortFlag,
+		Addr:         httpAddr,
 		Handler:      topMux,
 		ReadTimeout:  0, // No timeout
 		WriteTimeout: 0, // No timeout
@@ -256,8 +265,38 @@ func serveSwaggerUI(mux *http.ServeMux) {
 	mux.Handle(prefix, http.StripPrefix(prefix, fileServer))
 }
 
-func registerHttpHandlerFromEndpoint(ctx context.Context, handler RegisterHttpHandlerFromEndpoint, serviceName string, mux *runtime.ServeMux) {
-	endpoint := "localhost" + *rpcPortFlag
+func isInCluster() bool {
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != "" && os.Getenv("KUBERNETES_SERVICE_PORT") != ""
+}
+
+func resolveBindAddress(addr, defaultPort string, inCluster bool) string {
+	if trimmed := strings.TrimSpace(addr); trimmed != "" {
+		return trimmed
+	}
+	if inCluster {
+		return ":" + defaultPort
+	}
+	return net.JoinHostPort("127.0.0.1", defaultPort)
+}
+
+func resolveRPCEndpoint(rpcAddr string) string {
+	host, port, err := net.SplitHostPort(rpcAddr)
+	if err != nil {
+		return "localhost" + rpcAddr
+	}
+	switch host {
+	case "":
+		host = "localhost"
+	case "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func registerHttpHandlerFromEndpoint(ctx context.Context, handler RegisterHttpHandlerFromEndpoint, serviceName, rpcAddr string, mux *runtime.ServeMux) {
+	endpoint := resolveRPCEndpoint(rpcAddr)
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32))}
 
 	if err := handler(ctx, mux, endpoint, opts); err != nil {
