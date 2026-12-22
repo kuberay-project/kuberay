@@ -1435,6 +1435,93 @@ func TestReconcileMultiHostIncompleteReplicaWithActivePodStillRequeues(t *testin
 	assert.Empty(t, workerPods.Items, "the active Pod in the incomplete replica should be deleted")
 }
 
+// TestReconcileMultiHostWorkersToDeleteWithTerminatingHostDeletesSibling verifies that when
+// WorkersToDelete names a normally terminating host of a still-complete multi-host replica, the
+// controller still deletes the replica's active sibling(s). Previously the match only scanned
+// activeWorkerPods, so a terminating host was not found and its active sibling was left running.
+func TestReconcileMultiHostWorkersToDeleteWithTerminatingHostDeletesSibling(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	terminatingHost := testPods[1].(*corev1.Pod).DeepCopy()
+	activeSibling := testPods[2].(*corev1.Pod).DeepCopy()
+
+	replicaName := "replica-a"
+	for i, pod := range []*corev1.Pod{terminatingHost, activeSibling} {
+		pod.Labels[utils.RayWorkerReplicaNameKey] = replicaName
+		pod.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+		pod.Labels[utils.RayHostIndexKey] = strconv.Itoa(i)
+	}
+	deletionTimestamp := metav1.Now()
+	terminatingHost.DeletionTimestamp = &deletionTimestamp
+	terminatingHost.Finalizers = append(terminatingHost.Finalizers, "test-finalizer")
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(headPod, terminatingHost, activeSibling).Build()
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 2
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](1)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{terminatingHost.Name}
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	ctx := context.Background()
+	err := reconciler.reconcilePods(ctx, cluster)
+	require.ErrorContains(t, err, "deleted 1 worker Pods based on ScaleStrategy")
+
+	workerPods := corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, &workerPods, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	}))
+	require.Len(t, workerPods.Items, 1, "the active sibling should be deleted, leaving only the terminating host")
+	assert.Equal(t, terminatingHost.Name, workerPods.Items[0].Name)
+}
+
+// TestReconcileMultiHostWorkersToDeleteAllTerminatingDoesNotRequeue verifies that when the whole
+// replica named by WorkersToDelete is already terminating, the controller does not treat the
+// terminating Pods as deletion candidates and does not return a requeue error.
+func TestReconcileMultiHostWorkersToDeleteAllTerminatingDoesNotRequeue(t *testing.T) {
+	setupTest(t)
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	headPod := testPods[0].(*corev1.Pod).DeepCopy()
+	host0 := testPods[1].(*corev1.Pod).DeepCopy()
+	host1 := testPods[2].(*corev1.Pod).DeepCopy()
+
+	deletionTimestamp := metav1.Now()
+	for i, pod := range []*corev1.Pod{host0, host1} {
+		pod.Labels[utils.RayWorkerReplicaNameKey] = "replica-a"
+		pod.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+		pod.Labels[utils.RayHostIndexKey] = strconv.Itoa(i)
+		pod.DeletionTimestamp = &deletionTimestamp
+		pod.Finalizers = append(pod.Finalizers, "test-finalizer")
+	}
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(headPod, host0, host1).Build()
+	cluster := testRayCluster.DeepCopy()
+	cluster.Spec.EnableInTreeAutoscaling = nil
+	cluster.Spec.WorkerGroupSpecs[0].NumOfHosts = 2
+	cluster.Spec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](1)
+	cluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{host0.Name}
+
+	reconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+
+	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster),
+		"an already-terminating replica must not trigger a redundant delete or requeue error")
+}
+
 func TestReconcilePodsStuckDeleteDoesNotReuseReplicaIndex(t *testing.T) {
 	tests := []struct {
 		name        string

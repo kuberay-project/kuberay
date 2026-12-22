@@ -1471,11 +1471,19 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	if len(worker.ScaleStrategy.WorkersToDelete) > 0 {
 		podsToDeleteFromStrategy := make(map[string]corev1.Pod)
 		for _, podName := range worker.ScaleStrategy.WorkersToDelete {
-			for _, pod := range activeWorkerPods {
+			// Match against scaleWorkerPods (which includes gracefully terminating Pods) rather
+			// than activeWorkerPods only, so naming an already-terminating host still resolves
+			// its replica group and deletes the active sibling(s) atomically.
+			for _, pod := range scaleWorkerPods {
 				if pod.Name == podName {
 					replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
 					for _, p := range replicaMap[replicaName] {
-						podsToDeleteFromStrategy[p.Name] = p
+						// Only collect active Pods. Already-terminating Pods need no delete, and
+						// collecting them would return a redundant requeue error when the whole
+						// replica is already terminating.
+						if p.DeletionTimestamp.IsZero() {
+							podsToDeleteFromStrategy[p.Name] = p
+						}
 					}
 					break
 				}
