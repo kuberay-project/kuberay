@@ -1,8 +1,10 @@
 package localtest
 
 import (
+	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
@@ -17,36 +19,37 @@ type MockReader struct {
 
 // NewMockReader creates a new mock reader
 func NewMockReader() *MockReader {
+	reader, err := newMockReader(time.UTC)
+	if err != nil {
+		panic(err) // Only the hard-coded session names can fail to parse.
+	}
+	return reader
+}
+
+func newMockReader(location *time.Location) (*MockReader, error) {
 	clusters := []utils.ClusterInfo{
-		{
-			Name:            "cluster-1",
-			SessionName:     "session_2023-01-01_00-00-00_000000",
-			CreateTime:      "2023-01-01T00:00:00Z",
-			CreateTimeStamp: 1672531200,
-		},
-		{
-			Name:            "cluster-2",
-			SessionName:     "session_2023-01-02_00-00-00_000000",
-			CreateTime:      "2023-01-02T00:00:00Z",
-			CreateTimeStamp: 1672617600,
-		},
+		{Name: "cluster-1", SessionName: "session_2023-01-01_00-00-00_000000"},
+		{Name: "cluster-2", SessionName: "session_2023-01-02_00-00-00_000000"},
 	}
-
-	data := map[string]map[string]string{
-		"cluster-1": {
-			"log.txt":       "This is log content for cluster-1\nMultiple lines\nof log content",
-			"metadata.json": "{\n  \"name\": \"cluster-1\",\n  \"sessionName\": \"session_2023-01-01_00-00-00_000000\",\n  \"createTime\": \"2023-01-01T00:00:00Z\"\n}",
-		},
-		"cluster-2": {
-			"log.txt":       "This is log content for cluster-2\nMultiple lines\nof log content",
-			"metadata.json": "{\n  \"name\": \"cluster-2\",\n  \"sessionName\": \"session_2023-01-02_00-00-00_000000\",\n  \"createTime\": \"2023-01-02T00:00:00Z\"\n}",
-		},
+	data := make(map[string]map[string]string, len(clusters))
+	for i := range clusters {
+		c := &clusters[i]
+		created, err := utils.GetDateTimeFromSessionID(c.SessionName, location)
+		if err != nil {
+			return nil, err
+		}
+		c.CreateTime = created.UTC().Format(time.RFC3339)
+		c.CreateTimeStamp = created.Unix()
+		data[c.Name] = map[string]string{
+			"log.txt": "This is log content for " + c.Name + "\nMultiple lines\nof log content",
+			"metadata.json": fmt.Sprintf(`{
+  "name": %q,
+  "sessionName": %q,
+  "createTime": %q
+}`, c.Name, c.SessionName, c.CreateTime),
+		}
 	}
-
-	return &MockReader{
-		clusters: clusters,
-		data:     data,
-	}
+	return &MockReader{clusters: clusters, data: data}, nil
 }
 
 // List returns all available files from backend
@@ -76,6 +79,9 @@ func (r *MockReader) ListFiles(prefix string, _ string) []string {
 }
 
 // NewReader creates a new StorageReader
-func NewReader(_ *types.RayHistoryServerConfig, _ map[string]any) (storage.StorageReader, error) {
-	return NewMockReader(), nil
+func NewReader(c *types.RayHistoryServerConfig, _ map[string]any) (storage.StorageReader, error) {
+	if c == nil {
+		return NewMockReader(), nil
+	}
+	return newMockReader(c.SessionLocation)
 }
