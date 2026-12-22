@@ -857,6 +857,13 @@ spec:
                                 type: object
                             type: object
                         type: object
+                        x-kubernetes-validations:
+                        - message: headService.spec.type must not be ExternalName
+                          rule: '!has(self.spec) || !has(self.spec.type) || self.spec.type
+                            != ''ExternalName'''
+                        - message: headService.spec.externalName must not be set
+                          rule: '!has(self.spec) || !has(self.spec.externalName) ||
+                            size(self.spec.externalName) == 0'
                       ingressOptions:
                         properties:
                           host:
@@ -896,6 +903,9 @@ spec:
                         type: object
                       serviceType:
                         type: string
+                        x-kubernetes-validations:
+                        - message: serviceType must not be ExternalName
+                          rule: self != 'ExternalName'
                       template:
                         properties:
                           metadata:
@@ -4839,6 +4849,15 @@ spec:
                     required:
                     - template
                     type: object
+                    x-kubernetes-validations:
+                    - message: headService.metadata.name is immutable
+                      rule: (has(self.headService) && has(self.headService.metadata)
+                        && has(self.headService.metadata.name) && size(self.headService.metadata.name)
+                        > 0) == (has(oldSelf.headService) && has(oldSelf.headService.metadata)
+                        && has(oldSelf.headService.metadata.name) && size(oldSelf.headService.metadata.name)
+                        > 0) && (!(has(self.headService) && has(self.headService.metadata)
+                        && has(self.headService.metadata.name) && size(self.headService.metadata.name)
+                        > 0) || self.headService.metadata.name == oldSelf.headService.metadata.name)
                   headServiceAnnotations:
                     additionalProperties:
                       type: string
@@ -14308,12 +14327,22 @@ spec:
                                 type: object
                             type: object
                         type: object
+                        x-kubernetes-validations:
+                        - message: headService.spec.type must not be ExternalName
+                          rule: '!has(self.spec) || !has(self.spec.type) || self.spec.type
+                            != ''ExternalName'''
+                        - message: headService.spec.externalName must not be set
+                          rule: '!has(self.spec) || !has(self.spec.externalName) ||
+                            size(self.spec.externalName) == 0'
                       rayStartParams:
                         additionalProperties:
                           type: string
                         type: object
                       serviceType:
                         type: string
+                        x-kubernetes-validations:
+                        - message: serviceType must not be ExternalName
+                          rule: self != 'ExternalName'
                       template:
                         properties:
                           metadata:
@@ -18258,6 +18287,15 @@ spec:
                     - rayStartParams
                     - template
                     type: object
+                    x-kubernetes-validations:
+                    - message: headService.metadata.name is immutable
+                      rule: (has(self.headService) && has(self.headService.metadata)
+                        && has(self.headService.metadata.name) && size(self.headService.metadata.name)
+                        > 0) == (has(oldSelf.headService) && has(oldSelf.headService.metadata)
+                        && has(oldSelf.headService.metadata.name) && size(oldSelf.headService.metadata.name)
+                        > 0) && (!(has(self.headService) && has(self.headService.metadata)
+                        && has(self.headService.metadata.name) && size(self.headService.metadata.name)
+                        > 0) || self.headService.metadata.name == oldSelf.headService.metadata.name)
                   headServiceAnnotations:
                     additionalProperties:
                       type: string

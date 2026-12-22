@@ -382,9 +382,9 @@ func (r *RayClusterReconciler) rayClusterReconcile(ctx context.Context, instance
 		r.reconcileAutoscalerServiceAccount,
 		r.reconcileAutoscalerRole,
 		r.reconcileAutoscalerRoleBinding,
+		r.reconcileHeadService,
 		r.reconcileIngress,
 		r.reconcileAuthSecret,
-		r.reconcileHeadService,
 		r.reconcileHeadlessService,
 		r.reconcileServeService,
 		r.reconcileGCSStoragePVC,
@@ -640,7 +640,22 @@ func (r *RayClusterReconciler) reconcileHeadService(ctx context.Context, instanc
 	// Check if there's existing head service in the cluster.
 	if len(services.Items) != 0 {
 		if len(services.Items) == 1 {
-			logger.Info("reconcileHeadService", "1 head service found", services.Items[0].Name)
+			existingSvc := &services.Items[0]
+			if instance.UID != "" && !metav1.IsControlledBy(existingSvc, instance) {
+				return fmt.Errorf("head service %s/%s is not controlled by RayCluster %s/%s",
+					existingSvc.Namespace, existingSvc.Name, instance.Namespace, instance.Name)
+			}
+			if err := utils.ValidateHeadService(existingSvc, instance.Name); err != nil {
+				return fmt.Errorf("invalid head service %s/%s: %w", existingSvc.Namespace, existingSvc.Name, err)
+			}
+			expectedName, err := utils.GenerateHeadServiceName(utils.RayClusterCRD, instance.Spec, instance.Name)
+			if err != nil {
+				return err
+			}
+			if existingSvc.Name != expectedName {
+				return fmt.Errorf("head service name %q does not match existing head service %q", expectedName, existingSvc.Name)
+			}
+			logger.Info("reconcileHeadService", "1 head service found", existingSvc.Name)
 			return nil
 		}
 		// This should never happen. This protects against the case that users manually create service with the same label.
@@ -2282,21 +2297,31 @@ func (r *RayClusterReconciler) getHeadServiceIPAndName(ctx context.Context, inst
 		return "", "", fmt.Errorf("unable to find head service. cluster name %s, filter labels %v", instance.Name, common.RayClusterHeadServiceListOptions(instance))
 	} else if len(runtimeServices.Items) > 1 {
 		return "", "", fmt.Errorf("found multiple head services. cluster name %s, filter labels %v", instance.Name, common.RayClusterHeadServiceListOptions(instance))
-	} else if runtimeServices.Items[0].Spec.ClusterIP == "" {
+	}
+	headSvc := &runtimeServices.Items[0]
+	if instance.UID != "" && !metav1.IsControlledBy(headSvc, instance) {
+		return "", "", fmt.Errorf("head service %s/%s is not controlled by RayCluster %s/%s",
+			headSvc.Namespace, headSvc.Name, instance.Namespace, instance.Name)
+	}
+	if err := utils.ValidateHeadService(headSvc, instance.Name); err != nil {
+		return "", "", err
+	}
+	switch headSvc.Spec.ClusterIP {
+	case "":
 		return "", "", fmt.Errorf("head service IP is empty. cluster name %s, filter labels %v", instance.Name, common.RayClusterHeadServiceListOptions(instance))
-	} else if runtimeServices.Items[0].Spec.ClusterIP == corev1.ClusterIPNone {
+	case corev1.ClusterIPNone:
 		// We return Head Pod IP if the Head service is headless.
 		headPod, err := common.GetRayClusterHeadPod(ctx, r, instance)
 		if err != nil {
 			return "", "", err
 		}
 		if headPod != nil {
-			return headPod.Status.PodIP, runtimeServices.Items[0].Name, nil
+			return headPod.Status.PodIP, headSvc.Name, nil
 		}
-		return "", runtimeServices.Items[0].Name, nil
+		return "", headSvc.Name, nil
 	}
 
-	return runtimeServices.Items[0].Spec.ClusterIP, runtimeServices.Items[0].Name, nil
+	return headSvc.Spec.ClusterIP, headSvc.Name, nil
 }
 
 func (r *RayClusterReconciler) updateEndpoints(ctx context.Context, instance *rayv1.RayCluster) error {

@@ -833,6 +833,84 @@ func TestIsServingPort(t *testing.T) {
 	assert.False(t, isServingPort(""))
 }
 
+func TestBuildServiceRejectsExternalName(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("head service rejects ExternalName in headService spec", func(t *testing.T) {
+		cluster := instanceForSvc.DeepCopy()
+		cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{
+				Type:         corev1.ServiceTypeExternalName,
+				ExternalName: "other-svc.other-ns.svc.cluster.local",
+			},
+		}
+		_, err := BuildServiceForHeadPod(ctx, *cluster, nil, nil)
+		require.ErrorContains(t, err, "ExternalName")
+	})
+
+	t.Run("head service rejects non-empty externalName", func(t *testing.T) {
+		cluster := instanceForSvc.DeepCopy()
+		cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{
+				Type:         corev1.ServiceTypeClusterIP,
+				ExternalName: "other-svc.other-ns.svc.cluster.local",
+			},
+		}
+		_, err := BuildServiceForHeadPod(ctx, *cluster, nil, nil)
+		require.ErrorContains(t, err, "externalName")
+	})
+
+	t.Run("head service rejects ExternalName default serviceType", func(t *testing.T) {
+		cluster := instanceForSvc.DeepCopy()
+		cluster.Spec.HeadGroupSpec.ServiceType = corev1.ServiceTypeExternalName
+		_, err := BuildServiceForHeadPod(ctx, *cluster, nil, nil)
+		require.ErrorContains(t, err, "ExternalName")
+	})
+
+	t.Run("serve service rejects ExternalName in serveService spec", func(t *testing.T) {
+		cluster := instanceForSvc.DeepCopy()
+		rs := rayv1.RayService{
+			ObjectMeta: metav1.ObjectMeta{Name: "rs-test", Namespace: cluster.Namespace},
+			Spec: rayv1.RayServiceSpec{
+				RayClusterSpec: *cluster.Spec.DeepCopy(),
+				ServeService: &corev1.Service{
+					Spec: corev1.ServiceSpec{
+						Type:         corev1.ServiceTypeExternalName,
+						ExternalName: "other-svc.other-ns.svc.cluster.local",
+					},
+				},
+			},
+		}
+		_, err := BuildServeServiceForRayService(ctx, rs, *cluster)
+		require.ErrorContains(t, err, "ExternalName")
+	})
+
+	t.Run("serve service rejects non-empty externalName", func(t *testing.T) {
+		cluster := instanceForSvc.DeepCopy()
+		rs := rayv1.RayService{
+			ObjectMeta: metav1.ObjectMeta{Name: "rs-test", Namespace: cluster.Namespace},
+			Spec: rayv1.RayServiceSpec{
+				RayClusterSpec: *cluster.Spec.DeepCopy(),
+				ServeService: &corev1.Service{
+					Spec: corev1.ServiceSpec{
+						Type:         corev1.ServiceTypeClusterIP,
+						ExternalName: "other-svc.other-ns.svc.cluster.local",
+					},
+				},
+			},
+		}
+		_, err := BuildServeServiceForRayService(ctx, rs, *cluster)
+		require.ErrorContains(t, err, "externalName")
+	})
+
+	t.Run("serve service rejects ExternalName default serviceType", func(t *testing.T) {
+		cluster := instanceForSvc.DeepCopy()
+		cluster.Spec.HeadGroupSpec.ServiceType = corev1.ServiceTypeExternalName
+		_, err := BuildServeServiceForRayCluster(ctx, *cluster)
+		require.ErrorContains(t, err, "ExternalName")
+	})
+}
+
 func validateServiceTypeForUserSpecifiedService(svc *corev1.Service, userType corev1.ServiceType, t *testing.T) {
 	// Test that the user service type takes priority over the default service type (example: ClusterIP)
 	if svc.Spec.Type != userType {

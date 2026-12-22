@@ -46,6 +46,8 @@ var DeploymentStatusEnum = struct {
 // RayServiceSpec defines the desired state of RayService
 type RayServiceSpec struct {
 	// ServeService is the Kubernetes service for head node and worker nodes who have healthy http proxy to serve traffics.
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.type) || self.spec.type != 'ExternalName'",message="serveService.spec.type must not be ExternalName"
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.externalName) || size(self.spec.externalName) == 0",message="serveService.spec.externalName must not be set"
 	ServeService *corev1.Service `json:"serveService,omitempty"`
 	// Deprecated: This field is not used anymore. ref: https://github.com/ray-project/kuberay/issues/1685
 	ServiceUnhealthySecondThreshold *int32 `json:"serviceUnhealthySecondThreshold,omitempty"`

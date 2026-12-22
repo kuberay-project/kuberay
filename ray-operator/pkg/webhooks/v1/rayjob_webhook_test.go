@@ -67,4 +67,30 @@ var _ = Describe("RayJob validating webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("RayJob.ray.io \"invalid.name\" is invalid: metadata.name:"))
 		})
 	})
+
+	Context("headService validation", func() {
+		It("should reject ExternalName headService type", func() {
+			rayJob := rayv1.RayJob{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      "test-rayjob-ext",
+				},
+				Spec: rayv1.RayJobSpec{
+					RayClusterSpec: &rayv1.RayClusterSpec{
+						HeadGroupSpec: rayv1.HeadGroupSpec{
+							HeadService: &corev1.Service{
+								Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName},
+							},
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:2.52.0"}}},
+							},
+						},
+					},
+				},
+			}
+			err := k8sClient.Create(context.TODO(), &rayJob)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("ExternalName"))
+		})
+	})
 })
