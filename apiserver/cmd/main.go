@@ -23,9 +23,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/protobuf/encoding/protojson"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
+	"github.com/ray-project/kuberay/apiserver/pkg/auth"
 	"github.com/ray-project/kuberay/apiserver/pkg/interceptor"
 	"github.com/ray-project/kuberay/apiserver/pkg/manager"
 	"github.com/ray-project/kuberay/apiserver/pkg/server"
@@ -44,6 +46,7 @@ var (
 	grpcTimeout        = flag.Duration("grpc_timeout", util.GRPCServerDefaultTimeout, "gRPC server timeout duration")
 	enableAPIServerV2  = flag.Bool("enable-api-server-v2", true, "Enable API server V2")
 	corsAllowOrigin    = flag.String("cors-allow-origin", "", "Set the Access-Control-Allow-Origin response header for the HTTP proxy.")
+	authModeFlag       = flag.String("auth-mode", string(auth.ModePassthrough), "Kubernetes authentication mode for API requests: 'passthrough' (forward caller Bearer token) or 'service-account' (use the server's own kubeconfig/ServiceAccount credentials).")
 	healthy            atomic.Int32
 )
 
@@ -58,13 +61,25 @@ func main() {
 		_ = flagSet.Set("log_file", *logFile)
 	}
 
-	clientManager := manager.NewClientManager()
-	resourceManager := manager.NewResourceManager(&clientManager)
+	authMode, err := auth.ParseMode(*authModeFlag)
+	if err != nil {
+		klog.Fatalf("Invalid --auth-mode flag: %v", err)
+	}
+	kubernetesConfig, err := config.GetConfig()
+	if err != nil {
+		klog.Fatalf("Failed to load kubeconfig: %v", err)
+	}
+	clientManager, err := manager.NewClientManagerWithAuthMode(kubernetesConfig, authMode)
+	if err != nil {
+		klog.Fatalf("Failed to initialize client manager: %v", err)
+	}
+	resourceManager := manager.NewResourceManager(clientManager)
 
 	healthy.Store(1)
+	klog.Infof("Starting APIServer with auth mode %q", authMode)
 	klog.Infof("Setting gRPC server timeout to %v", *grpcTimeout)
-	go startRPCServer(resourceManager, *grpcTimeout)
-	startHttpProxy()
+	go startRPCServer(resourceManager, *grpcTimeout, authMode)
+	startHttpProxy(clientManager, kubernetesConfig, authMode)
 	// See also https://gist.github.com/enricofoltran/10b4a980cd07cb02836f70a4ab3e72d7
 	quit := make(chan os.Signal, 1)
 	// notify about interrupts
@@ -79,7 +94,7 @@ func main() {
 
 type RegisterHttpHandlerFromEndpoint func(ctx context.Context, mux *runtime.ServeMux, endpoint string, opts []grpc.DialOption) error
 
-func startRPCServer(resourceManager *manager.ResourceManager, grpcTimeout time.Duration) {
+func startRPCServer(resourceManager *manager.ResourceManager, grpcTimeout time.Duration, authMode auth.Mode) {
 	klog.Infof("Starting gRPC server at port %s", *rpcPortFlag)
 
 	lc := net.ListenConfig{}
@@ -94,13 +109,18 @@ func startRPCServer(resourceManager *manager.ResourceManager, grpcTimeout time.D
 	jobSubmissionServer := server.NewRayJobSubmissionServiceServer(clusterServer, &server.RayJobSubmissionServiceServerOptions{CollectMetrics: *collectMetricsFlag})
 	serveServer := server.NewRayServiceServer(resourceManager, &server.ServiceServerOptions{CollectMetrics: *collectMetricsFlag})
 
+	unaryInterceptors := []grpc.UnaryServerInterceptor{
+		interceptor.TimeoutInterceptor(grpcTimeout),
+		grpc_prometheus.UnaryServerInterceptor,
+	}
+	if authMode == auth.ModePassthrough {
+		unaryInterceptors = append(unaryInterceptors, interceptor.BearerTokenUnaryServerInterceptor())
+	}
+	unaryInterceptors = append(unaryInterceptors, interceptor.APIServerInterceptor)
+
 	s := grpc.NewServer(
 		grpc.StreamInterceptor(grpc_prometheus.StreamServerInterceptor),
-		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
-			interceptor.TimeoutInterceptor(grpcTimeout),
-			grpc_prometheus.UnaryServerInterceptor,
-			interceptor.APIServerInterceptor,
-		)),
+		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(unaryInterceptors...)),
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 	)
 	api.RegisterClusterServiceServer(s, clusterServer)
@@ -123,7 +143,7 @@ func startRPCServer(resourceManager *manager.ResourceManager, grpcTimeout time.D
 	klog.Info("gRPC server started")
 }
 
-func startHttpProxy() {
+func startHttpProxy(clientManager *manager.ClientManager, kubernetesConfig *rest.Config, authMode auth.Mode) {
 	klog.Infof("Starting Http Proxy at port %s", *httpPortFlag)
 
 	ctx := context.Background()
@@ -161,6 +181,7 @@ func startHttpProxy() {
 				http.MethodPut, http.MethodPatch,
 				http.MethodDelete, http.MethodOptions,
 			},
+			AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-Requested-With"},
 		})
 		corsHandler = c.Handler
 	} else {
@@ -170,17 +191,13 @@ func startHttpProxy() {
 
 	var topMux *http.ServeMux
 	if *enableAPIServerV2 {
-		kubernetesConfig, err := config.GetConfig()
-		if err != nil {
-			klog.Fatalf("Failed to load kubeconfig: %v", err)
-		}
-
 		muxConfig := apiserversdk.MuxConfig{
 			KubernetesConfig: kubernetesConfig,
 			Middleware:       corsHandler, // Always set, even if it's a no-op
+			AuthMode:         authMode,
 		}
-		clientManager := manager.NewClientManager()
-		topMux, err = apiserversdk.NewMux(muxConfig, &clientManager)
+		var err error
+		topMux, err = apiserversdk.NewMux(muxConfig, clientManager)
 		if err != nil {
 			klog.Fatalf("Failed to create API server mux: %v", err)
 		}
@@ -188,8 +205,12 @@ func startHttpProxy() {
 		topMux = http.NewServeMux()
 	}
 
+	var v1Handler http.Handler = runtimeMux
+	if authMode == auth.ModePassthrough {
+		v1Handler = auth.RequireBearerTokenMiddleware(v1Handler)
+	}
 	// Always wrap the runtimeMux with the CORS handler (no-op if not enabled)
-	topMux.Handle("/", corsHandler(runtimeMux))
+	topMux.Handle("/", corsHandler(v1Handler))
 
 	topMux.Handle("/metrics", promhttp.Handler())
 	topMux.HandleFunc("/swagger/", serveSwaggerFile)

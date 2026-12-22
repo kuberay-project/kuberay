@@ -7,8 +7,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/ray-project/kuberay/apiserver/pkg/auth"
 	"github.com/ray-project/kuberay/apiserver/pkg/manager"
 	apiserverutil "github.com/ray-project/kuberay/apiserversdk/util"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -67,6 +70,7 @@ var _ = BeforeSuite(func(_ SpecContext) {
 
 	mux, err := NewMux(MuxConfig{
 		KubernetesConfig: cfg,
+		AuthMode:         auth.ModeServiceAccount,
 		Middleware: func(handler http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				lastReq.Store(r.Clone(r.Context()))
@@ -552,3 +556,229 @@ type mockRoundTripper struct {
 func (m *mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return m.fn(req)
 }
+
+var _ = Describe("Caller bearer token passthrough", func() {
+	var (
+		upstream          *httptest.Server
+		proxyServer       *httptest.Server
+		upstreamCalls     atomic.Int32
+		authHeadersMu     sync.Mutex
+		seenAuthHeaders   []string
+		upstreamStatusMap atomic.Value
+	)
+
+	setUpstreamStatus := func(statuses map[string]int) {
+		upstreamStatusMap.Store(statuses)
+	}
+	getSeenAuthHeaders := func() []string {
+		authHeadersMu.Lock()
+		defer authHeadersMu.Unlock()
+		return append([]string(nil), seenAuthHeaders...)
+	}
+	resetSeenAuthHeaders := func() {
+		authHeadersMu.Lock()
+		defer authHeadersMu.Unlock()
+		seenAuthHeaders = nil
+	}
+
+	BeforeEach(func() {
+		upstreamCalls.Store(0)
+		resetSeenAuthHeaders()
+		setUpstreamStatus(map[string]int{})
+
+		upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			authHeadersMu.Lock()
+			seenAuthHeaders = append(seenAuthHeaders, r.Header.Get("Authorization"))
+			authHeadersMu.Unlock()
+
+			statuses, _ := upstreamStatusMap.Load().(map[string]int)
+			if code, ok := statuses[r.URL.Path]; ok && code != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				if code == http.StatusUnauthorized {
+					_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Unauthorized","code":401}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`))
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/namespaces/team-b/services":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"kind":"ServiceList","apiVersion":"v1","items":[{"metadata":{"name":"head-svc","namespace":"team-b","labels":{"app.kubernetes.io/name":"kuberay"}}}]}`))
+			case "/api/v1/namespaces/team-b/configmaps/team-b-ct":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"team-b-ct","namespace":"team-b"},"data":{"name":"team-b-ct","namespace":"team-b","cpu":"2","memory":"4"}}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+		}))
+
+		mux, err := NewMux(MuxConfig{
+			KubernetesConfig: &rest.Config{ //nolint:gosec // test fixture credentials used to verify stripping
+				Host:        upstream.URL,
+				BearerToken: "server-sa-credential",
+				Username:    "server-admin",
+				Password:    "server-pass",
+			},
+			Middleware: func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodOptions {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			},
+		}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		proxyServer = httptest.NewServer(mux)
+	})
+
+	AfterEach(func() {
+		proxyServer.Close()
+		upstream.Close()
+	})
+
+	It("rejects missing, empty, non-Bearer, and duplicate Authorization headers across routes", func() {
+		routes := []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{method: http.MethodGet, path: "/apis/ray.io/v1/namespaces/team-b/rayclusters"},
+			{method: http.MethodPost, path: "/apis/ray.io/v1/namespaces/team-b/rayclusters", body: `{"spec":{"headGroupSpec":{"computeTemplate":"team-b-ct"}}}`},
+			{method: http.MethodGet, path: "/apis/events.k8s.io/v1/namespaces/team-b/events"},
+			{method: http.MethodGet, path: "/api/v1/namespaces/team-b/services/http:head-svc:8265/proxy"},
+		}
+		badHeaders := [][]string{
+			nil,
+			{""},
+			{"12345"},
+			{"Basic dXNlcjpwYXNz"},
+			{"Bearer "},
+			{"Bearer one", "Bearer two"},
+		}
+
+		client := proxyServer.Client()
+		for _, route := range routes {
+			for _, hdrs := range badHeaders {
+				req, err := http.NewRequestWithContext(context.Background(), route.method, proxyServer.URL+route.path, strings.NewReader(route.body))
+				Expect(err).ToNot(HaveOccurred())
+				if route.body != "" {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				for _, h := range hdrs {
+					req.Header.Add("Authorization", h)
+				}
+				resp, err := client.Do(req)
+				Expect(err).ToNot(HaveOccurred())
+				_ = resp.Body.Close()
+				Expect(resp.StatusCode).To(Equal(http.StatusUnauthorized), "route=%s %s headers=%v", route.method, route.path, hdrs)
+				Expect(resp.Header.Get("WWW-Authenticate")).To(Equal("Bearer"))
+			}
+		}
+		Expect(upstreamCalls.Load()).To(Equal(int32(0)))
+	})
+
+	It("forwards caller bearer credential without falling back to server credentials", func() {
+		client := proxyServer.Client()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, proxyServer.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", nil)
+		Expect(err).ToNot(HaveOccurred())
+		req.Header.Set("Authorization", "Bearer caller-cred")
+		resp, err := client.Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		Expect(getSeenAuthHeaders()).To(Equal([]string{"Bearer caller-cred"}))
+
+		// Verify requireKubeRayService and proxy both receive the caller credential.
+		resetSeenAuthHeaders()
+		req, err = http.NewRequestWithContext(context.Background(), http.MethodGet, proxyServer.URL+"/api/v1/namespaces/team-b/services/http:head-svc:8265/proxy/", nil)
+		Expect(err).ToNot(HaveOccurred())
+		req.Header.Set("Authorization", "Bearer caller-proxy-cred")
+		resp, err = client.Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		Expect(getSeenAuthHeaders()).To(Equal([]string{"Bearer caller-proxy-cred", "Bearer caller-proxy-cred"}))
+
+		// Verify compute template middleware and proxy both receive the caller credential.
+		resetSeenAuthHeaders()
+		ctBody := `{"spec":{"headGroupSpec":{"computeTemplate":"team-b-ct","template":{"spec":{"containers":[{"name":"ray-head"}]}}}}}`
+		req, err = http.NewRequestWithContext(context.Background(), http.MethodPost, proxyServer.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", strings.NewReader(ctBody))
+		Expect(err).ToNot(HaveOccurred())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer caller-ct-cred")
+		resp, err = client.Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		Expect(getSeenAuthHeaders()).To(Equal([]string{"Bearer caller-ct-cred", "Bearer caller-ct-cred"}))
+	})
+
+	It("preserves caller credential when Connection header names Authorization", func() {
+		client := proxyServer.Client()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, proxyServer.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", nil)
+		Expect(err).ToNot(HaveOccurred())
+		req.Header.Set("Authorization", "Bearer caller-cred")
+		req.Header.Set("Connection", "Authorization")
+		resp, err := client.Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		Expect(getSeenAuthHeaders()).To(Equal([]string{"Bearer caller-cred"}))
+	})
+
+	It("propagates upstream 401 and 403 responses on service proxy and compute template lookups", func() {
+		client := proxyServer.Client()
+		ctBody := `{"spec":{"headGroupSpec":{"computeTemplate":"team-b-ct"}}}`
+
+		for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			setUpstreamStatus(map[string]int{
+				"/api/v1/namespaces/team-b/services":             code,
+				"/api/v1/namespaces/team-b/configmaps/team-b-ct": code,
+			})
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, proxyServer.URL+"/api/v1/namespaces/team-b/services/http:head-svc:8265/proxy/", nil)
+			Expect(err).ToNot(HaveOccurred())
+			req.Header.Set("Authorization", "Bearer caller-cred")
+			resp, err := client.Do(req)
+			Expect(err).ToNot(HaveOccurred())
+			_ = resp.Body.Close()
+			Expect(resp.StatusCode).To(Equal(code))
+
+			req, err = http.NewRequestWithContext(context.Background(), http.MethodPost, proxyServer.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", strings.NewReader(ctBody))
+			Expect(err).ToNot(HaveOccurred())
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer caller-cred")
+			resp, err = client.Do(req)
+			Expect(err).ToNot(HaveOccurred())
+			_ = resp.Body.Close()
+			Expect(resp.StatusCode).To(Equal(code))
+		}
+	})
+
+	It("runs outer middleware before bearer authentication", func() {
+		client := proxyServer.Client()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodOptions, proxyServer.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", nil)
+		Expect(err).ToNot(HaveOccurred())
+		resp, err := client.Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusNoContent))
+		Expect(upstreamCalls.Load()).To(Equal(int32(0)))
+	})
+
+	It("returns an error for invalid AuthMode", func() {
+		_, err := NewMux(MuxConfig{
+			KubernetesConfig: &rest.Config{Host: upstream.URL},
+			AuthMode:         auth.Mode("invalid"),
+		}, nil)
+		Expect(err).To(HaveOccurred())
+	})
+})

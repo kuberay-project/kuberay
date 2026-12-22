@@ -1,6 +1,7 @@
 package util
 
 import (
+	stderrors "errors"
 	"fmt"
 
 	"github.com/pkg/errors"
@@ -9,6 +10,8 @@ import (
 	k8errors "k8s.io/apimachinery/pkg/api/errors"
 	k8metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	klog "k8s.io/klog/v2"
+
+	"github.com/ray-project/kuberay/apiserver/pkg/auth"
 )
 
 type UserError struct {
@@ -135,6 +138,10 @@ func (e *UserError) Cause() error {
 	return e.internalError
 }
 
+func (e *UserError) Unwrap() error {
+	return e.internalError
+}
+
 func (e *UserError) String() string {
 	return fmt.Sprintf("%v (code: %v): %+v", e.externalMessage, e.externalStatusCode,
 		e.internalError)
@@ -179,6 +186,12 @@ func Wrapf(err error, format string, args ...any) error {
 	if errors.As(err, &userError) {
 		return userError.wrapf(format, args...)
 	}
+	if k8errors.IsUnauthorized(err) || stderrors.Is(err, auth.ErrMissingBearerAuth) {
+		return NewUnauthenticatedError(err, "Unauthorized")
+	}
+	if k8errors.IsForbidden(err) {
+		return NewPermissionDeniedError(err, "Forbidden")
+	}
 
 	return errors.Wrapf(err, format, args...)
 }
@@ -192,8 +205,33 @@ func Wrap(err error, message string) error {
 	if errors.As(err, &userErr) {
 		return userErr.wrap(message)
 	}
+	if k8errors.IsUnauthorized(err) || stderrors.Is(err, auth.ErrMissingBearerAuth) {
+		return NewUnauthenticatedError(err, "Unauthorized")
+	}
+	if k8errors.IsForbidden(err) {
+		return NewPermissionDeniedError(err, "Forbidden")
+	}
 
 	return errors.Wrapf(err, "%s", message)
+}
+
+// WrapKubernetesError preserves authentication and authorization error codes
+// from Kubernetes API calls and maps other errors to codes.Internal.
+func WrapKubernetesError(err error, internalMessageFormat string, a ...any) *UserError {
+	var userErr *UserError
+	if stderrors.As(err, &userErr) {
+		switch userErr.externalStatusCode {
+		case codes.Unauthenticated, codes.PermissionDenied:
+			return userErr.wrapf(internalMessageFormat, a...)
+		}
+	}
+	if k8errors.IsUnauthorized(err) || stderrors.Is(err, auth.ErrMissingBearerAuth) {
+		return NewUnauthenticatedError(err, "Unauthorized")
+	}
+	if k8errors.IsForbidden(err) {
+		return NewPermissionDeniedError(err, "Forbidden")
+	}
+	return NewInternalServerError(err, internalMessageFormat, a...)
 }
 
 func LogError(err error) {

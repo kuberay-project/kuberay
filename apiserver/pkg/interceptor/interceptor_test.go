@@ -13,8 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	klog "k8s.io/klog/v2"
+
+	"github.com/ray-project/kuberay/apiserver/pkg/auth"
 )
 
 // mockHandler simulates a gRPC handler for testing
@@ -270,6 +273,55 @@ func TestTimeoutInterceptor(t *testing.T) {
 				require.Error(t, err)
 				require.Equal(t, tt.expectedError, err, "A matching error is expected")
 			}
+		})
+	}
+}
+
+func TestBearerTokenUnaryServerInterceptor(t *testing.T) {
+	interceptor := BearerTokenUnaryServerInterceptor()
+	info := &grpc.UnaryServerInfo{FullMethod: "TestAuthMethod"}
+
+	tests := []struct {
+		name      string
+		md        metadata.MD
+		hasMD     bool
+		wantCode  codes.Code
+		wantToken string
+	}{
+		{name: "missing metadata", hasMD: false, wantCode: codes.Unauthenticated},
+		{name: "missing authorization key", hasMD: true, md: metadata.Pairs("other", "val"), wantCode: codes.Unauthenticated},
+		{name: "invalid scheme", hasMD: true, md: metadata.Pairs("authorization", "Basic abc"), wantCode: codes.Unauthenticated},
+		{name: "duplicate authorization headers", hasMD: true, md: metadata.Pairs("authorization", "Bearer one", "authorization", "Bearer two"), wantCode: codes.Unauthenticated},
+		{name: "valid bearer value", hasMD: true, md: metadata.Pairs("authorization", "Bearer caller-cred"), wantCode: codes.OK, wantToken: "caller-cred"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.hasMD {
+				ctx = metadata.NewIncomingContext(ctx, tc.md)
+			}
+
+			var gotToken string
+			var called bool
+			resp, err := interceptor(ctx, "req", info, func(handlerCtx context.Context, _ any) (any, error) {
+				called = true
+				gotToken, _ = auth.BearerTokenFromContext(handlerCtx)
+				return "ok", nil
+			})
+
+			if tc.wantCode != codes.OK {
+				require.Error(t, err)
+				assert.Equal(t, tc.wantCode, status.Code(err))
+				assert.False(t, called)
+				assert.Nil(t, resp)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.True(t, called)
+			assert.Equal(t, "ok", resp)
+			assert.Equal(t, tc.wantToken, gotToken)
 		})
 	}
 }
