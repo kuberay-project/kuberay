@@ -1,6 +1,7 @@
 package historyserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,11 +11,14 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/textproto"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/emicklei/go-restful/v3"
@@ -392,11 +396,7 @@ func routerRayClusterSet(s *ServerHandler) {
 			}
 		}
 
-		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAME_KEY, Value: resolvedName})
-		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAMESPACE_KEY, Value: namespace})
-		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_SESSION_NAME_KEY, Value: resolvedSession})
-		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_KIND_KEY, Value: resolvedClusterInfo.OwnerKind})
-		http.SetCookie(r2, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_NAME_KEY, Value: resolvedClusterInfo.OwnerName})
+		setClusterContextCookies(r2, resolvedName, namespace, resolvedSession, resolvedClusterInfo.OwnerKind, resolvedClusterInfo.OwnerName)
 
 		if accept, _, _ := mime.ParseMediaType(r1.Request.Header.Get("Accept")); accept == restful.MIME_JSON {
 			if err := r2.WriteJson(map[string]string{
@@ -460,16 +460,468 @@ func (s *ServerHandler) RegisterRouter() {
 	routerLogical(s)
 }
 
+const (
+	proxyResponseCSP          = "default-src 'none'; frame-ancestors 'none'; sandbox"
+	maxGrafanaHealthBodyBytes = 1 << 20 // 1 MiB
+)
+
+var (
+	allowedProxyRequestHeaders = map[string]struct{}{
+		"Accept":            {},
+		"Accept-Language":   {},
+		"Cache-Control":     {},
+		"Content-Type":      {},
+		"If-Modified-Since": {},
+		"If-None-Match":     {},
+		"If-Range":          {},
+		"Pragma":            {},
+		"Range":             {},
+		"Sec-Fetch-Dest":    {},
+		"Sec-Fetch-Mode":    {},
+		"Sec-Fetch-Site":    {},
+		"Sec-Fetch-User":    {},
+		"User-Agent":        {},
+	}
+
+	allowedProxyResponseHeaders = map[string]struct{}{
+		"Cache-Control": {},
+		"Etag":          {},
+		"Last-Modified": {},
+		"Vary":          {},
+	}
+
+	allowedProxyResponseMediaTypes = map[string]struct{}{
+		"application/json":         {},
+		"text/plain":               {},
+		"text/event-stream":        {},
+		"application/octet-stream": {},
+	}
+
+	historyServerRoutePrefixes = []string{
+		"/api",
+		"/enter_cluster",
+		"/select_cluster",
+		"/nodes",
+		"/events",
+		"/logical",
+		"/clusters",
+		"/timezone",
+		"/readz",
+		"/livez",
+	}
+)
+
+func setClusterContextCookies(w http.ResponseWriter, clusterName, namespace, sessionName, ownerKind, ownerName string) {
+	cookies := []struct {
+		name  string
+		value string
+	}{
+		{COOKIE_CLUSTER_NAME_KEY, clusterName},
+		{COOKIE_CLUSTER_NAMESPACE_KEY, namespace},
+		{COOKIE_SESSION_NAME_KEY, sessionName},
+		{COOKIE_OWNER_KIND_KEY, ownerKind},
+		{COOKIE_OWNER_NAME_KEY, ownerName},
+	}
+	for _, c := range cookies {
+		http.SetCookie(w, &http.Cookie{
+			MaxAge:   600,
+			Path:     "/",
+			Name:     c.name,
+			Value:    c.value,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+}
+
+func connectionHeaderTokens(h http.Header) map[string]struct{} {
+	var tokens map[string]struct{}
+	for _, value := range h.Values("Connection") {
+		for token := range strings.SplitSeq(value, ",") {
+			token = strings.TrimSpace(token)
+			if token == "" {
+				continue
+			}
+			if tokens == nil {
+				tokens = make(map[string]struct{})
+			}
+			tokens[textproto.CanonicalMIMEHeaderKey(token)] = struct{}{}
+		}
+	}
+	return tokens
+}
+
+func setProxySecurityHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", proxyResponseCSP)
+}
+
+func writeProxyError(resp *restful.Response, statusCode int, msg string) {
+	setProxySecurityHeaders(resp.Header())
+	resp.WriteErrorString(statusCode, msg)
+}
+
+func copyAllowlistedHeaders(dst, src http.Header, allowlist, connTokens map[string]struct{}) {
+	for key, values := range src {
+		canonical := textproto.CanonicalMIMEHeaderKey(key)
+		if _, strip := connTokens[canonical]; strip {
+			continue
+		}
+		if _, allowed := allowlist[canonical]; !allowed {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(canonical, value)
+		}
+	}
+}
+
+func validateProxyResponseContentType(statusCode int, header http.Header) (string, string, error) {
+	values := header.Values("Content-Type")
+	if len(values) > 1 {
+		return "", "", errors.New("duplicate Content-Type header")
+	}
+	if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
+		if statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
+			return "", "", nil
+		}
+		return "", "", errors.New("missing Content-Type header")
+	}
+	parsed, params, err := mime.ParseMediaType(values[0])
+	if err != nil {
+		return "", "", fmt.Errorf("invalid Content-Type header: %w", err)
+	}
+	parsed = strings.ToLower(parsed)
+	if _, ok := allowedProxyResponseMediaTypes[parsed]; !ok {
+		return "", "", fmt.Errorf("disallowed media type %q", parsed)
+	}
+	if charset, ok := params["charset"]; ok && strings.EqualFold(strings.TrimSpace(charset), "utf-8") {
+		return parsed, parsed + "; charset=utf-8", nil
+	}
+	return parsed, parsed, nil
+}
+
+func sanitizeProxyContentDisposition(values []string) (string, bool) {
+	if len(values) != 1 {
+		return "", false
+	}
+	disposition, params, err := mime.ParseMediaType(values[0])
+	if err != nil || !strings.EqualFold(disposition, "attachment") {
+		return "", false
+	}
+	filename := params["filename"]
+	if filename != "" && !strings.ContainsAny(filename, "\r\n\x00/\\") {
+		if formatted := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); formatted != "" {
+			return formatted, true
+		}
+	}
+	return "attachment", true
+}
+
+func isGrafanaHealthPath(urlPath string) bool {
+	cleaned := strings.TrimRight(path.Clean("/"+urlPath), "/")
+	return cleaned == "/api/grafana_health"
+}
+
+func hasDotDotPathSegment(rawPath, decodedPath string) bool {
+	for seg := range strings.SplitSeq(decodedPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	for seg := range strings.SplitSeq(rawPath, "/") {
+		if seg == ".." {
+			return true
+		}
+		if unescaped, err := url.PathUnescape(seg); err == nil && unescaped == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHistoryServerRoutePrefix(urlPath string) bool {
+	if urlPath == "" || urlPath == "/" {
+		return false
+	}
+	cleaned := path.Clean("/" + urlPath)
+	for _, prefix := range historyServerRoutePrefixes {
+		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseHostCandidate(raw string) (string, string, bool, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false, false
+	}
+	u, err := url.Parse("http://" + trimmed)
+	if err != nil || u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", false, false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", false, false
+	}
+	port := u.Port()
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", "", false, false
+		}
+		return host, port, true, true
+	}
+	return host, "", false, true
+}
+
+func parseURLHostCandidate(raw string) (string, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return host, port, true
+}
+
+func isSameOriginHost(target *url.URL, req *http.Request) bool {
+	if req == nil || target == nil {
+		return false
+	}
+	targetHost := strings.ToLower(target.Hostname())
+	targetPort := target.Port()
+	if targetPort == "" {
+		if strings.EqualFold(target.Scheme, "https") {
+			targetPort = "443"
+		} else {
+			targetPort = "80"
+		}
+	}
+	matches := func(candHost, candPort string, hasPort bool) bool {
+		if candHost != targetHost {
+			return false
+		}
+		if hasPort {
+			return candPort == targetPort
+		}
+		return targetPort == "80" || targetPort == "443"
+	}
+
+	if host, port, hasPort, ok := parseHostCandidate(req.Host); ok && matches(host, port, hasPort) {
+		return true
+	}
+	for _, value := range req.Header.Values("X-Forwarded-Host") {
+		for token := range strings.SplitSeq(value, ",") {
+			if host, port, hasPort, ok := parseHostCandidate(token); ok && matches(host, port, hasPort) {
+				return true
+			}
+		}
+	}
+	for _, value := range req.Header.Values("Origin") {
+		if host, port, ok := parseURLHostCandidate(value); ok && matches(host, port, true) {
+			return true
+		}
+	}
+	for _, value := range req.Header.Values("Referer") {
+		if host, port, ok := parseURLHostCandidate(value); ok && matches(host, port, true) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateGrafanaHost(raw string, req *http.Request) error {
+	if raw == "DISABLED" {
+		return nil
+	}
+	if raw == "" {
+		return errors.New("grafanaHost must not be empty")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) || r == '\\' {
+			return errors.New("grafanaHost contains disallowed characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid grafanaHost URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported grafanaHost scheme %q", u.Scheme)
+	}
+	if u.Opaque != "" || u.User != nil || u.Hostname() == "" {
+		return errors.New("grafanaHost must be an absolute HTTP(S) URL without userinfo")
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid grafanaHost port %q", portStr)
+		}
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return errors.New("grafanaHost must not include a query or fragment")
+	}
+	if hasDotDotPathSegment(u.EscapedPath(), u.Path) {
+		return errors.New("grafanaHost must not contain dot-dot path segments")
+	}
+	if hasHistoryServerRoutePrefix(u.Path) {
+		return errors.New("grafanaHost path overlaps with History Server routes")
+	}
+	if isSameOriginHost(u, req) {
+		return errors.New("grafanaHost must not match the History Server origin")
+	}
+	return nil
+}
+
+func isSafeGrafanaUID(s string) bool {
+	if len(s) == 0 || len(s) > 128 || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSafeGrafanaOrgID(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSafeGrafanaSessionName(s string) bool {
+	if len(s) > 256 {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return false
+		}
+		if r == '?' || r == '#' || r == '&' || r == '/' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeGrafanaHealthBody(body []byte, req *http.Request) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, fmt.Errorf("invalid JSON payload: %w", err)
+	}
+	if payload == nil {
+		return nil, errors.New("payload must be a JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("payload contains trailing data")
+	}
+
+	if rawData, exists := payload["data"]; exists && rawData != nil {
+		dataMap, ok := rawData.(map[string]any)
+		if !ok {
+			return nil, errors.New("data field must be a JSON object")
+		}
+		if rawHost, ok := dataMap["grafanaHost"]; ok && rawHost != nil {
+			hostStr, ok := rawHost.(string)
+			if !ok {
+				return nil, errors.New("grafanaHost must be a string")
+			}
+			if err := validateGrafanaHost(hostStr, req); err != nil {
+				return nil, err
+			}
+		}
+		if rawUIDs, ok := dataMap["dashboardUids"]; ok && rawUIDs != nil {
+			uidMap, ok := rawUIDs.(map[string]any)
+			if !ok {
+				return nil, errors.New("dashboardUids must be a JSON object")
+			}
+			for _, v := range uidMap {
+				if v == nil {
+					continue
+				}
+				uidStr, ok := v.(string)
+				if !ok || !isSafeGrafanaUID(uidStr) {
+					return nil, errors.New("invalid dashboardUids entry")
+				}
+			}
+		}
+		if rawOrg, ok := dataMap["grafanaOrgId"]; ok && rawOrg != nil {
+			var orgStr string
+			switch v := rawOrg.(type) {
+			case string:
+				orgStr = v
+			case json.Number:
+				orgStr = v.String()
+			default:
+				return nil, errors.New("grafanaOrgId must be a string or number")
+			}
+			if !isSafeGrafanaOrgID(orgStr) {
+				return nil, errors.New("invalid grafanaOrgId value")
+			}
+		}
+		if rawSession, ok := dataMap["sessionName"]; ok && rawSession != nil {
+			sessStr, ok := rawSession.(string)
+			if !ok || !isSafeGrafanaSessionName(sessStr) {
+				return nil, errors.New("invalid sessionName value")
+			}
+		}
+	}
+
+	return json.Marshal(payload)
+}
+
 func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Response) {
 	if !s.enableLiveClusters {
-		resp.WriteErrorString(http.StatusForbidden, "live cluster access is disabled on this History Server")
+		writeProxyError(resp, http.StatusForbidden, "live cluster access is disabled on this History Server")
+		return
+	}
+
+	if s.httpClient == nil {
+		logrus.Errorf("Cannot proxy %s: HTTP client is not initialized", req.Request.URL.String())
+		writeProxyError(resp, http.StatusInternalServerError, "proxy HTTP client is not initialized")
 		return
 	}
 
 	svcInfo, ok := req.Attribute(ATTRIBUTE_SERVICE_NAME).(ServiceInfo)
 	if !ok {
 		logrus.Errorf("Cannot proxy %s: head service info missing from the request context", req.Request.URL.String())
-		resp.WriteErrorString(http.StatusInternalServerError, "head service info missing from the request context")
+		writeProxyError(resp, http.StatusInternalServerError, "head service info missing from the request context")
 		return
 	}
 
@@ -491,37 +943,18 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 	}
 
 	// Create a new request to the target URL.
-	proxyReq, err := http.NewRequestWithContext(req.Request.Context(), req.Request.Method, targetURL, req.Request.Body)
+	proxyReq, err := http.NewRequestWithContext(req.Request.Context(), req.Request.Method, targetURL, req.Request.Body) //nolint:gosec // G704: targetURL is constructed from server-resolved head Service metadata.
 	if err != nil {
 		logrus.Errorf("Failed to create proxy request: %v", err)
+		setProxySecurityHeaders(resp.Header())
 		resp.WriteError(http.StatusInternalServerError, err)
 		return
 	}
 
-	// Copy headers from original request to proxy request.
-	for key, values := range req.Request.Header {
-		if strings.EqualFold(key, "host") {
-			continue
-		}
-		// In auth-token mode, drop the client-supplied x-ray-authorization so it cannot bypass
-		// the server-managed token injected below.
-		if s.useAuthTokenMode && strings.EqualFold(key, utils.RayAuthHeader) {
-			continue
-		}
-		// Authorization has to be dropped in two cases. In auth-token mode, Ray only falls back to
-		// x-ray-authorization when Authorization is absent, so a forwarded value would win over the
-		// injected token. On the Kubernetes proxy path the header is addressed to the API server
-		// instead of Ray, and client-go's transport skips injecting the service account token when
-		// Authorization is already set, so forwarding it would make the proxied request fail
-		// authentication.
-		if (s.useAuthTokenMode || s.useKubernetesProxy) && strings.EqualFold(key, "authorization") {
-			continue
-		}
-		for _, value := range values {
-			// Use Add() to preserve multiple values for the same header key.
-			proxyReq.Header.Add(key, value)
-		}
-	}
+	// Copy only allowlisted request headers so viewer credentials, cookies, and
+	// hop-by-hop headers are never forwarded to the cluster head.
+	reqConnTokens := connectionHeaderTokens(req.Request.Header)
+	copyAllowlistedHeaders(proxyReq.Header, req.Request.Header, allowedProxyRequestHeaders, reqConnTokens)
 
 	// Add auth token header if auth token mode is enabled
 	if s.useAuthTokenMode {
@@ -536,23 +969,74 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 	}
 
 	// Send the proxy request to the target URL.
-	remoteResp, err := s.httpClient.Do(proxyReq)
+	remoteResp, err := s.httpClient.Do(proxyReq) //nolint:gosec // G704: targetURL is constructed from server-resolved head Service metadata.
 	if err != nil {
 		logrus.Errorf("Failed to proxy request to %s: %v", targetURL, err)
+		setProxySecurityHeaders(resp.Header())
 		resp.WriteError(http.StatusBadGateway, err)
 		return
 	}
 	defer remoteResp.Body.Close()
 
-	// Copy headers from remote response.
-	for key, values := range remoteResp.Header {
-		for _, value := range values {
-			resp.Header().Add(key, value)
+	mediaType, normalizedCT, err := validateProxyResponseContentType(remoteResp.StatusCode, remoteResp.Header)
+	if err != nil {
+		logrus.Warnf("Rejected upstream response from %s: %v", targetURL, err)
+		writeProxyError(resp, http.StatusBadGateway, "upstream returned an unsupported content type")
+		return
+	}
+
+	respConnTokens := connectionHeaderTokens(remoteResp.Header)
+
+	if isGrafanaHealthPath(req.Request.URL.Path) &&
+		remoteResp.StatusCode >= http.StatusOK &&
+		remoteResp.StatusCode < http.StatusMultipleChoices &&
+		remoteResp.StatusCode != http.StatusNoContent {
+		if mediaType != "application/json" {
+			logrus.Warnf("Rejected grafana health response from %s: media type %q is not application/json", targetURL, mediaType)
+			writeProxyError(resp, http.StatusBadGateway, "upstream returned an unsupported content type")
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(remoteResp.Body, maxGrafanaHealthBodyBytes+1))
+		if err != nil || len(body) > maxGrafanaHealthBodyBytes {
+			logrus.Warnf("Rejected grafana health response from %s: body read failed or exceeded %d bytes", targetURL, maxGrafanaHealthBodyBytes)
+			writeProxyError(resp, http.StatusBadGateway, "upstream grafana health response is invalid")
+			return
+		}
+		sanitizedBody, err := sanitizeGrafanaHealthBody(body, req.Request)
+		if err != nil {
+			logrus.Warnf("Rejected grafana health response from %s: %v", targetURL, err)
+			writeProxyError(resp, http.StatusBadGateway, "upstream grafana health response is invalid")
+			return
+		}
+
+		copyAllowlistedHeaders(resp.Header(), remoteResp.Header, allowedProxyResponseHeaders, respConnTokens)
+		resp.Header().Set("Content-Type", normalizedCT)
+		setProxySecurityHeaders(resp.Header())
+		resp.WriteHeader(remoteResp.StatusCode)
+		if _, err = resp.Write(sanitizedBody); err != nil {
+			logrus.Errorf("Failed to write grafana health response body: %v", err)
+		}
+		return
+	}
+
+	// Copy only allowlisted response headers and apply isolation headers.
+	copyAllowlistedHeaders(resp.Header(), remoteResp.Header, allowedProxyResponseHeaders, respConnTokens)
+	if _, stripCD := respConnTokens["Content-Disposition"]; !stripCD {
+		if cd, ok := sanitizeProxyContentDisposition(remoteResp.Header.Values("Content-Disposition")); ok {
+			resp.Header().Set("Content-Disposition", cd)
 		}
 	}
+	if normalizedCT != "" {
+		resp.Header().Set("Content-Type", normalizedCT)
+	}
+	setProxySecurityHeaders(resp.Header())
 
 	// Set status code.
 	resp.WriteHeader(remoteResp.StatusCode)
+
+	if remoteResp.StatusCode == http.StatusNoContent || remoteResp.StatusCode == http.StatusNotModified {
+		return
+	}
 
 	// Copy response body.
 	_, err = io.Copy(resp, remoteResp.Body)
@@ -2133,11 +2617,7 @@ func (s *ServerHandler) CookieHandle(req *restful.Request, resp *restful.Respons
 		return
 	}
 
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAME_KEY, Value: clusterName.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_CLUSTER_NAMESPACE_KEY, Value: clusterNamespace.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_SESSION_NAME_KEY, Value: sessionName.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_KIND_KEY, Value: ownerKind.Value})
-	http.SetCookie(resp, &http.Cookie{MaxAge: 600, Path: "/", Name: COOKIE_OWNER_NAME_KEY, Value: ownerName.Value})
+	setClusterContextCookies(resp, clusterName.Value, clusterNamespace.Value, sessionName.Value, ownerKind.Value, ownerName.Value)
 
 	if sessionName.Value == "live" {
 		// Always query K8s to get the service name to prevent SSRF attacks.
