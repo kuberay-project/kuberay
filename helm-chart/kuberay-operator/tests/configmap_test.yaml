@@ -505,3 +505,51 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: "- topology.kubernetes.io/zone"
+
+  - it: Should not include ingress creation fields in Configuration by default
+    set:
+      configuration:
+        enabled: true
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "enableIngressCreation:"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedIngressAnnotations:"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedIngressClasses:"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedIngressHostPattern:"
+
+  - it: Should include ingress creation fields in Configuration when configured
+    set:
+      configuration:
+        enabled: true
+      enableIngressCreation: true
+      allowedIngressAnnotations:
+        - nginx.ingress.kubernetes.io/ssl-redirect
+      allowedIngressClasses:
+        - nginx
+      allowedIngressHostPattern: "*.{namespace}.example.com"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "enableIngressCreation: true"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedIngressAnnotations:"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- nginx.ingress.kubernetes.io/ssl-redirect"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "allowedIngressClasses:"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- nginx"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'allowedIngressHostPattern: "\*\.\{namespace\}\.example\.com"'

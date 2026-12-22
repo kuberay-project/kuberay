@@ -75,13 +75,14 @@ var instanceWithIngressEnabledWithoutIngressClass = &rayv1.RayCluster{
 
 // only throw warning message and rely on Kubernetes to assign default ingress class
 func TestBuildIngressForHeadServiceWithoutIngressClass(t *testing.T) {
-	ingress, err := BuildIngressForHeadService(context.Background(), *instanceWithIngressEnabledWithoutIngressClass)
+	ingress, err := BuildIngressForHeadService(context.Background(), *instanceWithIngressEnabledWithoutIngressClass, nil)
 	assert.NotNil(t, ingress)
 	require.NoError(t, err)
+	assert.Nil(t, ingress.Annotations)
 }
 
 func TestBuildIngressForHeadService(t *testing.T) {
-	ingress, err := BuildIngressForHeadService(context.Background(), *instanceWithIngressEnabled)
+	ingress, err := BuildIngressForHeadService(context.Background(), *instanceWithIngressEnabled, nil)
 	require.NoError(t, err)
 
 	// check ingress.class annotation
@@ -132,7 +133,7 @@ func TestBuildIngressForHeadServiceWithIngressFields(t *testing.T) {
 		},
 	}
 
-	ingress, err := BuildIngressForHeadService(context.Background(), *cluster)
+	ingress, err := BuildIngressForHeadService(context.Background(), *cluster, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, "nginx", *ingress.Spec.IngressClassName)
@@ -142,4 +143,43 @@ func TestBuildIngressForHeadServiceWithIngressFields(t *testing.T) {
 	require.Len(t, ingress.Spec.TLS, 1)
 	assert.Equal(t, []string{host}, ingress.Spec.TLS[0].Hosts)
 	assert.Equal(t, "ray-tls", ingress.Spec.TLS[0].SecretName)
+}
+
+func TestBuildIngressForHeadServiceAnnotationFiltering(t *testing.T) {
+	cluster := instanceWithIngressEnabled.DeepCopy()
+	cluster.Annotations = map[string]string{
+		IngressClassAnnotationKey:                          "nginx",
+		"nginx.ingress.kubernetes.io/ssl-redirect":         "true",
+		"example.com/extra":                                "value",
+		"kubectl.kubernetes.io/last-applied-configuration": "{}",
+	}
+
+	t.Run("empty allow-list copies no annotations and keeps nil map", func(t *testing.T) {
+		ingress, err := BuildIngressForHeadService(t.Context(), *cluster, nil)
+		require.NoError(t, err)
+		assert.Nil(t, ingress.Annotations)
+		require.NotNil(t, ingress.Spec.IngressClassName)
+		assert.Equal(t, "nginx", *ingress.Spec.IngressClassName)
+	})
+
+	t.Run("exact allow-list copies only matching keys and excludes ingress.class", func(t *testing.T) {
+		allowed := []string{IngressClassAnnotationKey, "nginx.ingress.kubernetes.io/ssl-redirect"}
+		ingress, err := BuildIngressForHeadService(t.Context(), *cluster, allowed)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"nginx.ingress.kubernetes.io/ssl-redirect": "true",
+		}, ingress.Annotations)
+		require.NotNil(t, ingress.Spec.IngressClassName)
+		assert.Equal(t, "nginx", *ingress.Spec.IngressClassName)
+	})
+
+	t.Run("wildcard copies all annotations except ingress.class", func(t *testing.T) {
+		ingress, err := BuildIngressForHeadService(t.Context(), *cluster, []string{"*"})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"nginx.ingress.kubernetes.io/ssl-redirect":         "true",
+			"example.com/extra":                                "value",
+			"kubectl.kubernetes.io/last-applied-configuration": "{}",
+		}, ingress.Annotations)
+	})
 }

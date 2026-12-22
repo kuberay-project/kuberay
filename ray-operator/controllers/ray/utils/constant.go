@@ -72,6 +72,9 @@ const (
 	// RayNodeLabelsAnnotationKey holds the node labels delivered to a worker pod, as a JSON object keyed by Ray label key
 	RayNodeLabelsAnnotationKey = "ray.io/node-labels"
 
+	// IngressClassAnnotationKey specifies the IngressClass name for a RayCluster head Ingress.
+	IngressClassAnnotationKey = "kubernetes.io/ingress.class"
+
 	// RayServiceInitializingTimeoutAnnotation specifies the timeout for RayService initialization.
 	// Accepts Go duration format (e.g., "30m", "1h") or integer seconds.
 	//

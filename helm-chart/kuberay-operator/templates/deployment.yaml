@@ -167,6 +167,18 @@ spec:
             {{- if .Values.collectorImage -}}
             {{- $argList = append $argList (printf "--collector-image=%s" .Values.collectorImage) -}}
             {{- end -}}
+            {{- if .Values.enableIngressCreation -}}
+            {{- $argList = append $argList "--enable-ingress-creation=true" -}}
+            {{- end -}}
+            {{- if .Values.allowedIngressAnnotations -}}
+            {{- $argList = append $argList (printf "--allowed-ingress-annotations=%s" (join "," .Values.allowedIngressAnnotations)) -}}
+            {{- end -}}
+            {{- if .Values.allowedIngressClasses -}}
+            {{- $argList = append $argList (printf "--allowed-ingress-classes=%s" (join "," .Values.allowedIngressClasses)) -}}
+            {{- end -}}
+            {{- if .Values.allowedIngressHostPattern -}}
+            {{- $argList = append $argList (printf "--allowed-ingress-host-pattern=%s" .Values.allowedIngressHostPattern) -}}
+            {{- end -}}
             {{- end -}}
             {{- $argList = append $argList (include "kuberay.featureGates" . | trim) -}}
             {{- (printf "\n") -}}
