@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 
@@ -42,7 +43,11 @@ func (s *RayJobServer) CreateRayJob(ctx context.Context, request *api.CreateRayJ
 		return nil, util.Wrap(err, "Create Job failed.")
 	}
 
-	return model.FromCrdToAPIJob(job), nil
+	apiJob := model.FromCrdToAPIJob(job)
+	if apiJob == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert job %s/%s", job.Namespace, job.Name), "Failed to convert job (%s/%s)", job.Namespace, job.Name)
+	}
+	return apiJob, nil
 }
 
 // Finds a specific Job by job name.
@@ -60,7 +65,11 @@ func (s *RayJobServer) GetRayJob(ctx context.Context, request *api.GetRayJobRequ
 		return nil, util.Wrap(err, "Get cluster failed.")
 	}
 
-	return model.FromCrdToAPIJob(job), nil
+	apiJob := model.FromCrdToAPIJob(job)
+	if apiJob == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert job %s/%s", job.Namespace, job.Name), "Failed to convert job (%s/%s)", job.Namespace, job.Name)
+	}
+	return apiJob, nil
 }
 
 // Finds all Jobs in a given namespace.
@@ -112,8 +121,16 @@ func (s *RayJobServer) DeleteRayJob(ctx context.Context, request *api.DeleteRayJ
 }
 
 func ValidateCreateJobRequest(request *api.CreateRayJobRequest) error {
+	if request == nil {
+		return util.NewInvalidInputError("A non-nil request is expected.")
+	}
+
 	if request.Namespace == "" {
 		return util.NewInvalidInputError("Namespace is empty. Please specify a valid value.")
+	}
+
+	if request.Job == nil {
+		return util.NewInvalidInputError("Job is empty, please input a valid payload.")
 	}
 
 	if request.Namespace != request.Job.Namespace {

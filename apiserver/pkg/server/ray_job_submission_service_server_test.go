@@ -219,3 +219,16 @@ func TestConvertNodeInfo(t *testing.T) {
 
 	assert.Equal(t, expected, result)
 }
+
+func TestSubmitRayJobNilValidation(t *testing.T) {
+	svc := NewRayJobSubmissionServiceServer(&ClusterServer{}, &RayJobSubmissionServiceServerOptions{})
+
+	_, err := svc.SubmitRayJob(context.Background(), nil)
+	require.EqualError(t, err, util.NewInvalidInputError("Job submission is empty. Please specify a valid value.").Error())
+
+	_, err = svc.SubmitRayJob(context.Background(), &api.SubmitRayJobRequest{
+		Namespace:   "default",
+		Clustername: "cluster-a",
+	})
+	require.EqualError(t, err, util.NewInvalidInputError("Job submission is empty. Please specify a valid value.").Error())
+}

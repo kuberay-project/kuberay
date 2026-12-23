@@ -273,3 +273,199 @@ func TestTimeoutInterceptor(t *testing.T) {
 		})
 	}
 }
+
+func captureKlogStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	originalStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	defer func() {
+		os.Stderr = originalStderr
+	}()
+
+	fn()
+	klog.Flush()
+	require.NoError(t, w.Close())
+	var buf bytes.Buffer
+	_, err = io.Copy(&buf, r)
+	require.NoError(t, err)
+	return buf.String()
+}
+
+func TestRecoveryUnaryServerInterceptor(t *testing.T) {
+	tests := []struct {
+		handler       grpc.UnaryHandler
+		info          *grpc.UnaryServerInfo
+		expectedResp  any
+		name          string
+		expectedLog   string
+		expectedCode  codes.Code
+		expectError   bool
+		expectErrText string
+	}{
+		{
+			name: "normal response",
+			info: &grpc.UnaryServerInfo{FullMethod: "/test.Service/OK"},
+			handler: func(_ context.Context, _ any) (any, error) {
+				return "ok", nil
+			},
+			expectedResp: "ok",
+		},
+		{
+			name: "normal error",
+			info: &grpc.UnaryServerInfo{FullMethod: "/test.Service/Err"},
+			handler: func(_ context.Context, _ any) (any, error) {
+				return nil, status.Error(codes.InvalidArgument, "bad input")
+			},
+			expectError:   true,
+			expectedCode:  codes.InvalidArgument,
+			expectErrText: "bad input",
+		},
+		{
+			name: "string panic",
+			info: &grpc.UnaryServerInfo{FullMethod: "/test.Service/PanicString"},
+			handler: func(_ context.Context, _ any) (any, error) {
+				panic("unexpected state")
+			},
+			expectError:   true,
+			expectedCode:  codes.Internal,
+			expectErrText: "internal server error",
+			expectedLog:   "panic recovered in /test.Service/PanicString: unexpected state",
+		},
+		{
+			name: "error panic",
+			info: &grpc.UnaryServerInfo{FullMethod: "/test.Service/PanicError"},
+			handler: func(_ context.Context, _ any) (any, error) {
+				panic(errors.New("boom"))
+			},
+			expectError:   true,
+			expectedCode:  codes.Internal,
+			expectErrText: "internal server error",
+			expectedLog:   "panic recovered in /test.Service/PanicError: boom",
+		},
+		{
+			name: "nil pointer panic",
+			info: &grpc.UnaryServerInfo{FullMethod: "/test.Service/PanicNil"},
+			handler: func(_ context.Context, _ any) (any, error) {
+				var p *int
+				return *p, nil
+			},
+			expectError:   true,
+			expectedCode:  codes.Internal,
+			expectErrText: "internal server error",
+			expectedLog:   "panic recovered in /test.Service/PanicNil:",
+		},
+		{
+			name: "panic with nil info",
+			info: nil,
+			handler: func(_ context.Context, _ any) (any, error) {
+				panic("no info")
+			},
+			expectError:   true,
+			expectedCode:  codes.Internal,
+			expectErrText: "internal server error",
+			expectedLog:   "panic recovered in unknown: no info",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var resp any
+			var err error
+			logOutput := captureKlogStderr(t, func() {
+				resp, err = RecoveryUnaryServerInterceptor(context.Background(), "req", tt.info, tt.handler)
+			})
+
+			assert.Equal(t, tt.expectedResp, resp)
+			if !tt.expectError {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			st, ok := status.FromError(err)
+			require.True(t, ok)
+			assert.Equal(t, tt.expectedCode, st.Code())
+			assert.Equal(t, tt.expectErrText, st.Message())
+			if tt.expectedLog != "" {
+				assert.Contains(t, logOutput, tt.expectedLog)
+				assert.Contains(t, logOutput, "goroutine ")
+			}
+		})
+	}
+}
+
+func TestRecoveryStreamServerInterceptor(t *testing.T) {
+	tests := []struct {
+		handler       grpc.StreamHandler
+		info          *grpc.StreamServerInfo
+		name          string
+		expectedLog   string
+		expectedCode  codes.Code
+		expectError   bool
+		expectErrText string
+	}{
+		{
+			name: "normal completion",
+			info: &grpc.StreamServerInfo{FullMethod: "/test.Service/StreamOK"},
+			handler: func(_ any, _ grpc.ServerStream) error {
+				return nil
+			},
+		},
+		{
+			name: "normal error",
+			info: &grpc.StreamServerInfo{FullMethod: "/test.Service/StreamErr"},
+			handler: func(_ any, _ grpc.ServerStream) error {
+				return status.Error(codes.NotFound, "missing")
+			},
+			expectError:   true,
+			expectedCode:  codes.NotFound,
+			expectErrText: "missing",
+		},
+		{
+			name: "panic recovered",
+			info: &grpc.StreamServerInfo{FullMethod: "/test.Service/StreamPanic"},
+			handler: func(_ any, _ grpc.ServerStream) error {
+				panic("stream panic")
+			},
+			expectError:   true,
+			expectedCode:  codes.Internal,
+			expectErrText: "internal server error",
+			expectedLog:   "panic recovered in /test.Service/StreamPanic: stream panic",
+		},
+		{
+			name: "panic with nil info",
+			info: nil,
+			handler: func(_ any, _ grpc.ServerStream) error {
+				panic("stream nil info")
+			},
+			expectError:   true,
+			expectedCode:  codes.Internal,
+			expectErrText: "internal server error",
+			expectedLog:   "panic recovered in unknown: stream nil info",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			logOutput := captureKlogStderr(t, func() {
+				err = RecoveryStreamServerInterceptor(nil, nil, tt.info, tt.handler)
+			})
+
+			if !tt.expectError {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			st, ok := status.FromError(err)
+			require.True(t, ok)
+			assert.Equal(t, tt.expectedCode, st.Code())
+			assert.Equal(t, tt.expectErrText, st.Message())
+			if tt.expectedLog != "" {
+				assert.Contains(t, logOutput, tt.expectedLog)
+				assert.Contains(t, logOutput, "goroutine ")
+			}
+		})
+	}
+}

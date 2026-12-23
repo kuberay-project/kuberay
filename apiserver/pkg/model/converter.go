@@ -122,13 +122,28 @@ func getEventCount(event eventsv1.Event) int32 {
 func FromCrdToAPIClusters(clusters []*rayv1api.RayCluster, clusterEventsMap map[string][]eventsv1.Event) []*api.Cluster {
 	apiClusters := make([]*api.Cluster, 0, len(clusters))
 	for _, cluster := range clusters {
-		apiClusters = append(apiClusters, FromCrdToAPICluster(cluster, clusterEventsMap[cluster.Name]))
+		if cluster == nil {
+			continue
+		}
+		if apiCluster := FromCrdToAPICluster(cluster, clusterEventsMap[cluster.Name]); apiCluster != nil {
+			apiClusters = append(apiClusters, apiCluster)
+		}
 	}
 	return apiClusters
 }
 
-func FromCrdToAPICluster(cluster *rayv1api.RayCluster, events []eventsv1.Event) *api.Cluster {
-	pbCluster := &api.Cluster{
+func FromCrdToAPICluster(cluster *rayv1api.RayCluster, events []eventsv1.Event) (pbCluster *api.Cluster) {
+	if cluster == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			klog.Errorf("failed to convert ray cluster %s/%s, err: %v", cluster.Namespace, cluster.Name, r)
+			pbCluster = nil
+		}
+	}()
+
+	pbCluster = &api.Cluster{
 		Name:      cluster.Name,
 		Namespace: cluster.Namespace,
 		Version:   cluster.Labels[util.RayClusterVersionLabelKey],
@@ -213,7 +228,7 @@ func convertAutoscalingOptions(opts *rayv1api.AutoscalerOptions) *api.Autoscaler
 						Source: api.EnvValueFrom_CONFIGMAP,
 						Name:   elem.ConfigMapRef.Name,
 					}
-				} else {
+				} else if elem.SecretRef != nil {
 					options.Envs.ValuesFrom[strconv.Itoa(i)] = &api.EnvValueFrom{
 						Source: api.EnvValueFrom_SECRET,
 						Name:   elem.SecretRef.Name,
@@ -291,7 +306,7 @@ func PopulateHeadNodeSpec(spec rayv1api.HeadGroupSpec) *api.HeadGroupSpec {
 	if len(spec.Template.Spec.ImagePullSecrets) > 0 {
 		headNodeSpec.ImagePullSecret = spec.Template.Spec.ImagePullSecrets[0].Name
 	}
-	if spec.Template.Spec.Containers[0].ImagePullPolicy == corev1.PullAlways {
+	if len(spec.Template.Spec.Containers) > 0 && spec.Template.Spec.Containers[0].ImagePullPolicy == corev1.PullAlways {
 		headNodeSpec.ImagePullPolicy = "Always"
 	}
 
@@ -304,13 +319,19 @@ func PopulateWorkerNodeSpec(specs []rayv1api.WorkerGroupSpec) []*api.WorkerGroup
 	for _, spec := range specs {
 		workerNodeSpec := &api.WorkerGroupSpec{
 			RayStartParams:  spec.RayStartParams,
-			MaxReplicas:     *spec.MaxReplicas,
-			MinReplicas:     *spec.MinReplicas,
-			Replicas:        *spec.Replicas,
 			GroupName:       spec.GroupName,
 			Image:           spec.Template.Annotations[util.RayClusterImageAnnotationKey],
 			ComputeTemplate: spec.Template.Annotations[util.RayClusterComputeTemplateAnnotationKey],
 			Volumes:         PopulateVolumes(&spec.Template),
+		}
+		if spec.MaxReplicas != nil {
+			workerNodeSpec.MaxReplicas = *spec.MaxReplicas
+		}
+		if spec.MinReplicas != nil {
+			workerNodeSpec.MinReplicas = *spec.MinReplicas
+		}
+		if spec.Replicas != nil {
+			workerNodeSpec.Replicas = *spec.Replicas
 		}
 
 		for _, annotation := range getNodeDefaultAnnotations() {
@@ -342,7 +363,7 @@ func PopulateWorkerNodeSpec(specs []rayv1api.WorkerGroupSpec) []*api.WorkerGroup
 		if len(spec.Template.Spec.ImagePullSecrets) > 0 {
 			workerNodeSpec.ImagePullSecret = spec.Template.Spec.ImagePullSecrets[0].Name
 		}
-		if spec.Template.Spec.Containers[0].ImagePullPolicy == corev1.PullAlways {
+		if len(spec.Template.Spec.Containers) > 0 && spec.Template.Spec.Containers[0].ImagePullPolicy == corev1.PullAlways {
 			workerNodeSpec.ImagePullPolicy = "Always"
 		}
 
@@ -433,6 +454,9 @@ func convertEnvVariables(cenv []corev1.EnvVar, header bool) *api.EnvironmentVari
 }
 
 func FromKubeToAPIComputeTemplate(configMap *corev1.ConfigMap) *api.ComputeTemplate {
+	if configMap == nil {
+		return nil
+	}
 	cpu, _ := strconv.ParseUint(configMap.Data["cpu"], 10, 32)
 	memory, _ := strconv.ParseUint(configMap.Data["memory"], 10, 32)
 	gpu, _ := strconv.ParseUint(configMap.Data["gpu"], 10, 32)
@@ -469,7 +493,12 @@ func FromKubeToAPIComputeTemplate(configMap *corev1.ConfigMap) *api.ComputeTempl
 func FromKubeToAPIComputeTemplates(configMaps []*corev1.ConfigMap) []*api.ComputeTemplate {
 	apiComputeTemplates := make([]*api.ComputeTemplate, 0, len(configMaps))
 	for _, configMap := range configMaps {
-		apiComputeTemplates = append(apiComputeTemplates, FromKubeToAPIComputeTemplate(configMap))
+		if configMap == nil {
+			continue
+		}
+		if apiTemplate := FromKubeToAPIComputeTemplate(configMap); apiTemplate != nil {
+			apiComputeTemplates = append(apiComputeTemplates, apiTemplate)
+		}
 	}
 	return apiComputeTemplates
 }
@@ -477,16 +506,24 @@ func FromKubeToAPIComputeTemplates(configMaps []*corev1.ConfigMap) []*api.Comput
 func FromCrdToAPIJobs(jobs []*rayv1api.RayJob) []*api.RayJob {
 	apiJobs := make([]*api.RayJob, 0, len(jobs))
 	for _, job := range jobs {
-		apiJobs = append(apiJobs, FromCrdToAPIJob(job))
+		if job == nil {
+			continue
+		}
+		if apiJob := FromCrdToAPIJob(job); apiJob != nil {
+			apiJobs = append(apiJobs, apiJob)
+		}
 	}
 	return apiJobs
 }
 
 func FromCrdToAPIJob(job *rayv1api.RayJob) (pbJob *api.RayJob) {
+	if job == nil {
+		return nil
+	}
 	defer func() {
-		err := recover()
-		if err != nil {
-			klog.Errorf("failed to transfer job crd to job protobuf, err: %v, crd: %+v", err, job)
+		if err := recover(); err != nil {
+			klog.Errorf("failed to convert ray job %s/%s, err: %v", job.Namespace, job.Name, err)
+			pbJob = nil
 		}
 	}()
 
@@ -525,7 +562,7 @@ func FromCrdToAPIJob(job *rayv1api.RayJob) (pbJob *api.RayJob) {
 		pbJob.DeleteAt = &timestamppb.Timestamp{Seconds: job.DeletionTimestamp.Unix()}
 	}
 
-	if job.Spec.SubmitterPodTemplate != nil {
+	if job.Spec.SubmitterPodTemplate != nil && len(job.Spec.SubmitterPodTemplate.Spec.Containers) > 0 {
 		pbJob.JobSubmitter = &api.RayJobSubmitter{
 			Image: job.Spec.SubmitterPodTemplate.Spec.Containers[0].Image,
 		}
@@ -565,16 +602,24 @@ func FromCrdToAPIServices(
 ) []*api.RayService {
 	apiServices := make([]*api.RayService, 0, len(services))
 	for _, service := range services {
-		apiServices = append(apiServices, FromCrdToAPIService(service, serviceEventsMap[service.Name]))
+		if service == nil {
+			continue
+		}
+		if apiService := FromCrdToAPIService(service, serviceEventsMap[service.Name]); apiService != nil {
+			apiServices = append(apiServices, apiService)
+		}
 	}
 	return apiServices
 }
 
-func FromCrdToAPIService(service *rayv1api.RayService, events []eventsv1.Event) *api.RayService {
+func FromCrdToAPIService(service *rayv1api.RayService, events []eventsv1.Event) (pbService *api.RayService) {
+	if service == nil {
+		return nil
+	}
 	defer func() {
-		err := recover()
-		if err != nil {
-			klog.Errorf("failed to transfer ray service, err: %v, item: %v", err, service)
+		if err := recover(); err != nil {
+			klog.Errorf("failed to convert ray service %s/%s, err: %v", service.Namespace, service.Name, err)
+			pbService = nil
 		}
 	}()
 
@@ -582,7 +627,7 @@ func FromCrdToAPIService(service *rayv1api.RayService, events []eventsv1.Event) 
 	if service.DeletionTimestamp != nil {
 		deleteTime = service.DeletionTimestamp.Unix()
 	}
-	pbService := &api.RayService{
+	pbService = &api.RayService{
 		Name:           service.Name,
 		Namespace:      service.Namespace,
 		User:           service.Labels[util.RayClusterUserLabelKey],
