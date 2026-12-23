@@ -2,9 +2,13 @@ package historyserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
+	"net"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -14,10 +18,13 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 )
 
+const DefaultListenPort = "8080"
+
 type ServerHandler struct {
 	maxClusters  int
 	rootDir      string
 	dashboardDir string
+	listenAddr   string
 
 	reader        storage.StorageReader
 	clientManager *ClientManager
@@ -27,6 +34,44 @@ type ServerHandler struct {
 	useKubernetesProxy bool
 	useAuthTokenMode   bool
 	enableLiveClusters bool
+}
+
+func IsInCluster() bool {
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != "" && os.Getenv("KUBERNETES_SERVICE_PORT") != ""
+}
+
+func ResolveListenAddr(addr string, inCluster bool) string {
+	if trimmed := strings.TrimSpace(addr); trimmed != "" {
+		return trimmed
+	}
+	if inCluster {
+		return ":" + DefaultListenPort
+	}
+	return net.JoinHostPort("127.0.0.1", DefaultListenPort)
+}
+
+func ValidateListenAddr(addr string) error {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("must be in host:port format: %w", err)
+	}
+	if portStr == "" {
+		return errors.New("port must not be empty")
+	}
+	for i := range len(portStr) {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return fmt.Errorf("port %q must be a number between 0 and 65535", portStr)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("port %q must be between 0 and 65535", portStr)
+	}
+	return nil
+}
+
+func (s *ServerHandler) SetListenAddr(addr string) {
+	s.listenAddr = addr
 }
 
 func NewServerHandler(
@@ -84,32 +129,47 @@ func NewServerHandler(
 }
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {
+	addr := ResolveListenAddr(s.listenAddr, IsInCluster())
+	if err := ValidateListenAddr(addr); err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", addr, err)
+	}
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", addr, err)
+	}
+
 	s.RegisterRouter()
-	port := ":8080"
 	server := &http.Server{
-		Addr:         port,             // Listen address
+		Addr:         addr,             // Listen address
 		ReadTimeout:  5 * time.Second,  // Read timeout
 		WriteTimeout: 35 * time.Second, // Write response timeout (must be >= httpClient.Timeout for proxy requests)
 		IdleTimeout:  60 * time.Second, // Idle timeout
 	}
+	serveErr := make(chan error, 1)
 	go func() {
-		logrus.Infof("Starting server on %s", port)
-		err := server.ListenAndServe()
-		if err != nil && err != http.ErrServerClosed {
-			logrus.Fatalf("Error starting server: %v", err)
+		logrus.Infof("Starting server on %s", ln.Addr().String())
+		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+			return
 		}
 		logrus.Infof("Server stopped gracefully")
 	}()
 
-	<-stop
-	logrus.Warnf("Receive stop single, so stop ray history server")
-	// Create a context with 1 second timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel()
+	select {
+	case err := <-serveErr:
+		return fmt.Errorf("error serving on %s: %w", ln.Addr().String(), err)
+	case <-stop:
+		logrus.Warnf("Receive stop single, so stop ray history server")
+		// Create a context with 1 second timeout
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
 
-	// Shutdown the server
-	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Ray HistoryServer forced to shutdown: %v", err)
+		// Shutdown the server
+		if err := server.Shutdown(ctx); err != nil {
+			return fmt.Errorf("ray history server forced to shutdown: %w", err)
+		}
+		return nil
 	}
-	return nil
 }

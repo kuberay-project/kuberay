@@ -23,6 +23,10 @@ yarn
 yarn dev
 ```
 
+By default, `yarn dev` and `yarn start` bind to `127.0.0.1:3000` (override with `-H <host>`). The `/api/historyserver`
+proxy route accepts loopback `Host` headers by default; set `HISTORYSERVER_ALLOWED_HOSTS` to a comma-separated list of
+`host` or `host:port` entries to specify allowed hosts.
+
 Open [http://localhost:3000/jobs](http://localhost:3000/jobs). The tables are empty until you create resources
 (run `kubectl` from the repository root):
 
