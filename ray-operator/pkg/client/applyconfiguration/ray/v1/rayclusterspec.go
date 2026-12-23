@@ -14,10 +14,16 @@ type RayClusterSpecApplyConfiguration struct {
 	// AuthOptions specifies the authentication options for the RayCluster.
 	AuthOptions *AuthOptionsApplyConfiguration `json:"authOptions,omitempty"`
 	// Suspend indicates whether a RayCluster should be suspended.
-	// A suspended RayCluster will have head pods and worker pods deleted.
+	// A suspended RayCluster has its head and worker Pods deleted, along with the
+	// Kubernetes Services that expose them. Resuming the RayCluster recreates them.
+	// The Services are recreated rather than preserved, so a ClusterIP, NodePort or
+	// LoadBalancer address assigned to one does not survive a suspend and resume.
+	// A RayCluster that was already suspended by an operator version without this
+	// behavior keeps its Services until it is resumed.
 	Suspend *bool `json:"suspend,omitempty"`
 	// IdleSuspend indicates whether a RayCluster should be suspended due to idleness.
-	// An idle-suspended RayCluster will have head pods and worker pods deleted.
+	// An idle-suspended RayCluster is torn down the same way as a suspended one. Its head
+	// and worker Pods and the Kubernetes Services that expose them are deleted.
 	IdleSuspend *bool `json:"idleSuspend,omitempty"`
 	// IdleTerminationOptions specifies optional configuration for terminating an idle RayCluster.
 	// A RayCluster is considered idle when no Ray driver is connected.
