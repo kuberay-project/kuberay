@@ -420,10 +420,13 @@ type NetworkPolicyRules struct {
 }
 
 // HeadGroupSpec are the spec for the head pod
+// +kubebuilder:validation:XValidation:rule="(has(self.headService) && has(self.headService.metadata) && has(self.headService.metadata.name) && size(self.headService.metadata.name) > 0) == (has(oldSelf.headService) && has(oldSelf.headService.metadata) && has(oldSelf.headService.metadata.name) && size(oldSelf.headService.metadata.name) > 0) && (!(has(self.headService) && has(self.headService.metadata) && has(self.headService.metadata.name) && size(self.headService.metadata.name) > 0) || self.headService.metadata.name == oldSelf.headService.metadata.name)",message="headService.metadata.name is immutable"
 type HeadGroupSpec struct {
 	// Template is the exact pod template used in K8s deployments, statefulsets, etc.
 	Template corev1.PodTemplateSpec `json:"template"`
 	// HeadService is the Kubernetes service of the head pod.
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.type) || self.spec.type != 'ExternalName'",message="headService.spec.type must not be ExternalName"
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.externalName) || size(self.spec.externalName) == 0",message="headService.spec.externalName must not be set"
 	// +optional
 	HeadService *corev1.Service `json:"headService,omitempty"`
 	// EnableIngress indicates whether operator should create ingress object for head service or not.
@@ -446,6 +449,7 @@ type HeadGroupSpec struct {
 	// +optional
 	RayStartParams map[string]string `json:"rayStartParams"`
 	// ServiceType is Kubernetes service type of the head service. it will be used by the workers to connect to the head pod
+	// +kubebuilder:validation:XValidation:rule="self != 'ExternalName'",message="serviceType must not be ExternalName"
 	// +optional
 	ServiceType corev1.ServiceType `json:"serviceType,omitempty"`
 }

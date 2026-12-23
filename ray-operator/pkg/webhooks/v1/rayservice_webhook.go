@@ -57,9 +57,13 @@ func (w *RayServiceWebhook) validateRayService(old *rayv1.RayClusterSpec, raySer
 		allErrs = append(allErrs, field.Invalid(field.NewPath("metadata").Child("name"), rayService.Name, err.Error()))
 	}
 
-	if err := validateLabelRefs(&rayService.Spec.RayClusterSpec, old, rayService.Annotations, w.AllowedNodeLabels, field.NewPath("spec").Child("rayClusterConfig")); err != nil {
+	specPath := field.NewPath("spec").Child("rayClusterConfig")
+	if err := validateLabelRefs(&rayService.Spec.RayClusterSpec, old, rayService.Annotations, w.AllowedNodeLabels, specPath); err != nil {
 		allErrs = append(allErrs, err)
 	}
+
+	allErrs = append(allErrs, validateHeadGroupService(&rayService.Spec.RayClusterSpec, old, specPath)...)
+	allErrs = append(allErrs, validateServeService(rayService.Spec.ServeService, field.NewPath("spec").Child("serveService"))...)
 
 	if len(allErrs) == 0 {
 		return nil

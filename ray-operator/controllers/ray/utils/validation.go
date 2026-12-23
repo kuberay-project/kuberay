@@ -101,10 +101,30 @@ func validateRayGroupLabels(groupName string, rayStartParams, labels map[string]
 	return nil
 }
 
+func validateUserProvidedServiceSpec(fieldPath string, svc *corev1.Service) error {
+	if svc == nil {
+		return nil
+	}
+	if svc.Spec.Type == corev1.ServiceTypeExternalName {
+		return fmt.Errorf("%s.spec.type must not be %s", fieldPath, corev1.ServiceTypeExternalName)
+	}
+	if svc.Spec.ExternalName != "" {
+		return fmt.Errorf("%s.spec.externalName must not be set", fieldPath)
+	}
+	return nil
+}
+
 // Validation for invalid Ray Cluster configurations.
 func ValidateRayClusterSpec(spec *rayv1.RayClusterSpec, annotations map[string]string) error {
 	if len(spec.HeadGroupSpec.Template.Spec.Containers) == 0 {
 		return fmt.Errorf("headGroupSpec should have at least one container")
+	}
+
+	if spec.HeadGroupSpec.ServiceType == corev1.ServiceTypeExternalName {
+		return fmt.Errorf("headGroupSpec.serviceType must not be %s", corev1.ServiceTypeExternalName)
+	}
+	if err := validateUserProvidedServiceSpec("headGroupSpec.headService", spec.HeadGroupSpec.HeadService); err != nil {
+		return err
 	}
 
 	if err := validateRayGroupResources("Head", spec.HeadGroupSpec.RayStartParams, spec.HeadGroupSpec.Resources); err != nil {
@@ -774,6 +794,10 @@ func ValidateRayServiceSpec(rayService *rayv1.RayService) error {
 
 	if headSvc := rayService.Spec.RayClusterSpec.HeadGroupSpec.HeadService; headSvc != nil && headSvc.Name != "" {
 		return fmt.Errorf("The RayService spec is invalid: spec.rayClusterConfig.headGroupSpec.headService.metadata.name should not be set")
+	}
+
+	if err := validateUserProvidedServiceSpec("spec.serveService", rayService.Spec.ServeService); err != nil {
+		return fmt.Errorf("The RayService spec is invalid: %w", err)
 	}
 
 	// only NewClusterWithIncrementalUpgrade, NewCluster, and None are valid upgradeType

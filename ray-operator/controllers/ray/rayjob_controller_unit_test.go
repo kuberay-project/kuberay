@@ -1629,14 +1629,26 @@ func testRayJobWaitsForKueueAdmissionOfSelectedRayCluster(t *testing.T, initialC
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-raycluster",
 			Namespace: "default",
+			UID:       "test-raycluster-uid",
 			Labels:    map[string]string{utils.KueueQueueNameLabelKey: "user-queue"},
 		},
 		Spec:   rayv1.RayClusterSpec{Suspend: new(true)},
 		Status: rayv1.RayClusterStatus{State: initialClusterState},
 	}
+	headSvcLabels := utils.RayClusterHeadServiceMatchLabels(rayCluster.Name)
 	headSvc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-raycluster-head-svc", Namespace: "default"},
-		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-raycluster-head-svc",
+			Namespace: "default",
+			Labels:    headSvcLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(rayCluster, rayv1.GroupVersion.WithKind("RayCluster")),
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Selector: headSvcLabels,
+			Ports:    []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}},
+		},
 	}
 
 	fakeClient := clientFake.NewClientBuilder().

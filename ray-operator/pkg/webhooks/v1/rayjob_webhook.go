@@ -58,9 +58,11 @@ func (w *RayJobWebhook) validateRayJob(old *rayv1.RayClusterSpec, rayJob *rayv1.
 	}
 
 	if rayJob.Spec.RayClusterSpec != nil {
-		if err := validateLabelRefs(rayJob.Spec.RayClusterSpec, old, rayJob.Annotations, w.AllowedNodeLabels, field.NewPath("spec").Child("rayClusterSpec")); err != nil {
+		specPath := field.NewPath("spec").Child("rayClusterSpec")
+		if err := validateLabelRefs(rayJob.Spec.RayClusterSpec, old, rayJob.Annotations, w.AllowedNodeLabels, specPath); err != nil {
 			allErrs = append(allErrs, err)
 		}
+		allErrs = append(allErrs, validateHeadGroupService(rayJob.Spec.RayClusterSpec, old, specPath)...)
 	}
 
 	if len(allErrs) == 0 {
