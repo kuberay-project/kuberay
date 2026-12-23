@@ -18,6 +18,7 @@ import (
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/go-logr/logr"
 	routev1 "github.com/openshift/api/route/v1"
+	"golang.org/x/sync/errgroup"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -1250,30 +1251,30 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 					return fmt.Errorf("mTLS secrets not ready: %w", err)
 				}
 			}
-			if features.Enabled(features.RayMultiHostIndexing) {
+			// Picking the next free index is sequential, so assign every index before the concurrent creates.
+			indexing := features.Enabled(features.RayMultiHostIndexing)
+			replicaIndices := make([]int, diff)
+			if indexing {
 				newReplicaIndex := 0
-				// create all workers of this group
-				for i := range diff {
+				for i := range replicaIndices {
 					// Find the next available replica index.
 					for validReplicaIndices[newReplicaIndex] {
 						newReplicaIndex++
 					}
 					validReplicaIndices[newReplicaIndex] = true
-					logger.Info("reconcilePods", "creating worker for group", worker.GroupName, "index", i, "total", diff, "replicaIndex", newReplicaIndex)
-					if err := r.createWorkerPodWithIndex(ctx, *instance, *worker.DeepCopy(), "", newReplicaIndex, 0); err != nil {
-						errs = append(errs, errstd.Join(utils.ErrFailedCreateWorkerPod, err))
-						break // move to the next group
-					}
+					replicaIndices[i] = newReplicaIndex
 				}
-			} else {
-				// create all workers of this group
-				for i := range diff {
-					logger.Info("reconcilePods", "creating worker for group", worker.GroupName, "index", i, "total", diff)
-					if err := r.createWorkerPod(ctx, *instance, *worker.DeepCopy()); err != nil {
-						errs = append(errs, errstd.Join(utils.ErrFailedCreateWorkerPod, err))
-						break // move to the next group
-					}
+			}
+			// create all workers of this group, and move to the next group if any creation fails
+			if err := slowStartBatch(diff, func(i int) error {
+				kv := []any{"creating worker for group", worker.GroupName, "index", i, "total", diff}
+				if indexing {
+					kv = append(kv, "replicaIndex", replicaIndices[i])
 				}
+				logger.Info("reconcilePods", kv...)
+				return r.createWorkerPodWithIndex(ctx, *instance, *worker.DeepCopy(), "", replicaIndices[i], 0)
+			}); err != nil {
+				errs = append(errs, errstd.Join(utils.ErrFailedCreateWorkerPod, err))
 			}
 		} else if diff == 0 {
 			logger.Info("reconcilePods", "all workers already exist for group", worker.GroupName)
@@ -1786,30 +1787,6 @@ func (r *RayClusterReconciler) createHeadPod(ctx context.Context, instance rayv1
 	return nil
 }
 
-func (r *RayClusterReconciler) createWorkerPod(ctx context.Context, instance rayv1.RayCluster, worker rayv1.WorkerGroupSpec) error {
-	logger := ctrl.LoggerFrom(ctx)
-
-	// build the pod then create it
-	pod := r.buildWorkerPod(ctx, instance, worker, "", 0, 0)
-	if r.options.BatchSchedulerManager != nil {
-		if scheduler, err := r.options.BatchSchedulerManager.GetScheduler(); err == nil {
-			scheduler.AddMetadataToChildResource(ctx, &instance, &pod, worker.GroupName)
-		} else {
-			return err
-		}
-	}
-
-	replica := pod
-	if err := r.Create(ctx, &replica); err != nil {
-		r.Recorder.Eventf(&instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateWorkerPod), string(utils.CreateAction), "Failed to create worker Pod for the cluster %s/%s, %v", instance.Namespace, instance.Name, err)
-		return err
-	}
-	r.rayClusterScaleExpectation.ExpectScalePod(replica.Namespace, instance.Name, worker.GroupName, replica.Name, expectations.Create)
-	logger.Info("Created worker Pod for RayCluster", "name", replica.Name)
-	r.Recorder.Eventf(&instance, nil, corev1.EventTypeNormal, string(utils.CreatedWorkerPod), string(utils.CreateAction), "Created worker Pod %s/%s", replica.Namespace, replica.Name)
-	return nil
-}
-
 func (r *RayClusterReconciler) createWorkerPodWithIndex(ctx context.Context, instance rayv1.RayCluster, worker rayv1.WorkerGroupSpec, replicaGrpName string, replicaIndex int, hostIndex int) error {
 	logger := ctrl.LoggerFrom(ctx)
 
@@ -1831,6 +1808,24 @@ func (r *RayClusterReconciler) createWorkerPodWithIndex(ctx context.Context, ins
 	r.rayClusterScaleExpectation.ExpectScalePod(replica.Namespace, instance.Name, worker.GroupName, replica.Name, expectations.Create)
 	logger.Info("Created worker Pod for RayCluster", "name", replica.Name)
 	r.Recorder.Eventf(&instance, nil, corev1.EventTypeNormal, string(utils.CreatedWorkerPod), string(utils.CreateAction), "Created worker Pod %s/%s", replica.Namespace, replica.Name)
+	return nil
+}
+
+// maxCreateBatchSize bounds how many creates run at once.
+const maxCreateBatchSize = 500
+
+// slowStartBatch calls fn for each index in [0, count) in concurrent batches of 1, 2, 4, ..., like the
+// ReplicaSet controller, so creates that keep failing stop after a small batch. It returns the first error.
+func slowStartBatch(count int, fn func(i int) error) error {
+	for start, size := 0, 1; start < count; start, size = start+size, min(2*size, maxCreateBatchSize) {
+		var g errgroup.Group
+		for i := start; i < min(start+size, count); i++ {
+			g.Go(func() error { return fn(i) })
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
