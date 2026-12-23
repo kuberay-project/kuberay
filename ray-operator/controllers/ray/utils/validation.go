@@ -1151,6 +1151,9 @@ func validateCollectorOptions(collectorOpts *rayv1.CollectorOptions) error {
 			return fmt.Errorf("%s environment variable must be set when %s is GCS", GCS_BUCKET, STORAGE_BACKEND)
 		}
 	case "S3":
+		if !hasValue(S3_BUCKET) {
+			return fmt.Errorf("%s environment variable must be set when %s is S3", S3_BUCKET, STORAGE_BACKEND)
+		}
 		if !hasValue(S3_REGION) {
 			return fmt.Errorf("%s environment variable must be set when %s is S3", S3_REGION, STORAGE_BACKEND)
 		}

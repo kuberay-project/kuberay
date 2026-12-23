@@ -136,6 +136,9 @@ cd historyserver
 make buildhistoryserver
 
 # Configure S3 connection via environment variables.
+# S3_BUCKET is required (no default). "ray-historyserver" is for local RustFS
+# development; use a globally unique bucket name on AWS S3 and optionally set
+# S3_EXPECTED_BUCKET_OWNER to your AWS account ID.
 export S3_REGION=test
 export S3_ENDPOINT=localhost:9000
 export S3_BUCKET=ray-historyserver

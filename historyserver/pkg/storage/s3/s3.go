@@ -32,6 +32,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/sirupsen/logrus"
@@ -45,18 +46,30 @@ import (
 const timeout = 2 * time.Minute
 
 type RayLogsHandler struct {
-	S3Client            *s3.S3
-	LogFiles            chan string
-	HttpClient          *http.Client
-	S3Bucket            string
-	SessionDir          string
-	S3RootDir           string
-	LogDir              string
-	RayClusterName      string
-	RayClusterNamespace string
-	RayNodeName         string
-	LogBatching         int
-	PushInterval        time.Duration
+	S3Client              *s3.S3
+	LogFiles              chan string
+	HttpClient            *http.Client
+	S3Bucket              string
+	S3ExpectedBucketOwner string
+	SessionDir            string
+	S3RootDir             string
+	LogDir                string
+	RayClusterName        string
+	RayClusterNamespace   string
+	RayNodeName           string
+	LogBatching           int
+	PushInterval          time.Duration
+}
+
+func expectedBucketOwnerPtr(owner string) *string {
+	if owner == "" {
+		return nil
+	}
+	return new(owner)
+}
+
+func (r *RayLogsHandler) expectedBucketOwner() *string {
+	return expectedBucketOwnerPtr(r.S3ExpectedBucketOwner)
 }
 
 func (r *RayLogsHandler) CreateDirectory(d string) error {
@@ -64,18 +77,21 @@ func (r *RayLogsHandler) CreateDirectory(d string) error {
 	defer cancel()
 
 	objectDir := fmt.Sprintf("%s/", path.Clean(d))
+	owner := r.expectedBucketOwner()
 
 	_, err := r.S3Client.HeadObjectWithContext(ctx, &s3.HeadObjectInput{
-		Bucket: new(r.S3Bucket),
-		Key:    new(objectDir),
+		Bucket:              new(r.S3Bucket),
+		Key:                 new(objectDir),
+		ExpectedBucketOwner: owner,
 	})
 	if err != nil {
-		// Directory doesn't exist, create it
+		// Directory doesn't exist (or caller lacks read permission), create it
 		logrus.Infof("Begin to create s3 dir %s ...", objectDir)
 		_, err = r.S3Client.PutObjectWithContext(ctx, &s3.PutObjectInput{
-			Bucket: new(r.S3Bucket),
-			Key:    new(objectDir),
-			Body:   bytes.NewReader([]byte("")),
+			Bucket:              new(r.S3Bucket),
+			Key:                 new(objectDir),
+			Body:                bytes.NewReader([]byte("")),
+			ExpectedBucketOwner: owner,
 		})
 		if err != nil {
 			logrus.Errorf("Failed to create directory '%s': %v", objectDir, err)
@@ -91,9 +107,10 @@ func (r *RayLogsHandler) WriteFile(file string, reader io.ReadSeeker) error {
 	defer cancel()
 
 	_, err := r.S3Client.PutObjectWithContext(ctx, &s3.PutObjectInput{
-		Bucket: new(r.S3Bucket),
-		Key:    new(file),
-		Body:   reader,
+		Bucket:              new(r.S3Bucket),
+		Key:                 new(file),
+		Body:                reader,
+		ExpectedBucketOwner: r.expectedBucketOwner(),
 	})
 	return err
 }
@@ -105,10 +122,11 @@ func (r *RayLogsHandler) _listFiles(prefix string, delimiter string, onlyBase bo
 	files := []string{}
 
 	listInput := &s3.ListObjectsV2Input{
-		Bucket:    new(r.S3Bucket),
-		Prefix:    new(prefix + "/"),
-		MaxKeys:   aws.Int64(100),
-		Delimiter: new(delimiter),
+		Bucket:              new(r.S3Bucket),
+		Prefix:              new(prefix + "/"),
+		MaxKeys:             aws.Int64(100),
+		Delimiter:           new(delimiter),
+		ExpectedBucketOwner: r.expectedBucketOwner(),
 	}
 
 	err := r.S3Client.ListObjectsV2PagesWithContext(ctx, listInput,
@@ -173,10 +191,11 @@ func (r *RayLogsHandler) List() (res []utils.ClusterInfo) {
 		defer cancel()
 
 		listInput := &s3.ListObjectsV2Input{
-			Bucket:    new(r.S3Bucket),
-			Prefix:    new(prefix),
-			MaxKeys:   aws.Int64(100),
-			Delimiter: new(""),
+			Bucket:              new(r.S3Bucket),
+			Prefix:              new(prefix),
+			MaxKeys:             aws.Int64(100),
+			Delimiter:           new(""),
+			ExpectedBucketOwner: r.expectedBucketOwner(),
 		}
 
 		err := r.S3Client.ListObjectsV2PagesWithContext(ctx, listInput,
@@ -213,9 +232,11 @@ func (r *RayLogsHandler) GetContent(prefix string, fileName string) io.Reader {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	owner := r.expectedBucketOwner()
 	result, err := r.S3Client.GetObjectWithContext(ctx, &s3.GetObjectInput{
-		Bucket: new(r.S3Bucket),
-		Key:    new(fullPath),
+		Bucket:              new(r.S3Bucket),
+		Key:                 new(fullPath),
+		ExpectedBucketOwner: owner,
 	})
 	if err != nil {
 		// Close the first result's Body if it exists to prevent connection leak
@@ -236,8 +257,9 @@ func (r *RayLogsHandler) GetContent(prefix string, fileName string) io.Reader {
 			if path.Base(f) == path.Base(fullPath) {
 				logrus.Infof("Get object %s info success", f)
 				result, err = r.S3Client.GetObjectWithContext(retryCtx, &s3.GetObjectInput{
-					Bucket: new(r.S3Bucket),
-					Key:    new(f),
+					Bucket:              new(r.S3Bucket),
+					Key:                 new(f),
+					ExpectedBucketOwner: owner,
 				})
 				if err != nil {
 					if result != nil && result.Body != nil {
@@ -280,75 +302,86 @@ func NewWriter(c *types.RayCollectorConfig, jd map[string]any) (storage.StorageW
 	return New(config)
 }
 
-// TODO: refactor this
-func createBucketIfNotExists(s3Client *s3.S3, bucketName string) error {
+func isBucketNotFoundError(err error) bool {
+	var reqErr awserr.RequestFailure
+	if errors.As(err, &reqErr) && reqErr.StatusCode() == http.StatusNotFound && reqErr.Code() != request.ErrCodeSerialization {
+		return true
+	}
+	var aerr awserr.Error
+	if errors.As(err, &aerr) {
+		switch aerr.Code() {
+		case s3.ErrCodeNoSuchBucket, "NotFound", "404":
+			return true
+		}
+	}
+	return false
+}
+
+func isBucketAlreadyOwnedByYouError(err error) bool {
+	var aerr awserr.Error
+	return errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeBucketAlreadyOwnedByYou
+}
+
+func createBucketIfNotExists(s3Client *s3.S3, bucketName, expectedBucketOwner string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	owner := expectedBucketOwnerPtr(expectedBucketOwner)
+
 	// Check if bucket exists
 	_, err := s3Client.HeadBucketWithContext(ctx, &s3.HeadBucketInput{
-		Bucket: new(bucketName),
+		Bucket:              new(bucketName),
+		ExpectedBucketOwner: owner,
 	})
-	if err != nil {
-		// Check if the error is because bucket doesn't exist
-		var aerr awserr.Error
-		if errors.As(err, &aerr) {
-			switch aerr.Code() {
-			case s3.ErrCodeNoSuchBucket, "NotFound", "404":
-				// Bucket doesn't exist, create it
-				logrus.Infof("Bucket %s does not exist, creating...", bucketName)
-				_, createErr := s3Client.CreateBucketWithContext(ctx, &s3.CreateBucketInput{
-					Bucket: new(bucketName),
-				})
-				if createErr != nil {
-					// Check if bucket already exists (race condition)
-					var aerr2 awserr.Error
-					if errors.As(createErr, &aerr2) {
-						if aerr2.Code() == s3.ErrCodeBucketAlreadyExists ||
-							aerr2.Code() == s3.ErrCodeBucketAlreadyOwnedByYou ||
-							aerr2.Code() == "BucketAlreadyOwnedByYou" {
-							logrus.Infof("Bucket %s already exists", bucketName)
-							return nil
-						}
-					}
-					logrus.Errorf("Failed to create bucket %s: %v", bucketName, createErr)
-					return fmt.Errorf("failed to create bucket %s: %w", bucketName, createErr)
-				}
-				logrus.Infof("Successfully created bucket %s", bucketName)
-				return nil
-			default:
-				// For other AWS errors, try to create anyway
-				logrus.Warnf("HeadBucket error for %s: %v, attempting to create bucket", bucketName, err)
-			}
-		}
-
-		// Try to create the bucket anyway (might be a permission issue for HeadBucket)
-		logrus.Infof("Attempting to create bucket %s...", bucketName)
-		_, createErr := s3Client.CreateBucketWithContext(ctx, &s3.CreateBucketInput{
-			Bucket: new(bucketName),
-		})
-		if createErr != nil {
-			var aerr awserr.Error
-			if errors.As(createErr, &aerr) {
-				if aerr.Code() == s3.ErrCodeBucketAlreadyExists ||
-					aerr.Code() == s3.ErrCodeBucketAlreadyOwnedByYou ||
-					aerr.Code() == "BucketAlreadyOwnedByYou" {
-					logrus.Infof("Bucket %s already exists", bucketName)
-					return nil
-				}
-			}
-			logrus.Errorf("Failed to create bucket %s: %v", bucketName, createErr)
-			return fmt.Errorf("failed to create bucket %s: %w", bucketName, createErr)
-		}
-		logrus.Infof("Successfully created bucket %s", bucketName)
+	if err == nil {
+		logrus.Infof("Bucket %s already exists", bucketName)
 		return nil
 	}
 
-	logrus.Infof("Bucket %s already exists", bucketName)
+	if !isBucketNotFoundError(err) {
+		logrus.Errorf("Failed to check bucket %s: %v", bucketName, err)
+		return fmt.Errorf("failed to check bucket %s: %w", bucketName, err)
+	}
+
+	// Bucket doesn't exist, create it
+	logrus.Infof("Bucket %s does not exist, creating...", bucketName)
+	_, createErr := s3Client.CreateBucketWithContext(ctx, &s3.CreateBucketInput{
+		Bucket: new(bucketName),
+	})
+	if createErr != nil {
+		// Only treat BucketAlreadyOwnedByYou as a benign race; BucketAlreadyExists means
+		// the name is registered to a different account.
+		if !isBucketAlreadyOwnedByYouError(createErr) {
+			logrus.Errorf("Failed to create bucket %s: %v", bucketName, createErr)
+			return fmt.Errorf("failed to create bucket %s: %w", bucketName, createErr)
+		}
+		logrus.Infof("Bucket %s already exists and is owned by the current account", bucketName)
+	} else {
+		logrus.Infof("Successfully created bucket %s", bucketName)
+	}
+
+	// CreateBucket does not accept ExpectedBucketOwner, so confirm ownership afterward when configured.
+	if owner != nil {
+		_, verifyErr := s3Client.HeadBucketWithContext(ctx, &s3.HeadBucketInput{
+			Bucket:              new(bucketName),
+			ExpectedBucketOwner: owner,
+		})
+		if verifyErr != nil {
+			logrus.Errorf("Failed to verify bucket %s ownership: %v", bucketName, verifyErr)
+			return fmt.Errorf("failed to verify bucket %s ownership: %w", bucketName, verifyErr)
+		}
+	}
+
 	return nil
 }
 
 func New(c *config) (*RayLogsHandler, error) {
+	c.S3Bucket = strings.TrimSpace(c.S3Bucket)
+	c.S3ExpectedBucketOwner = strings.TrimSpace(c.S3ExpectedBucketOwner)
+	if c.S3Bucket == "" {
+		return nil, errors.New("missing required S3 bucket: set S3_BUCKET or s3Bucket")
+	}
+
 	logrus.Infof("Begin to create s3 client ...")
 
 	// Only use static credentials when explicitly provided; otherwise let the
@@ -367,14 +400,14 @@ func New(c *config) (*RayLogsHandler, error) {
 		S3ForcePathStyle: c.S3ForcePathStyle,
 	})
 	if err != nil {
-		logrus.Fatalf("Create aws session error %v", err)
+		return nil, fmt.Errorf("failed to create AWS session: %w", err)
 	}
 
 	s3Client := s3.New(sess)
 
 	// Ensure bucket exists, create if not
 	logrus.Infof("Checking if bucket %s exists...", c.S3Bucket)
-	if err := createBucketIfNotExists(s3Client, c.S3Bucket); err != nil {
+	if err := createBucketIfNotExists(s3Client, c.S3Bucket, c.S3ExpectedBucketOwner); err != nil {
 		return nil, fmt.Errorf("failed to ensure bucket exists: %w", err)
 	}
 
@@ -386,15 +419,16 @@ func New(c *config) (*RayLogsHandler, error) {
 	logrus.Infof("Clean logdir is %s", logdir)
 
 	return &RayLogsHandler{
-		S3Client:            s3Client,
-		S3Bucket:            c.S3Bucket,
-		SessionDir:          sessionDir,
-		S3RootDir:           c.RootDir,
-		LogDir:              logdir,
-		LogFiles:            make(chan string, 100),
-		RayClusterName:      c.RayClusterName,
-		RayClusterNamespace: c.RayClusterNamespace,
-		RayNodeName:         c.RayNodeName,
+		S3Client:              s3Client,
+		S3Bucket:              c.S3Bucket,
+		S3ExpectedBucketOwner: c.S3ExpectedBucketOwner,
+		SessionDir:            sessionDir,
+		S3RootDir:             c.RootDir,
+		LogDir:                logdir,
+		LogFiles:              make(chan string, 100),
+		RayClusterName:        c.RayClusterName,
+		RayClusterNamespace:   c.RayClusterNamespace,
+		RayNodeName:           c.RayNodeName,
 		HttpClient: &http.Client{
 			Transport: &http.Transport{
 				MaxIdleConns:        100,

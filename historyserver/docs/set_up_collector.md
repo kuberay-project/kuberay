@@ -191,8 +191,11 @@ kubectl apply -f historyserver/config/rayjob-azureblob.yaml
 ```
 
 > [!IMPORTANT]
-> After deploying the Ray cluster, the collector automatically creates a container/bucket named
-> `ray-historyserver` in your storage backend. For RustFS, you can verify this in the RustFS console.
+> After deploying the Ray cluster, the collector automatically creates the configured container/bucket
+> (set to `ray-historyserver` in the local RustFS and Azurite samples). For RustFS, you can verify
+> this in the RustFS console. When using AWS S3, `S3_BUCKET` is required (there is no default); set
+> it to a globally unique bucket name, and optionally set `S3_EXPECTED_BUCKET_OWNER` to your AWS
+> account ID so requests verify bucket ownership.
 
 ![create_bucket](assets/create_bucket.png)
 
