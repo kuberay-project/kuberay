@@ -180,6 +180,15 @@ func TestValidateClusterSpec(t *testing.T) {
 			},
 			expectedError: util.NewInvalidInputError("WorkerNodeSpec 0 MinReplica > MaxReplicas. Please specify a valid value."),
 		},
+		{
+			name: "A nil worker group spec entry",
+			mutate: func(base *api.ClusterSpec) *api.ClusterSpec {
+				clone := proto.Clone(base).(*api.ClusterSpec)
+				clone.WorkerGroupSpec = []*api.WorkerGroupSpec{nil}
+				return clone
+			},
+			expectedError: util.NewInvalidInputError("WorkerNodeSpec 0 is empty. Please specify a valid value."),
+		},
 	}
 	// Execute tests sequentially
 	for _, tc := range tests {
@@ -427,4 +436,28 @@ func TestValidateUpdateServiceRequest(t *testing.T) {
 			}
 		})
 	}
+	require.EqualError(t, server.ValidateUpdateServiceRequest(nil), util.NewInvalidInputError("A non-nil request is expected.").Error())
+}
+
+func TestValidateNilRequestsAndPayloads(t *testing.T) {
+	require.EqualError(t, server.ValidateCreateClusterRequest(nil), util.NewInvalidInputError("A non-nil request is expected.").Error())
+	require.EqualError(
+		t,
+		server.ValidateCreateClusterRequest(&api.CreateClusterRequest{Namespace: "ns"}),
+		util.NewInvalidInputError("Cluster is empty, please input a valid payload.").Error(),
+	)
+
+	require.EqualError(t, server.ValidateCreateComputeTemplateRequest(nil), util.NewInvalidInputError("A non-nil request is expected.").Error())
+	require.EqualError(
+		t,
+		server.ValidateCreateComputeTemplateRequest(&api.CreateComputeTemplateRequest{Namespace: "ns"}),
+		util.NewInvalidInputError("Compute template is empty, please input a valid payload.").Error(),
+	)
+
+	require.EqualError(t, server.ValidateCreateJobRequest(nil), util.NewInvalidInputError("A non-nil request is expected.").Error())
+	require.EqualError(
+		t,
+		server.ValidateCreateJobRequest(&api.CreateRayJobRequest{Namespace: "ns"}),
+		util.NewInvalidInputError("Job is empty, please input a valid payload.").Error(),
+	)
 }
