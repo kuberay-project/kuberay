@@ -2,10 +2,10 @@ package historyserver
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/emicklei/go-restful/v3"
 )
@@ -15,8 +15,6 @@ type metricsHealthResponse struct {
 	Msg    string         `json:"msg"`
 	Data   map[string]any `json:"data"`
 }
-
-var metricsHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
 func writeMetricsHealth(resp *restful.Response, result bool, message string, data map[string]any) {
 	_ = resp.WriteAsJson(metricsHealthResponse{Result: result, Msg: message, Data: data})
@@ -47,13 +45,14 @@ func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restfu
 		writeMetricsHealth(resp, false, "Grafana healthcheck failed", nil)
 		return
 	}
-	upstream, err := metricsHTTPClient.Do(probe)
+	upstream, err := s.metricsHTTPClient.Do(probe)
 	if err != nil {
 		writeMetricsHealth(resp, false, "Grafana healthcheck failed", nil)
 		return
 	}
 	defer upstream.Body.Close()
 	if upstream.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, upstream.Body)
 		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"status": upstream.StatusCode})
 		return
 	}
@@ -64,12 +63,8 @@ func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restfu
 		writeMetricsHealth(resp, false, "Grafana healthcheck failed. Database not ok.", nil)
 		return
 	}
-	iframeHost := cfg.GrafanaIframeHost
-	if iframeHost == "" {
-		iframeHost = cfg.GrafanaHost
-	}
 	writeMetricsHealth(resp, true, "Grafana running", map[string]any{
-		"grafanaHost":          iframeHost,
+		"grafanaHost":          cfg.GrafanaIframeHost,
 		"grafanaOrgId":         cfg.GrafanaOrgID,
 		"sessionName":          req.Attribute(COOKIE_SESSION_NAME_KEY).(string),
 		"dashboardUids":        cfg.DashboardUIDs,
@@ -100,13 +95,14 @@ func (s *ServerHandler) archivedPrometheusHealth(req *restful.Request, resp *res
 	for name, value := range s.metricsConfig.PrometheusHeaders {
 		probe.Header.Set(name, value)
 	}
-	upstream, err := metricsHTTPClient.Do(probe)
+	upstream, err := s.metricsHTTPClient.Do(probe)
 	if err != nil {
 		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
 		return
 	}
 	defer upstream.Body.Close()
 	if upstream.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, upstream.Body)
 		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", map[string]any{"status": upstream.StatusCode})
 		return
 	}

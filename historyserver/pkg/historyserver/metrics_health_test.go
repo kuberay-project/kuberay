@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"testing"
 
 	"github.com/emicklei/go-restful/v3"
@@ -31,7 +32,7 @@ func TestArchivedGrafanaHealth(t *testing.T) {
 			cfg := DefaultMetricsConfig()
 			cfg.GrafanaHost = grafana.URL
 			cfg.GrafanaIframeHost = "https://grafana.example.com"
-			handler := &ServerHandler{metricsConfig: cfg}
+			handler := &ServerHandler{metricsConfig: cfg, metricsHTTPClient: grafana.Client()}
 			req := restful.NewRequest(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/grafana_health", nil))
 			req.SetAttribute(COOKIE_SESSION_NAME_KEY, "archived-session")
 			req.SetAttribute(COOKIE_CLUSTER_NAME_KEY, "archived-cluster")
@@ -89,7 +90,7 @@ func TestArchivedPrometheusHealth(t *testing.T) {
 			cfg := DefaultMetricsConfig()
 			cfg.PrometheusHost = prometheus.URL
 			cfg.PrometheusHeaders = map[string]string{"X-Test-Token": "secret"}
-			handler := &ServerHandler{metricsConfig: cfg}
+			handler := &ServerHandler{metricsConfig: cfg, metricsHTTPClient: prometheus.Client()}
 			req := restful.NewRequest(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/prometheus_health", nil))
 			req.SetAttribute(COOKIE_SESSION_NAME_KEY, "archived-session")
 			recorder := httptest.NewRecorder()
@@ -102,5 +103,29 @@ func TestArchivedPrometheusHealth(t *testing.T) {
 				t.Fatalf("unexpected response: %+v", got)
 			}
 		})
+	}
+}
+
+func TestArchivedMetricsReuseConnectionAfterError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	handler := &ServerHandler{
+		metricsConfig:     MetricsConfig{GrafanaHost: upstream.URL, PrometheusHost: upstream.URL},
+		metricsHTTPClient: upstream.Client(),
+	}
+
+	// Each probe after the first should reuse the previous probe's connection.
+	for i, probe := range []restful.RouteFunction{handler.archivedGrafanaHealth, handler.archivedPrometheusHealth, handler.archivedGrafanaHealth} {
+		reused := false
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		})
+		req := restful.NewRequest(httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
+		probe(req, restful.NewResponse(httptest.NewRecorder()))
+		if i > 0 && !reused {
+			t.Errorf("probe %d did not reuse the connection after a 503 response", i+1)
+		}
 	}
 }

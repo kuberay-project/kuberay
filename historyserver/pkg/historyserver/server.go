@@ -28,6 +28,7 @@ type ServerHandler struct {
 	useAuthTokenMode   bool
 	enableLiveClusters bool
 	metricsConfig      MetricsConfig
+	metricsHTTPClient  *http.Client
 }
 
 func NewServerHandler(
@@ -54,6 +55,7 @@ func NewServerHandler(
 		useAuthTokenMode:   useAuthTokenMode,
 		enableLiveClusters: enableLiveClusters,
 		metricsConfig:      metricsConfig,
+		metricsHTTPClient:  &http.Client{Timeout: 5 * time.Second},
 	}
 
 	if len(clientManager.configs) > 0 {

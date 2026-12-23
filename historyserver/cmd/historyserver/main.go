@@ -57,6 +57,9 @@ func main() {
 	flag.StringVar(&sessionCacheMaxMemory, "session-cache-max-memory", historyserver.DefaultSessionCacheMaxMemory, `Soft cap on memory held by cached snapshots, as a Kubernetes quantity (e.g. "1Gi"); tune under pod memory. "0" disables the bound.`)
 	flag.DurationVar(&sessionCacheTTL, "session-cache-ttl", historyserver.DefaultSessionCacheTTL, "How long a dead-session snapshot stays cached after last access. 0 disables TTL.")
 	flag.Parse()
+	if metricsConfig.GrafanaIframeHost == "" {
+		metricsConfig.GrafanaIframeHost = metricsConfig.GrafanaHost
+	}
 	if err := metricsConfig.ParseJSON(dashboardUIDs, prometheusHeaders); err != nil {
 		logrus.Fatalf("Invalid metrics configuration: %v", err)
 	}
