@@ -135,7 +135,7 @@ func testClusterSessionKeyFor(sessionName string) string {
 // testSnapshot builds a minimal snapshot.
 func testSnapshot(clusterSessionKey string) *eventserver.SessionSnapshot {
 	return &eventserver.SessionSnapshot{
-		SessionKey: clusterSessionKey,
+		ClusterSessionKey: clusterSessionKey,
 	}
 }
 
@@ -323,8 +323,8 @@ func TestGetSnapshot_PutThenGet(t *testing.T) {
 	if !ok {
 		t.Fatal("GetSnapshot: ok=false")
 	}
-	if got.SessionKey != stored.SessionKey {
-		t.Fatalf("SessionKey: got %q, want %q", got.SessionKey, stored.SessionKey)
+	if got.ClusterSessionKey != stored.ClusterSessionKey {
+		t.Fatalf("ClusterSessionKey: got %q, want %q", got.ClusterSessionKey, stored.ClusterSessionKey)
 	}
 }
 
@@ -563,7 +563,7 @@ func TestCache_ByteBudgetKeepsOversizedSoleEntry(t *testing.T) {
 // TODO(jiangjiawei1103): Move to test data.
 func richSnapshot(clusterSessionKey string) *eventserver.SessionSnapshot {
 	return &eventserver.SessionSnapshot{
-		SessionKey: clusterSessionKey,
+		ClusterSessionKey: clusterSessionKey,
 		Tasks: []eventtypes.Task{
 			{
 				TaskID: "task-e2e-1111", TaskAttempt: 0, JobID: "job-e2e-aaaa",
@@ -672,7 +672,7 @@ func TestRevalidate_ReloadsAfterSecondDeadSighting(t *testing.T) {
 
 	snap, ok := sl.GetSnapshot(key)
 	require.True(t, ok)
-	require.Equal(t, "fresh", snap.SessionKey)
+	require.Equal(t, "fresh", snap.ClusterSessionKey)
 	entry, _ := sl.cache.Peek(key)
 	entry.livenessMu.Lock()
 	defer entry.livenessMu.Unlock()
@@ -696,7 +696,7 @@ func TestReload_KeepsRevalidationUntilBackgroundReload(t *testing.T) {
 	_, err := sl.Reload(context.Background(), testClusterInfo())
 	require.NoError(t, err)
 	snap, _ := sl.GetSnapshot(key)
-	require.Equal(t, "reload-1", snap.SessionKey)
+	require.Equal(t, "reload-1", snap.ClusterSessionKey)
 
 	// The manual reload was the first sighting, so one more NotFound reloads.
 	expireLivenessThrottle(t, sl)
@@ -705,7 +705,7 @@ func TestReload_KeepsRevalidationUntilBackgroundReload(t *testing.T) {
 	require.Equal(t, int32(2), reloads.Load())
 
 	snap, _ = sl.GetSnapshot(key)
-	require.Equal(t, "reload-2", snap.SessionKey)
+	require.Equal(t, "reload-2", snap.ClusterSessionKey)
 	entry, _ := sl.cache.Peek(key)
 	entry.livenessMu.Lock()
 	defer entry.livenessMu.Unlock()
@@ -753,7 +753,7 @@ func TestRevalidate_ReloadFailureKeepsStaleSnapshot(t *testing.T) {
 	snap, ok := sl.GetSnapshot(key)
 	require.True(t, ok)
 	// Still returns the stale snapshot because the reload failed.
-	require.Equal(t, "stale", snap.SessionKey)
+	require.Equal(t, "stale", snap.ClusterSessionKey)
 	entry, _ := sl.cache.Peek(key)
 	entry.livenessMu.Lock()
 	defer entry.livenessMu.Unlock()
@@ -788,5 +788,5 @@ func TestRevalidate_CheckErrorKeepsGracePeriod(t *testing.T) {
 	// Reload is still triggered, so we get fresh data.
 	snap, ok := sl.GetSnapshot(key)
 	require.True(t, ok)
-	require.Equal(t, "fresh", snap.SessionKey)
+	require.Equal(t, "fresh", snap.ClusterSessionKey)
 }
