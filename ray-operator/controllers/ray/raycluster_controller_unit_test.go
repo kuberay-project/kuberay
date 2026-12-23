@@ -29,6 +29,7 @@ import (
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	. "github.com/onsi/ginkgo/v2"
+	routev1 "github.com/openshift/api/route/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -4617,6 +4618,11 @@ func TestReconcileIngressKubernetesSkipsUnownedIngress(t *testing.T) {
 		Client:   fakeClient,
 		Recorder: &events.FakeRecorder{},
 		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressClasses:     []string{"*"},
+			AllowedIngressHostPattern: "*",
+		},
 	}
 
 	err := r.reconcileIngressKubernetes(ctx, cluster)
@@ -4653,7 +4659,7 @@ func TestReconcileIngressKubernetesUpdatesOwnedIngressAmongUnowned(t *testing.T)
 	cluster.UID = "raycluster-uid"
 
 	// The owned dashboard Ingress, with a stale spec.
-	ownedIngress, err := common.BuildIngressForHeadService(context.TODO(), *cluster)
+	ownedIngress, err := common.BuildIngressForHeadService(context.TODO(), *cluster, nil)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(cluster, ownedIngress, newScheme))
 	ownedIngress.Spec.Rules[0].Host = "stale-host.example.com"
@@ -4682,12 +4688,17 @@ func TestReconcileIngressKubernetesUpdatesOwnedIngressAmongUnowned(t *testing.T)
 		Client:   fakeClient,
 		Recorder: &events.FakeRecorder{},
 		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressClasses:     []string{"*"},
+			AllowedIngressHostPattern: "*",
+		},
 	}
 
 	err = r.reconcileIngressKubernetes(ctx, cluster)
 	require.NoError(t, err)
 
-	desired, err := common.BuildIngressForHeadService(ctx, *cluster)
+	desired, err := common.BuildIngressForHeadService(ctx, *cluster, nil)
 	require.NoError(t, err)
 
 	// The owned Ingress must be reconciled even though another labeled Ingress exists.
@@ -4715,7 +4726,7 @@ func TestReconcileIngressKubernetesUpdatesOwnedIngress(t *testing.T) {
 
 	// Seed an Ingress that IS owned by this RayCluster but has a stale spec; the
 	// operator should reconcile it back to the desired dashboard configuration.
-	ownedIngress, err := common.BuildIngressForHeadService(context.TODO(), *cluster)
+	ownedIngress, err := common.BuildIngressForHeadService(context.TODO(), *cluster, nil)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(cluster, ownedIngress, newScheme))
 	ownedIngress.Spec.Rules[0].Host = "stale-host.example.com"
@@ -4728,12 +4739,17 @@ func TestReconcileIngressKubernetesUpdatesOwnedIngress(t *testing.T) {
 		Client:   fakeClient,
 		Recorder: &events.FakeRecorder{},
 		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressClasses:     []string{"*"},
+			AllowedIngressHostPattern: "*",
+		},
 	}
 
 	err = r.reconcileIngressKubernetes(ctx, cluster)
 	require.NoError(t, err)
 
-	desired, err := common.BuildIngressForHeadService(ctx, *cluster)
+	desired, err := common.BuildIngressForHeadService(ctx, *cluster, nil)
 	require.NoError(t, err)
 
 	updated := &networkingv1.Ingress{}
@@ -4755,7 +4771,7 @@ func TestReconcileIngressKubernetesFindsOwnedIngressByNameWhenLabelsDrift(t *tes
 	// An owned Ingress whose ray.io/cluster label has drifted (removed), so the
 	// label selector won't return it. The operator should still find it by its
 	// deterministic name and reconcile it instead of creating a duplicate.
-	ownedIngress, err := common.BuildIngressForHeadService(context.TODO(), *cluster)
+	ownedIngress, err := common.BuildIngressForHeadService(context.TODO(), *cluster, nil)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(cluster, ownedIngress, newScheme))
 	delete(ownedIngress.Labels, utils.RayClusterLabelKey)
@@ -4769,6 +4785,11 @@ func TestReconcileIngressKubernetesFindsOwnedIngressByNameWhenLabelsDrift(t *tes
 		Client:   fakeClient,
 		Recorder: &events.FakeRecorder{},
 		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressClasses:     []string{"*"},
+			AllowedIngressHostPattern: "*",
+		},
 	}
 
 	err = r.reconcileIngressKubernetes(ctx, cluster)
@@ -4780,7 +4801,7 @@ func TestReconcileIngressKubernetesFindsOwnedIngressByNameWhenLabelsDrift(t *tes
 	assert.Len(t, allIngresses.Items, 1, "operator must not create a duplicate when the owned Ingress is found by name")
 
 	// The existing owned Ingress should have been reconciled to the desired spec.
-	desired, err := common.BuildIngressForHeadService(ctx, *cluster)
+	desired, err := common.BuildIngressForHeadService(ctx, *cluster, nil)
 	require.NoError(t, err)
 	updated := &networkingv1.Ingress{}
 	err = fakeClient.Get(ctx, types.NamespacedName{Name: ownedIngress.Name, Namespace: ownedIngress.Namespace}, updated)
@@ -4814,6 +4835,11 @@ func TestReconcileIngressKubernetesFindsOwnedIngressWhenNameIsShortened(t *testi
 		Client:   fakeClient,
 		Recorder: &events.FakeRecorder{},
 		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressClasses:     []string{"*"},
+			AllowedIngressHostPattern: "*",
+		},
 	}
 
 	require.NoError(t, r.reconcileIngressKubernetes(ctx, cluster))
@@ -4866,6 +4892,11 @@ func TestReconcileIngressKubernetesSkipsUnownedIngressWithGeneratedName(t *testi
 		Client:   fakeClient,
 		Recorder: recorder,
 		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressClasses:     []string{"*"},
+			AllowedIngressHostPattern: "*",
+		},
 	}
 
 	err := r.reconcileIngressKubernetes(ctx, cluster)
@@ -5400,4 +5431,288 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 
 	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
 	assert.False(t, fakeScheduler.cleanupCalled, "a running RayCluster must keep its reserved capacity")
+}
+
+func TestReconcileIngressDisabledByDefaultSkipsClientCalls(t *testing.T) {
+	setupTest(t)
+
+	for _, isOpenShift := range []bool{false, true} {
+		name := "kubernetes"
+		expectedReason := string(utils.FailedToCreateIngress)
+		if isOpenShift {
+			name = "openshift"
+			expectedReason = string(utils.FailedToCreateRoute)
+		}
+		t.Run(name, func(t *testing.T) {
+			newScheme := runtime.NewScheme()
+			require.NoError(t, rayv1.AddToScheme(newScheme))
+			require.NoError(t, networkingv1.AddToScheme(newScheme))
+			require.NoError(t, routev1.Install(newScheme))
+
+			cluster := testRayCluster.DeepCopy()
+			cluster.UID = "raycluster-uid"
+			cluster.Spec.HeadGroupSpec.EnableIngress = new(true)
+
+			var getCalls, listCalls int
+			fakeClient := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithRuntimeObjects(cluster).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						getCalls++
+						return c.Get(ctx, key, obj, opts...)
+					},
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						listCalls++
+						return c.List(ctx, list, opts...)
+					},
+				}).
+				Build()
+
+			recorder := events.NewFakeRecorder(10)
+			r := &RayClusterReconciler{
+				Client:   fakeClient,
+				Recorder: recorder,
+				Scheme:   newScheme,
+				options: RayClusterReconcilerOptions{
+					IsOpenShift: isOpenShift,
+				},
+			}
+
+			require.NoError(t, r.reconcileIngress(t.Context(), cluster))
+			assert.Zero(t, getCalls, "must not call Get when ingress creation is disabled")
+			assert.Zero(t, listCalls, "must not call List when ingress creation is disabled")
+
+			select {
+			case event := <-recorder.Events:
+				assert.Contains(t, event, expectedReason)
+				assert.Contains(t, event, "--enable-ingress-creation")
+			default:
+				t.Fatalf("expected warning event %s", expectedReason)
+			}
+		})
+	}
+}
+
+func TestReconcileIngressKubernetesPolicyRejectionSkipsGet(t *testing.T) {
+	setupTest(t)
+
+	testcases := []struct {
+		name        string
+		annotations map[string]string
+		opts        *rayv1.IngressOptions
+		classes     []string
+		hostPattern string
+		errContains string
+	}{
+		{
+			name:        "empty allowed classes",
+			annotations: map[string]string{common.IngressClassAnnotationKey: "nginx"},
+			opts:        &rayv1.IngressOptions{Host: new("app.default.example.com")},
+			hostPattern: "*",
+			errContains: "--allowed-ingress-classes",
+		},
+		{
+			name:        "empty host pattern",
+			annotations: map[string]string{common.IngressClassAnnotationKey: "nginx"},
+			opts:        &rayv1.IngressOptions{Host: new("app.default.example.com")},
+			classes:     []string{"nginx"},
+			errContains: "--allowed-ingress-host-pattern",
+		},
+		{
+			name:        "disallowed class",
+			annotations: map[string]string{common.IngressClassAnnotationKey: "other"},
+			opts:        &rayv1.IngressOptions{Host: new("app.default.example.com")},
+			classes:     []string{"nginx"},
+			hostPattern: "*.{namespace}.example.com",
+			errContains: "not in allowedIngressClasses",
+		},
+		{
+			name:        "disallowed host",
+			annotations: map[string]string{common.IngressClassAnnotationKey: "nginx"},
+			opts:        &rayv1.IngressOptions{Host: new("app.other-ns.example.com")},
+			classes:     []string{"nginx"},
+			hostPattern: "*.{namespace}.example.com",
+			errContains: "does not match",
+		},
+		{
+			name:        "disallowed tls host",
+			annotations: map[string]string{common.IngressClassAnnotationKey: "nginx"},
+			opts: &rayv1.IngressOptions{
+				Host: new("app.default.example.com"),
+				TLS:  []networkingv1.IngressTLS{{Hosts: []string{"app.other-ns.example.com"}}},
+			},
+			classes:     []string{"nginx"},
+			hostPattern: "*.{namespace}.example.com",
+			errContains: "tls[0].hosts[0]",
+		},
+		{
+			name:        "invalid path",
+			annotations: map[string]string{common.IngressClassAnnotationKey: "nginx"},
+			opts:        &rayv1.IngressOptions{Host: new("app.default.example.com"), Path: new("no-slash")},
+			classes:     []string{"*"},
+			hostPattern: "*",
+			errContains: "must start with '/'",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			newScheme := runtime.NewScheme()
+			require.NoError(t, rayv1.AddToScheme(newScheme))
+			require.NoError(t, networkingv1.AddToScheme(newScheme))
+
+			cluster := testRayCluster.DeepCopy()
+			cluster.UID = "raycluster-uid"
+			cluster.Annotations = tc.annotations
+			cluster.Spec.HeadGroupSpec.EnableIngress = new(true)
+			cluster.Spec.HeadGroupSpec.IngressOptions = tc.opts
+
+			var getCalls int
+			fakeClient := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithRuntimeObjects(cluster).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						getCalls++
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			recorder := events.NewFakeRecorder(10)
+			r := &RayClusterReconciler{
+				Client:   fakeClient,
+				Recorder: recorder,
+				Scheme:   newScheme,
+				options: RayClusterReconcilerOptions{
+					EnableIngressCreation:     true,
+					AllowedIngressClasses:     tc.classes,
+					AllowedIngressHostPattern: tc.hostPattern,
+				},
+			}
+
+			require.NoError(t, r.reconcileIngress(t.Context(), cluster))
+			assert.Zero(t, getCalls, "must not call Get when ingress options fail policy validation")
+
+			select {
+			case event := <-recorder.Events:
+				assert.Contains(t, event, string(utils.FailedToCreateIngress))
+				assert.Contains(t, event, tc.errContains)
+			default:
+				t.Fatal("expected warning event for rejected ingress configuration")
+			}
+		})
+	}
+}
+
+func TestReconcileIngressKubernetesStripsDisallowedAnnotationsAndNoLoopOnEmpty(t *testing.T) {
+	setupTest(t)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, networkingv1.AddToScheme(newScheme))
+
+	cluster := testRayCluster.DeepCopy()
+	cluster.UID = "raycluster-uid"
+	cluster.Annotations = map[string]string{
+		common.IngressClassAnnotationKey:                   "nginx",
+		"nginx.ingress.kubernetes.io/ssl-redirect":         "true",
+		"example.com/disallowed":                           "value",
+		"kubectl.kubernetes.io/last-applied-configuration": "{}",
+	}
+	cluster.Spec.HeadGroupSpec.EnableIngress = new(true)
+	cluster.Spec.HeadGroupSpec.IngressOptions = &rayv1.IngressOptions{
+		Host: new("dash." + cluster.Namespace + ".example.com"),
+	}
+
+	existing, err := common.BuildIngressForHeadService(t.Context(), *cluster, []string{"*"})
+	require.NoError(t, err)
+	require.NoError(t, controllerutil.SetControllerReference(cluster, existing, newScheme))
+	require.Contains(t, existing.Annotations, "example.com/disallowed")
+
+	var updateCalls int
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithRuntimeObjects(cluster, existing).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updateCalls++
+				return c.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &RayClusterReconciler{
+		Client:   fakeClient,
+		Recorder: events.NewFakeRecorder(10),
+		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			EnableIngressCreation:     true,
+			AllowedIngressAnnotations: []string{"nginx.ingress.kubernetes.io/ssl-redirect"},
+			AllowedIngressClasses:     []string{"nginx"},
+			AllowedIngressHostPattern: "*.{namespace}.example.com",
+		},
+	}
+
+	// First reconcile strips disallowed annotations while keeping the allowed one.
+	require.NoError(t, r.reconcileIngress(t.Context(), cluster))
+	assert.Equal(t, 1, updateCalls)
+
+	updated := &networkingv1.Ingress{}
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(existing), updated))
+	assert.Equal(t, map[string]string{"nginx.ingress.kubernetes.io/ssl-redirect": "true"}, updated.Annotations)
+
+	// Reconciling with empty allow-list clears annotations once, then does not update again (nil vs empty map).
+	r.options.AllowedIngressAnnotations = nil
+	require.NoError(t, r.reconcileIngress(t.Context(), cluster))
+	assert.Equal(t, 2, updateCalls)
+
+	require.NoError(t, r.reconcileIngress(t.Context(), cluster))
+	assert.Equal(t, 2, updateCalls, "second reconcile with empty annotations must not trigger another update")
+
+	// Also verify ingressNeedsUpdate treats non-nil empty map and nil as equal.
+	updated.Annotations = map[string]string{}
+	desired, err := common.BuildIngressForHeadService(t.Context(), *cluster, nil)
+	require.NoError(t, err)
+	assert.Nil(t, desired.Annotations)
+	assert.False(t, ingressNeedsUpdate(updated, desired))
+}
+
+func TestReconcileRouteOpenShiftFiltersAnnotationsWithoutClassOrHostPolicy(t *testing.T) {
+	setupTest(t)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, routev1.Install(newScheme))
+
+	cluster := testRayCluster.DeepCopy()
+	cluster.UID = "raycluster-uid"
+	cluster.Annotations = map[string]string{
+		"haproxy.router.openshift.io/timeout": "60s",
+		"example.com/disallowed":              "value",
+	}
+	cluster.Spec.HeadGroupSpec.EnableIngress = new(true)
+
+	fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(cluster).Build()
+	r := &RayClusterReconciler{
+		Client:   fakeClient,
+		Recorder: events.NewFakeRecorder(10),
+		Scheme:   newScheme,
+		options: RayClusterReconcilerOptions{
+			IsOpenShift:               true,
+			EnableIngressCreation:     true,
+			AllowedIngressAnnotations: []string{"haproxy.router.openshift.io/timeout"},
+			// Intentionally empty: OpenShift Routes do not use IngressClass or ingressOptions.host.
+			AllowedIngressClasses:     nil,
+			AllowedIngressHostPattern: "",
+		},
+	}
+
+	require.NoError(t, r.reconcileIngress(t.Context(), cluster))
+
+	routes := &routev1.RouteList{}
+	require.NoError(t, fakeClient.List(t.Context(), routes, client.InNamespace(cluster.Namespace)))
+	require.Len(t, routes.Items, 1)
+	assert.Equal(t, map[string]string{"haproxy.router.openshift.io/timeout": "60s"}, routes.Items[0].Annotations)
 }

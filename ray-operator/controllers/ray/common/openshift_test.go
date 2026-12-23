@@ -40,7 +40,7 @@ var instanceWithRouteEnabled = &rayv1.RayCluster{
 }
 
 func TestBuildRouteForHeadService(t *testing.T) {
-	route, err := BuildRouteForHeadService(*instanceWithRouteEnabled)
+	route, err := BuildRouteForHeadService(*instanceWithRouteEnabled, nil)
 	require.NoError(t, err)
 
 	// Test name
@@ -54,4 +54,24 @@ func TestBuildRouteForHeadService(t *testing.T) {
 
 	// Test Service port
 	assert.Equal(t, intstr.FromInt(8265), route.Spec.Port.TargetPort)
+
+	// Empty allow-list yields nil annotations
+	assert.Nil(t, route.Annotations)
+}
+
+func TestBuildRouteForHeadServiceAnnotationFiltering(t *testing.T) {
+	cluster := instanceWithRouteEnabled.DeepCopy()
+	cluster.Annotations = map[string]string{
+		IngressClassAnnotationKey:             "nginx",
+		"haproxy.router.openshift.io/timeout": "60s",
+		"example.com/extra":                   "value",
+	}
+
+	route, err := BuildRouteForHeadService(*cluster, []string{"haproxy.router.openshift.io/timeout"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"haproxy.router.openshift.io/timeout": "60s"}, route.Annotations)
+
+	routeAll, err := BuildRouteForHeadService(*cluster, []string{"*"})
+	require.NoError(t, err)
+	assert.Equal(t, cluster.Annotations, routeAll.Annotations)
 }

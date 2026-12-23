@@ -111,6 +111,27 @@ type Configuration struct {
 	// AllowedNodeLabels lists the node label keys worker groups may deliver through workerGroupSpecs[].labelRefs.
 	// Empty rejects every mapping and disables delivery.
 	AllowedNodeLabels []string `json:"allowedNodeLabels,omitempty"`
+
+	// EnableIngressCreation enables operator-managed Ingress and OpenShift Route creation and updates
+	// when a RayCluster sets spec.headGroupSpec.enableIngress to true. Defaults to false.
+	EnableIngressCreation bool `json:"enableIngressCreation,omitempty"`
+
+	// AllowedIngressAnnotations lists exact RayCluster annotation keys copied to operator-managed
+	// Ingress and OpenShift Route resources, or ["*"] to copy all keys (still excluding
+	// kubernetes.io/ingress.class on Ingress). Empty copies no annotations.
+	AllowedIngressAnnotations []string `json:"allowedIngressAnnotations,omitempty"`
+
+	// AllowedIngressClasses lists exact IngressClass names allowed in kubernetes.io/ingress.class
+	// for operator-managed Kubernetes Ingresses, or ["*"] to allow any class (including omitted class).
+	// Empty disallows all Kubernetes Ingresses when EnableIngressCreation is true.
+	AllowedIngressClasses []string `json:"allowedIngressClasses,omitempty"`
+
+	// AllowedIngressHostPattern specifies the allowed host pattern for ingressOptions.host and
+	// ingressOptions.tls[].hosts on operator-managed Kubernetes Ingresses. Supports exact hosts,
+	// {namespace} and {name} placeholders, an optional single leading "*." (e.g.
+	// "*.{namespace}.example.com"), or "*" to allow any host (including omitted host).
+	// Empty disallows all Kubernetes Ingresses when EnableIngressCreation is true.
+	AllowedIngressHostPattern string `json:"allowedIngressHostPattern,omitempty"`
 }
 
 // NodeEventForwarderConfiguration specifies options for the Node Event Forwarder.

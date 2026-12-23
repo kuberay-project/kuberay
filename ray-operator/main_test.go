@@ -10,6 +10,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	configapi "github.com/ray-project/kuberay/ray-operator/apis/config/v1alpha1"
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 )
 
 func Test_decodeConfig(t *testing.T) {
@@ -383,6 +384,36 @@ allowedNodeLabels:
 			},
 			expectErr: false,
 		},
+		{
+			name: "config with ingress creation controls",
+			configData: `apiVersion: config.ray.io/v1alpha1
+kind: Configuration
+enableIngressCreation: true
+allowedIngressAnnotations:
+- nginx.ingress.kubernetes.io/ssl-redirect
+allowedIngressClasses:
+- nginx
+allowedIngressHostPattern: "*.{namespace}.example.com"
+`,
+			expectedConfig: configapi.Configuration{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Configuration",
+					APIVersion: "config.ray.io/v1alpha1",
+				},
+				MetricsAddr:               ":8080",
+				ProbeAddr:                 ":8082",
+				EnableLeaderElection:      new(true),
+				ReconcileConcurrency:      1,
+				CollectorImage:            configapi.DefaultCollectorImage,
+				QPS:                       ptr.To(configapi.DefaultQPS),
+				Burst:                     ptr.To(configapi.DefaultBurst),
+				EnableIngressCreation:     true,
+				AllowedIngressAnnotations: []string{"nginx.ingress.kubernetes.io/ssl-redirect"},
+				AllowedIngressClasses:     []string{"nginx"},
+				AllowedIngressHostPattern: "*.{namespace}.example.com",
+			},
+			expectErr: false,
+		},
 	}
 
 	for _, testcase := range testcases {
@@ -410,6 +441,40 @@ allowedNodeLabels:
 				t.Logf("actual config: %v", config)
 				t.Logf("expected config: %v", testcase.expectedConfig)
 				t.Error("unexpected config")
+			}
+		})
+	}
+}
+
+func Test_splitCommaSeparatedWithEmpty(t *testing.T) {
+	testcases := []struct {
+		name      string
+		input     string
+		want      []string
+		wantValid bool
+	}{
+		{name: "empty raw string", input: "", want: nil, wantValid: true},
+		{name: "single item", input: "nginx", want: []string{"nginx"}, wantValid: true},
+		{name: "trimmed items", input: "nginx, internal", want: []string{"nginx", "internal"}, wantValid: true},
+		{name: "wildcard", input: "*", want: []string{"*"}, wantValid: true},
+		{name: "whitespace only", input: "   ", want: []string{""}, wantValid: false},
+		{name: "empty middle element", input: "a,,b", want: []string{"a", "", "b"}, wantValid: false},
+		{name: "blank middle element", input: "a, ,b", want: []string{"a", "", "b"}, wantValid: false},
+		{name: "leading comma", input: ",a", want: []string{"", "a"}, wantValid: false},
+		{name: "trailing comma", input: "a,", want: []string{"a", ""}, wantValid: false},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := splitCommaSeparatedWithEmpty(tc.input)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+			err := utils.ValidateIngressConfig(nil, got, "")
+			if tc.wantValid && err != nil {
+				t.Fatalf("expected valid config, got error: %v", err)
+			}
+			if !tc.wantValid && err == nil {
+				t.Fatalf("expected validation error for %#v, got nil", got)
 			}
 		})
 	}

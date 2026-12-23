@@ -74,18 +74,22 @@ type RayClusterReconciler struct {
 }
 
 type RayClusterReconcilerOptions struct {
-	RayClusterMetricsManager *metrics.RayClusterMetricsManager
-	BatchSchedulerManager    *batchscheduler.SchedulerManager
-	HeadSidecarContainers    []corev1.Container
-	WorkerSidecarContainers  []corev1.Container
-	DefaultContainerEnvs     []corev1.EnvVar
-	DefaultPodAnnotations    map[string]string
-	DefaultPodLabels         map[string]string
-	AllowedNodeLabels        []string
-	CollectorImage           string
-	IsOpenShift              bool
-	UseIngressOnOpenShift    bool
-	CertManagerAvailable     bool
+	RayClusterMetricsManager  *metrics.RayClusterMetricsManager
+	BatchSchedulerManager     *batchscheduler.SchedulerManager
+	HeadSidecarContainers     []corev1.Container
+	WorkerSidecarContainers   []corev1.Container
+	DefaultContainerEnvs      []corev1.EnvVar
+	DefaultPodAnnotations     map[string]string
+	DefaultPodLabels          map[string]string
+	AllowedNodeLabels         []string
+	AllowedIngressAnnotations []string
+	AllowedIngressClasses     []string
+	AllowedIngressHostPattern string
+	CollectorImage            string
+	EnableIngressCreation     bool
+	IsOpenShift               bool
+	UseIngressOnOpenShift     bool
+	CertManagerAvailable      bool
 }
 
 // Reconcile reads that state of the cluster for a RayCluster object and makes changes based on it
@@ -521,6 +525,18 @@ func (r *RayClusterReconciler) reconcileIngress(ctx context.Context, instance *r
 	if instance.Spec.HeadGroupSpec.EnableIngress == nil || !*instance.Spec.HeadGroupSpec.EnableIngress {
 		return nil
 	}
+	if !r.options.EnableIngressCreation {
+		if r.shouldCreateOpenShiftRoute() {
+			logger.Info("Skipping Route creation because ingress creation is disabled", "clusterNamespace", instance.Namespace, "clusterName", instance.Name)
+			r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateRoute), string(utils.CreateAction),
+				"Skipping route creation for %s/%s: operator ingress creation is disabled (enable with --enable-ingress-creation)", instance.Namespace, instance.Name)
+			return nil
+		}
+		logger.Info("Skipping Ingress creation because ingress creation is disabled", "clusterNamespace", instance.Namespace, "clusterName", instance.Name)
+		r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateIngress), string(utils.CreateAction),
+			"Skipping ingress creation for %s/%s: operator ingress creation is disabled (enable with --enable-ingress-creation)", instance.Namespace, instance.Name)
+		return nil
+	}
 
 	if r.shouldCreateOpenShiftRoute() {
 		return r.reconcileRouteOpenShift(ctx, instance)
@@ -542,7 +558,7 @@ func (r *RayClusterReconciler) reconcileRouteOpenShift(ctx context.Context, inst
 	}
 
 	if len(headRoutes.Items) == 0 {
-		route, err := common.BuildRouteForHeadService(*instance)
+		route, err := common.BuildRouteForHeadService(*instance, r.options.AllowedIngressAnnotations)
 		if err != nil {
 			return err
 		}
@@ -562,7 +578,14 @@ func (r *RayClusterReconciler) reconcileRouteOpenShift(ctx context.Context, inst
 func (r *RayClusterReconciler) reconcileIngressKubernetes(ctx context.Context, instance *rayv1.RayCluster) error {
 	logger := ctrl.LoggerFrom(ctx)
 
-	desiredIngress, err := common.BuildIngressForHeadService(ctx, *instance)
+	if err := utils.ValidateIngressForPolicy(instance, r.options.AllowedIngressClasses, r.options.AllowedIngressHostPattern); err != nil {
+		logger.Info("Skipping Ingress reconciliation due to operator configuration", "clusterNamespace", instance.Namespace, "clusterName", instance.Name, "reason", err.Error())
+		r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateIngress), string(utils.CreateAction),
+			"Skipping ingress reconciliation for %s/%s: %v", instance.Namespace, instance.Name, err)
+		return nil
+	}
+
+	desiredIngress, err := common.BuildIngressForHeadService(ctx, *instance, r.options.AllowedIngressAnnotations)
 	if err != nil {
 		return err
 	}
