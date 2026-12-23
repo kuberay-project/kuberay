@@ -1148,10 +1148,8 @@ func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) fun
 	}
 }
 
-// doNotFollowRedirects returns 3xx responses as they are instead of following them.
-// The Ray head runs a user-supplied image and can redirect anywhere, so following a redirect
-// would let it choose where the operator sends requests. In Kubernetes proxy mode the manager's
-// transport would also attach the operator's credentials to the redirected request.
+// doNotFollowRedirects prevents user-controlled Ray heads from redirecting
+// operator requests and potentially leaking operator credentials in proxy mode.
 func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
