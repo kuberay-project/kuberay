@@ -382,6 +382,44 @@ func TestGetHeadGroupServiceAccountName(t *testing.T) {
 			want: "my-service-account",
 		},
 		{
+			name: "Ray cluster with numeric-prefixed head group service account",
+			input: &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "raycluster-sample",
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								ServiceAccountName: "123-example",
+							},
+						},
+					},
+				},
+			},
+			want: "123-example",
+		},
+		{
+			name: "Ray cluster with long head group service account",
+			input: &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "raycluster-sample",
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								ServiceAccountName: "1234567890-my-very-long-eks-irsa-service-account-name-exceeds-50-chars",
+							},
+						},
+					},
+				},
+			},
+			want: "1234567890-my-very-long-eks-irsa-service-account-name-exceeds-50-chars",
+		},
+		{
 			name: "Ray cluster without head group service account",
 			input: &rayv1.RayCluster{
 				ObjectMeta: metav1.ObjectMeta{
@@ -397,6 +435,40 @@ func TestGetHeadGroupServiceAccountName(t *testing.T) {
 				},
 			},
 			want: "raycluster-sample",
+		},
+		{
+			name: "Ray cluster with numeric-prefixed name and without head group service account",
+			input: &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "123-cluster",
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{},
+						},
+					},
+				},
+			},
+			want: "r23-cluster",
+		},
+		{
+			name: "Ray cluster with long name and without head group service account",
+			input: &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "a12345678901234567890123456789012345678901234567890123456789",
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{},
+						},
+					},
+				},
+			},
+			want: CheckName("a12345678901234567890123456789012345678901234567890123456789"),
 		},
 	}
 

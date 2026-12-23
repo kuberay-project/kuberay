@@ -582,13 +582,16 @@ func Contains(elems []string, searchTerm string) bool {
 }
 
 // GetHeadGroupServiceAccountName returns the head group service account if it exists.
-// Otherwise, it returns the name of the cluster itself.
+// Otherwise, it returns the sanitized name of the cluster itself.
 func GetHeadGroupServiceAccountName(cluster *rayv1.RayCluster) string {
 	headGroupServiceAccountName := cluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName
 	if headGroupServiceAccountName != "" {
 		return headGroupServiceAccountName
 	}
-	return cluster.Name
+	if cluster.Name == "" {
+		return ""
+	}
+	return CheckName(cluster.Name)
 }
 
 // CheckAllPodsRunning returns true if all the RayCluster's Pods are running, false otherwise

@@ -1636,16 +1636,37 @@ func TestHeadPodTemplate_WithServiceAccountNoAutoscaling(t *testing.T) {
 }
 
 // If a service account is specified in the RayCluster and EnableInTreeAutoscaling is set to true,
-// the head pod's service account should be the same.
+// the head pod's service account should be preserved verbatim.
 func TestHeadPodTemplate_WithServiceAccount(t *testing.T) {
-	cluster := instance.DeepCopy()
-	serviceAccount := "head-service-account"
-	cluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName = serviceAccount
-	cluster.Spec.EnableInTreeAutoscaling = &trueFlag
-	podName := strings.ToLower(cluster.Name + utils.DashSymbol + string(rayv1.HeadNode) + utils.DashSymbol + utils.FormatInt32(0))
-	pod := DefaultHeadPodTemplate(context.Background(), *cluster, cluster.Spec.HeadGroupSpec, podName, "6379")
+	tests := []struct {
+		name           string
+		serviceAccount string
+	}{
+		{
+			name:           "standard service account name",
+			serviceAccount: "head-service-account",
+		},
+		{
+			name:           "numeric-prefixed service account name",
+			serviceAccount: "123-example",
+		},
+		{
+			name:           "long service account name exceeding 50 characters",
+			serviceAccount: longString(t),
+		},
+	}
 
-	assert.Equal(t, serviceAccount, pod.Spec.ServiceAccountName)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := instance.DeepCopy()
+			cluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName = tc.serviceAccount
+			cluster.Spec.EnableInTreeAutoscaling = &trueFlag
+			podName := strings.ToLower(cluster.Name + utils.DashSymbol + string(rayv1.HeadNode) + utils.DashSymbol + utils.FormatInt32(0))
+			pod := DefaultHeadPodTemplate(context.Background(), *cluster, cluster.Spec.HeadGroupSpec, podName, "6379")
+
+			assert.Equal(t, tc.serviceAccount, pod.Spec.ServiceAccountName)
+		})
+	}
 }
 
 func splitAndSort(s string) []string {
