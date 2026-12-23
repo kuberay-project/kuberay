@@ -155,3 +155,8 @@ jobs:
       - name: Check rbac configuration
         run: |
           pytest -s scripts/rbac_test.py
+
+      - name: Verify standalone webhook Service references
+        run: |
+          make -C ray-operator kustomize
+          pytest -q scripts/webhook_service_test.py
