@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -60,6 +61,24 @@ func TestEventForwarder_SkipsDeletedRayCluster(t *testing.T) {
 	reconcileForwarderEvent(t, r, "evt-1")
 
 	assert.Empty(t, recorder.events)
+}
+
+func TestEventForwarder_SkipsNamespacesNotMatchingSelector(t *testing.T) {
+	recorder := &capturingRecorder{}
+	r := newEventForwarder(t, recorder, EventForwarderOptions{},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", Labels: map[string]string{"ray.io/watch": "true"}}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "unwatched"}},
+		&rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a", Namespace: "default"}},
+		&rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b", Namespace: "unwatched"}},
+		rayPodOnNode("a-head", "cluster-a"),
+		func() *corev1.Pod { p := rayPodOnNode("b-head", "cluster-b"); p.Namespace = "unwatched"; return p }(),
+		warningNodeEvent("evt-1", "node-1", "node-problem-detector", "XIDError", "Caught XID error, XID=79"),
+	)
+	r.namespaceSelector = labels.SelectorFromSet(labels.Set{"ray.io/watch": "true"})
+
+	reconcileForwarderEvent(t, r, "evt-1")
+
+	assert.Equal(t, []string{"RayCluster/default/cluster-a"}, recorder.targets(t))
 }
 
 func TestEventForwarder_RelatesForwardedEventToNode(t *testing.T) {
