@@ -67,6 +67,7 @@ The history server can be configured using command-line flags:
 - `--ray-root-dir`: Root directory for Ray logs
 - `--kubeconfigs`: Path to kubeconfig file(s) for accessing Kubernetes clusters
 - `--dashboard-dir`: Directory containing dashboard assets (default: "/dashboard")
+- `--listen-addr`: HTTP server listen address (defaults to `:8080` in-cluster, `127.0.0.1:8080` out-of-cluster)
 - `--storage-backend-config-path`: Path to storage backend configuration file
 - `--enable-live-clusters`: Serve RayClusters that are still running by reverse-proxying to their
   head dashboard (default: `false`). When disabled, a running RayCluster is served from storage

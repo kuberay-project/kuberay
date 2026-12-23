@@ -145,7 +145,7 @@ export AWS_SESSION_TOKEN=
 export S3FORCE_PATH_STYLE=true
 export S3DISABLE_SSL=true
 
-# Run the history server.
+# Run the history server (binds to 127.0.0.1:8080 by default outside a cluster; override with --listen-addr).
 ./output/bin/historyserver \
   --storage-backend=s3 \
   --use-kubernetes-proxy=true \

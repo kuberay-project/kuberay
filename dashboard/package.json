@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "next dev --turbo",
+    "dev": "next dev --turbo -H 127.0.0.1",
     "build": "next build",
-    "start": "next start",
+    "start": "next start -H 127.0.0.1",
     "lint": "next lint --max-warnings 0 && prettier . --check && tsc --noEmit",
     "fix": "next lint --fix --max-warnings 0 && prettier . --write && tsc --noEmit"
   },
