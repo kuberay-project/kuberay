@@ -14,6 +14,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,7 +39,8 @@ const (
 )
 
 type KubernetesWASV1Alpha3Scheduler struct {
-	cli client.Client
+	cli      client.Client
+	recorder events.EventRecorder
 }
 
 // Provider implements kuberneteswas.Provider for scheduling.k8s.io/v1alpha3.
@@ -88,6 +90,13 @@ func (k *KubernetesWASV1Alpha3Scheduler) CleanupOnCompletion(_ context.Context, 
 	return false, nil
 }
 
+func (k *KubernetesWASV1Alpha3Scheduler) recordEvent(rayCluster *rayv1.RayCluster, related runtime.Object, eventType string, reason utils.K8sEventType, action utils.K8sEventAction, note string, args ...any) {
+	if k.recorder == nil {
+		return
+	}
+	k.recorder.Eventf(rayCluster, related, eventType, string(reason), string(action), note, args...)
+}
+
 // The methods below adapt this package to kuberneteswas.Provider.
 
 func (p *Provider) GroupVersion() schema.GroupVersion {
@@ -102,8 +111,8 @@ func (p *Provider) AddToScheme(scheme *runtime.Scheme) {
 	utilruntime.Must(schedulingv1alpha3.AddToScheme(scheme))
 }
 
-func (p *Provider) NewScheduler(cli client.Client) schedulerinterface.BatchScheduler {
-	return &KubernetesWASV1Alpha3Scheduler{cli: cli}
+func (p *Provider) NewScheduler(cli client.Client, recorder events.EventRecorder) schedulerinterface.BatchScheduler {
+	return &KubernetesWASV1Alpha3Scheduler{cli: cli, recorder: recorder}
 }
 
 func (p *Provider) ConfigureReconciler(b *builder.Builder) *builder.Builder {
@@ -132,15 +141,23 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncWorkload(ctx context.Context, rayCl
 	}
 	if !found {
 		if err := k.cli.Create(ctx, desired); err != nil {
+			// Usually a stale cache; the next reconcile reports any real name collision.
+			if !errors.IsAlreadyExists(err) {
+				k.recordEvent(rayCluster, desired, corev1.EventTypeWarning, utils.FailedToCreateWorkload, utils.CreateAction,
+					"Failed to create Workload %s/%s: %v", desired.Namespace, desired.Name, err)
+			}
 			return fmt.Errorf("failed to create Workload %s/%s: %w", desired.Namespace, desired.Name, err)
 		}
+		k.recordEvent(rayCluster, desired, corev1.EventTypeNormal, utils.CreatedWorkload, utils.CreateAction,
+			"Created Workload %s/%s", desired.Namespace, desired.Name)
 		return nil
 	}
 	// A same-named Workload we do not own is a name collision; fail loudly rather
 	// than fight its real owner every reconcile.
-	// TODO: also emit a Warning event once the scheduler plugin has an event recorder.
 	if !metav1.IsControlledBy(existing, rayCluster) {
-		return fmt.Errorf("Workload %s/%s already exists and is not owned by this RayCluster; rename it or use a different RayCluster name to avoid the collision", existing.Namespace, existing.Name)
+		err := fmt.Errorf("Workload %s/%s already exists and is not owned by this RayCluster; rename it or use a different RayCluster name to avoid the collision", existing.Namespace, existing.Name)
+		k.recordEvent(rayCluster, existing, corev1.EventTypeWarning, utils.FailedToCreateWorkload, utils.CreateAction, "%v", err)
+		return err
 	}
 	if existing.DeletionTimestamp != nil {
 		return fmt.Errorf("Workload %s/%s is being deleted, will retry", existing.Namespace, existing.Name)
@@ -153,11 +170,19 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncWorkload(ctx context.Context, rayCl
 	if !gangNeedsMinCountPatch(existingGang, desiredMinCount) {
 		return nil
 	}
+	previousMinCount := existingGang.MinCount
 	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	existingGang.MinCount = desiredMinCount
 	if err := k.cli.Patch(ctx, existing, patch); err != nil {
+		// A conflict means our cached copy is stale; the next reconcile retries with a fresh one.
+		if !errors.IsConflict(err) {
+			k.recordEvent(rayCluster, existing, corev1.EventTypeWarning, utils.FailedToUpdateWorkload, utils.UpdateAction,
+				"Failed to update Workload %s/%s minCount from %d to %d: %v", existing.Namespace, existing.Name, previousMinCount, desiredMinCount, err)
+		}
 		return fmt.Errorf("failed to patch Workload %s/%s minCount: %w", existing.Namespace, existing.Name, err)
 	}
+	k.recordEvent(rayCluster, existing, corev1.EventTypeNormal, utils.UpdatedWorkload, utils.UpdateAction,
+		"Updated Workload %s/%s minCount from %d to %d", existing.Namespace, existing.Name, previousMinCount, desiredMinCount)
 	return nil
 }
 
@@ -169,15 +194,23 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncPodGroup(ctx context.Context, rayCl
 	}
 	if !found {
 		if err := k.cli.Create(ctx, desired); err != nil {
+			// Usually a stale cache; the next reconcile reports any real name collision.
+			if !errors.IsAlreadyExists(err) {
+				k.recordEvent(rayCluster, desired, corev1.EventTypeWarning, utils.FailedToCreatePodGroup, utils.CreateAction,
+					"Failed to create PodGroup %s/%s: %v", desired.Namespace, desired.Name, err)
+			}
 			return fmt.Errorf("failed to create PodGroup %s/%s: %w", desired.Namespace, desired.Name, err)
 		}
+		k.recordEvent(rayCluster, desired, corev1.EventTypeNormal, utils.CreatedPodGroup, utils.CreateAction,
+			"Created PodGroup %s/%s", desired.Namespace, desired.Name)
 		return nil
 	}
 	// A same-named PodGroup we do not own is a name collision; fail loudly rather
 	// than fight its real owner every reconcile.
-	// TODO: also emit a Warning event once the scheduler plugin has an event recorder.
 	if !metav1.IsControlledBy(existing, rayCluster) {
-		return fmt.Errorf("PodGroup %s/%s already exists and is not owned by this RayCluster; rename it or use a different RayCluster name to avoid the collision", existing.Namespace, existing.Name)
+		err := fmt.Errorf("PodGroup %s/%s already exists and is not owned by this RayCluster; rename it or use a different RayCluster name to avoid the collision", existing.Namespace, existing.Name)
+		k.recordEvent(rayCluster, existing, corev1.EventTypeWarning, utils.FailedToCreatePodGroup, utils.CreateAction, "%v", err)
+		return err
 	}
 	// A terminating PodGroup stays usable; Kubernetes releases it once no pods reference it.
 	// gang.minCount is mutable in v1alpha3, so a RayCluster resize edits minCount on the
@@ -187,15 +220,36 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncPodGroup(ctx context.Context, rayCl
 	if !gangNeedsMinCountPatch(existingGang, desiredMinCount) {
 		return nil
 	}
+	previousMinCount := existingGang.MinCount
 	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	existingGang.MinCount = desiredMinCount
 	if err := k.cli.Patch(ctx, existing, patch); err != nil {
+		// A conflict means our cached copy is stale; the next reconcile retries with a fresh one.
+		if !errors.IsConflict(err) {
+			k.recordEvent(rayCluster, existing, corev1.EventTypeWarning, utils.FailedToUpdatePodGroup, utils.UpdateAction,
+				"Failed to update PodGroup %s/%s minCount from %d to %d: %v", existing.Namespace, existing.Name, previousMinCount, desiredMinCount, err)
+		}
 		return fmt.Errorf("failed to patch PodGroup %s/%s minCount: %w", existing.Namespace, existing.Name, err)
 	}
+	k.recordEvent(rayCluster, existing, corev1.EventTypeNormal, utils.UpdatedPodGroup, utils.UpdateAction,
+		"Updated PodGroup %s/%s minCount from %d to %d", existing.Namespace, existing.Name, previousMinCount, desiredMinCount)
 	return nil
 }
 
-func (k *KubernetesWASV1Alpha3Scheduler) deletePodGroup(ctx context.Context, podGroup *schedulingv1alpha3.PodGroup) (bool, error) {
+func (k *KubernetesWASV1Alpha3Scheduler) deleteWorkload(ctx context.Context, rayCluster *rayv1.RayCluster, workload *schedulingv1alpha3.Workload) error {
+	if err := k.deleteWithUIDPrecondition(ctx, workload); err != nil {
+		if !errors.IsNotFound(err) {
+			k.recordEvent(rayCluster, workload, corev1.EventTypeWarning, utils.FailedToDeleteWorkload, utils.DeleteAction,
+				"Failed to delete Workload %s/%s: %v", workload.Namespace, workload.Name, err)
+		}
+		return err
+	}
+	k.recordEvent(rayCluster, workload, corev1.EventTypeNormal, utils.DeletedWorkload, utils.DeleteAction,
+		"Deleted Workload %s/%s", workload.Namespace, workload.Name)
+	return nil
+}
+
+func (k *KubernetesWASV1Alpha3Scheduler) deletePodGroup(ctx context.Context, rayCluster *rayv1.RayCluster, podGroup *schedulingv1alpha3.PodGroup) (bool, error) {
 	// Kubernetes uses this finalizer to protect a PodGroup while Pods still
 	// reference it. The only time KubeRay deletes an owned PodGroup while Pods
 	// are still referencing it is when gang scheduling is disabled on a running
@@ -206,8 +260,14 @@ func (k *KubernetesWASV1Alpha3Scheduler) deletePodGroup(ctx context.Context, pod
 			if errors.IsNotFound(err) {
 				return true, nil
 			}
+			if !errors.IsConflict(err) {
+				k.recordEvent(rayCluster, podGroup, corev1.EventTypeWarning, utils.FailedToUpdatePodGroup, utils.UpdateAction,
+					"Failed to remove protection finalizer from PodGroup %s/%s: %v", podGroup.Namespace, podGroup.Name, err)
+			}
 			return false, fmt.Errorf("failed to remove finalizer from PodGroup %s/%s: %w", podGroup.Namespace, podGroup.Name, err)
 		}
+		k.recordEvent(rayCluster, podGroup, corev1.EventTypeNormal, utils.UpdatedPodGroup, utils.UpdateAction,
+			"Removed protection finalizer from PodGroup %s/%s", podGroup.Namespace, podGroup.Name)
 	}
 	if podGroup.DeletionTimestamp != nil {
 		return didDelete, nil
@@ -216,8 +276,12 @@ func (k *KubernetesWASV1Alpha3Scheduler) deletePodGroup(ctx context.Context, pod
 		if errors.IsNotFound(err) {
 			return didDelete, nil
 		}
+		k.recordEvent(rayCluster, podGroup, corev1.EventTypeWarning, utils.FailedToDeletePodGroup, utils.DeleteAction,
+			"Failed to delete PodGroup %s/%s: %v", podGroup.Namespace, podGroup.Name, err)
 		return didDelete, fmt.Errorf("failed to delete PodGroup %s/%s: %w", podGroup.Namespace, podGroup.Name, err)
 	}
+	k.recordEvent(rayCluster, podGroup, corev1.EventTypeNormal, utils.DeletedPodGroup, utils.DeleteAction,
+		"Deleted PodGroup %s/%s", podGroup.Namespace, podGroup.Name)
 	return true, nil
 }
 
@@ -327,7 +391,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) deleteSchedulingResources(ctx context.C
 	didDelete := false
 	if podGroupExists {
 		var err error
-		didDelete, err = k.deletePodGroup(ctx, podGroup)
+		didDelete, err = k.deletePodGroup(ctx, rayCluster, podGroup)
 		if err != nil {
 			return didDelete, err
 		}
@@ -340,7 +404,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) deleteSchedulingResources(ctx context.C
 	if workload.DeletionTimestamp != nil {
 		return didDelete, fmt.Errorf("Workload %s/%s is being deleted, will retry", workload.Namespace, workload.Name)
 	}
-	if err := k.deleteWithUIDPrecondition(ctx, workload); err != nil {
+	if err := k.deleteWorkload(ctx, rayCluster, workload); err != nil {
 		if !errors.IsNotFound(err) {
 			return didDelete, fmt.Errorf("failed to delete Workload %s/%s: %w", workload.Namespace, workload.Name, err)
 		}
