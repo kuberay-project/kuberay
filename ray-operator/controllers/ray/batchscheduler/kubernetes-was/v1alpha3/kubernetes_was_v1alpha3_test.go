@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -681,6 +682,73 @@ func TestSyncSchedulingResourcesRetriesWhenWorkloadBeingDeleted(t *testing.T) {
 	podGroup := &schedulingv1alpha3.PodGroup{}
 	getErr := fakeClient.Get(ctx, types.NamespacedName{Name: "test-cluster-cluster", Namespace: rayCluster.Namespace}, podGroup)
 	assert.True(t, apierrors.IsNotFound(getErr))
+}
+
+func TestBuildSchedulingResourcesCopiesPriorityFields(t *testing.T) {
+	fakeClient := clientFake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+	scheduler := &KubernetesWASV1Alpha3Scheduler{cli: fakeClient}
+	rayCluster := newTestRayCluster(newWorkerGroup())
+	rayCluster.Spec.HeadGroupSpec.Template.Spec.PriorityClassName = "never-pc"
+
+	// An omitted policy is left for Kubernetes admission to resolve on the PodGroup.
+	workload, podGroup, err := scheduler.buildSchedulingResources(rayCluster)
+	require.NoError(t, err)
+	require.Len(t, workload.Spec.PodGroupTemplates, 1)
+	assert.Equal(t, "never-pc", workload.Spec.PodGroupTemplates[0].PriorityClassName)
+	assert.Nil(t, workload.Spec.PodGroupTemplates[0].PreemptionPolicy)
+	assert.Equal(t, "never-pc", podGroup.Spec.PriorityClassName)
+	assert.Nil(t, podGroup.Spec.PreemptionPolicy)
+
+	// An explicit preemptionPolicy is copied without a lookup.
+	rayCluster.Spec.HeadGroupSpec.Template.Spec.PreemptionPolicy = ptr.To(corev1.PreemptLowerPriority)
+	workload, podGroup, err = scheduler.buildSchedulingResources(rayCluster)
+	require.NoError(t, err)
+	assert.Equal(t, ptr.To(schedulingv1alpha3.PreemptLowerPriority), workload.Spec.PodGroupTemplates[0].PreemptionPolicy)
+	assert.Equal(t, ptr.To(schedulingv1alpha3.PreemptLowerPriority), podGroup.Spec.PreemptionPolicy)
+}
+
+func TestSyncSchedulingResourcesPreservesPriorityFields(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name           string
+		explicitPolicy *corev1.PreemptionPolicy
+	}{
+		{name: "omitted policy"},
+		{name: "explicit policy", explicitPolicy: ptr.To(corev1.PreemptNever)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rayCluster := newTestRayCluster(newWorkerGroup())
+			rayCluster.Spec.HeadGroupSpec.Template.Spec.PriorityClassName = "never-pc"
+			rayCluster.Spec.HeadGroupSpec.Template.Spec.PreemptionPolicy = tt.explicitPolicy
+			// No PriorityClass is stored: KubeRay must not look it up.
+			scheduler, fakeClient := newTestScheduler(t)
+			workload, podGroup, err := scheduler.buildSchedulingResources(rayCluster)
+			require.NoError(t, err)
+			require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+
+			gotWorkload := &schedulingv1alpha3.Workload{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWorkload))
+			assert.Equal(t, workload.Spec, gotWorkload.Spec)
+			gotPodGroup := &schedulingv1alpha3.PodGroup{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), gotPodGroup))
+			assert.Equal(t, podGroup.Spec, gotPodGroup.Spec)
+
+			// Simulate admission, which the fake client does not run.
+			gotPodGroup.Spec.Priority = new(int32(1000))
+			gotPodGroup.Spec.PreemptionPolicy = ptr.To(schedulingv1alpha3.PreemptNever)
+			require.NoError(t, fakeClient.Update(ctx, gotPodGroup))
+			podGroup.Spec = *gotPodGroup.Spec.DeepCopy()
+
+			*rayCluster.Spec.WorkerGroupSpecs[0].Replicas++
+			require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(ctx, rayCluster))
+			workload.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = clusterGangMinCount(rayCluster)
+			podGroup.Spec.SchedulingPolicy.Gang.MinCount = clusterGangMinCount(rayCluster)
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWorkload))
+			assert.Equal(t, workload.Spec, gotWorkload.Spec)
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(podGroup), gotPodGroup))
+			assert.Equal(t, podGroup.Spec, gotPodGroup.Spec)
+		})
+	}
 }
 
 func TestSchedulingV1alpha3Available(t *testing.T) {
