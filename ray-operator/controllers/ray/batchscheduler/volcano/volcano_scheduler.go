@@ -70,7 +70,7 @@ func (v *VolcanoBatchScheduler) handleRayCluster(ctx context.Context, raycluster
 	minMember, totalResource := v.calculatePodGroupParams(&raycluster.Spec)
 	subGroupPolicy := calculateSubGroupPolicy(raycluster, &raycluster.Spec)
 
-	_, err := v.syncPodGroup(ctx, raycluster, minMember, totalResource, subGroupPolicy)
+	_, err := v.createOrUpdatePodGroup(ctx, raycluster, minMember, totalResource, subGroupPolicy)
 	return err
 }
 
@@ -90,7 +90,7 @@ func (v *VolcanoBatchScheduler) handleRayJob(ctx context.Context, rayJob *rayv1.
 	// submitter's resource requests into MinResources so capacity is reserved.
 	submitterResource := getSubmitterResource(rayJob)
 	totalResourceList = append(totalResourceList, submitterResource)
-	_, err := v.syncPodGroup(ctx, rayJob, minMember, utils.SumResourceList(totalResourceList), subGroupPolicy)
+	_, err := v.createOrUpdatePodGroup(ctx, rayJob, minMember, utils.SumResourceList(totalResourceList), subGroupPolicy)
 	return err
 }
 
@@ -155,10 +155,9 @@ func populateLabelsFromObject(parent metav1.Object, child metav1.Object, key str
 	child.SetLabels(labels)
 }
 
-// syncPodGroup ensures a Volcano PodGroup exists/updated for the given object
-// with the provided size (MinMember), total resources, and subgroup policy.
+// createOrUpdatePodGroup creates the PodGroup if missing or updates its scheduling requirements.
 // It returns true if the PodGroup was created or updated, false if no changes were needed.
-func (v *VolcanoBatchScheduler) syncPodGroup(ctx context.Context, owner metav1.Object, size int32, totalResource corev1.ResourceList, subGroupPolicy []volcanoschedulingv1beta1.SubGroupPolicySpec) (createdOrUpdated bool, err error) {
+func (v *VolcanoBatchScheduler) createOrUpdatePodGroup(ctx context.Context, owner metav1.Object, size int32, totalResource corev1.ResourceList, subGroupPolicy []volcanoschedulingv1beta1.SubGroupPolicySpec) (createdOrUpdated bool, err error) {
 	logger := ctrl.LoggerFrom(ctx).WithName(pluginName)
 
 	createdOrUpdated = false
@@ -189,6 +188,27 @@ func (v *VolcanoBatchScheduler) syncPodGroup(ctx context.Context, owner metav1.O
 		return
 	}
 
+	createdOrUpdated, err = v.updatePodGroup(ctx, &podGroup, size, totalResource, subGroupPolicy)
+	if err != nil {
+		logger.Error(err, "failed to update PodGroup", "name", podGroupName, "ownerKind", utils.GetCRDType(owner.GetLabels()[utils.RayOriginatedFromCRDLabelKey]), "ownerName", owner.GetName(), "ownerNamespace", owner.GetNamespace())
+	}
+	return
+}
+
+// clearPodGroupResources releases an existing reservation without creating a PodGroup.
+func (v *VolcanoBatchScheduler) clearPodGroupResources(ctx context.Context, owner metav1.Object) (bool, error) {
+	key := types.NamespacedName{Namespace: owner.GetNamespace(), Name: getAppPodGroupName(owner)}
+	podGroup := &volcanoschedulingv1beta1.PodGroup{}
+	if err := v.cli.Get(ctx, key, podGroup); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+
+	// The PodGroup may have been deleted between Get and Update.
+	updated, err := v.updatePodGroup(ctx, podGroup, 0, corev1.ResourceList{}, nil)
+	return updated, client.IgnoreNotFound(err)
+}
+
+func (v *VolcanoBatchScheduler) updatePodGroup(ctx context.Context, podGroup *volcanoschedulingv1beta1.PodGroup, size int32, totalResource corev1.ResourceList, subGroupPolicy []volcanoschedulingv1beta1.SubGroupPolicySpec) (bool, error) {
 	// Pre-v1.14 Volcano CRDs prune SubGroupPolicy, so a nonempty desired policy causes
 	// a redundant PUT on each reconciliation while global gang settings remain usable.
 	// We accept this overhead to avoid the long-term maintenance of capability detection,
@@ -200,15 +220,13 @@ func (v *VolcanoBatchScheduler) syncPodGroup(ctx context.Context, owner metav1.O
 		podGroup.Spec.MinMember = size
 		podGroup.Spec.MinResources = &totalResource
 		podGroup.Spec.SubGroupPolicy = subGroupPolicy
-		if err = v.cli.Update(ctx, &podGroup); err != nil {
-			logger.Error(err, "failed to update PodGroup", "name", podGroupName, "ownerKind", utils.GetCRDType(owner.GetLabels()[utils.RayOriginatedFromCRDLabelKey]), "ownerName", owner.GetName(), "ownerNamespace", owner.GetNamespace())
-			return
+		if err := v.cli.Update(ctx, podGroup); err != nil {
+			return false, err
 		}
-		createdOrUpdated = true
-		return
+		return true, nil
 	}
 
-	return
+	return false, nil
 }
 
 func (v *VolcanoBatchScheduler) calculatePodGroupParams(rayClusterSpec *rayv1.RayClusterSpec) (int32, corev1.ResourceList) {
@@ -379,17 +397,8 @@ func (v *VolcanoBatchScheduler) cleanupRayClusterPodGroup(ctx context.Context, r
 		return false, nil
 	}
 
-	// Skip clusters without a PodGroup so syncPodGroup does not create an empty one.
-	podGroupName := getAppPodGroupName(rayCluster)
-	if err := v.cli.Get(ctx, types.NamespacedName{Namespace: rayCluster.Namespace, Name: podGroupName}, &volcanoschedulingv1beta1.PodGroup{}); err != nil {
-		if errors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, err
-	}
-
 	// Clear the subgroups too: calculateSubGroupPolicy ignores spec.suspend.
-	return v.syncPodGroup(ctx, rayCluster, 0, corev1.ResourceList{}, nil)
+	return v.clearPodGroupResources(ctx, rayCluster)
 }
 
 // cleanupRayJobPodGroup recalculates the PodGroup's MinMember and MinResources from the live
@@ -407,10 +416,6 @@ func (v *VolcanoBatchScheduler) cleanupRayJobPodGroup(ctx context.Context, rayJo
 		return false, nil
 	}
 
-	var minMembers int32
-	var totalResourceList []corev1.ResourceList
-	var subGroupPolicy []volcanoschedulingv1beta1.SubGroupPolicySpec
-
 	if len(rayJob.Status.RayClusterName) == 0 {
 		// The RayClusterName has not been assigned so that there is no PodGroup to update.
 		return false, nil
@@ -423,23 +428,18 @@ func (v *VolcanoBatchScheduler) cleanupRayJobPodGroup(ctx context.Context, rayJo
 			return false, err
 		}
 
-		logger.Info("RayCluster not found, updating PodGroup with empty resources", "RayCluster", clusterKey)
-	} else if cluster.ObjectMeta.DeletionTimestamp.IsZero() {
-		// RayCluster exists. Recalculate based on live spec (suspended workers are automatically excluded).
-		// If the RayJob is SidecarMode, the submitter is included. Even if the submitter container has terminated, it still takes into account
-		// If it is K8sJobMode, the submitter pod is not taken into account. The completed pod doesn't have resources allocated.
-		clusterMinMembers, clusterMinResources := v.calculatePodGroupParams(&cluster.Spec)
-		minMembers = clusterMinMembers
-		totalResourceList = append(totalResourceList, clusterMinResources)
-		subGroupPolicy = calculateSubGroupPolicy(rayJob, &cluster.Spec)
+		logger.Info("RayCluster not found, clearing PodGroup resources", "RayCluster", clusterKey)
+		return v.clearPodGroupResources(ctx, rayJob)
+	}
+	if !cluster.DeletionTimestamp.IsZero() {
+		return v.clearPodGroupResources(ctx, rayJob)
 	}
 
-	didUpdate, err := v.syncPodGroup(ctx, rayJob, minMembers, utils.SumResourceList(totalResourceList), subGroupPolicy)
-	if err != nil {
-		return false, err
-	}
-
-	return didUpdate, nil
+	// Recalculate from the live cluster to exclude suspended workers and the completed submitter Job.
+	// A sidecar submitter still counts toward the head Pod's resources.
+	minMember, totalResource := v.calculatePodGroupParams(&cluster.Spec)
+	subGroupPolicy := calculateSubGroupPolicy(rayJob, &cluster.Spec)
+	return v.createOrUpdatePodGroup(ctx, rayJob, minMember, totalResource, subGroupPolicy)
 }
 
 func (vf *VolcanoBatchSchedulerFactory) New(_ context.Context, _ *rest.Config, cli client.Client) (schedulerinterface.BatchScheduler, error) {
