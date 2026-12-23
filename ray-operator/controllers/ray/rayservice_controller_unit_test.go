@@ -2105,6 +2105,251 @@ func TestReconcileHTTPRoute(t *testing.T) {
 	}
 }
 
+// makeClusterWithPorts returns a RayCluster whose head container declares the given ports.
+func makeClusterWithPorts(name, namespace string, ports ...corev1.ContainerPort) *rayv1.RayCluster {
+	return &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: rayv1.RayClusterSpec{
+			HeadGroupSpec: rayv1.HeadGroupSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "ray-head", Ports: ports}},
+					},
+				},
+			},
+		},
+	}
+}
+
+// The HTTPRoute carries one rule per protocol: an HTTP rule for clusters that serve
+// HTTP and a gRPC rule (exact Content-Type match) for clusters that declare serve-grpc.
+func TestCreateHTTPRouteGrpcRules(t *testing.T) {
+	ctx := context.TODO()
+	namespace := "test-ns"
+	stepSize := int32(10)
+	interval := int32(30)
+	servePort := int32(8000)
+	grpcPort := int32(9090)
+
+	makeRayService := func(activeCluster, pendingCluster *rayv1.RayCluster) *rayv1.RayService {
+		rs := &rayv1.RayService{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice", Namespace: namespace},
+			Spec: rayv1.RayServiceSpec{
+				UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+					Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+					ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+						StepSizePercent:  &stepSize,
+						IntervalSeconds:  &interval,
+						GatewayClassName: "istio",
+					},
+				},
+			},
+			Status: rayv1.RayServiceStatuses{
+				ActiveServiceStatus: rayv1.RayServiceStatus{
+					RayClusterName:       activeCluster.Name,
+					TrafficRoutedPercent: new(int32(100)),
+					TargetCapacity:       new(int32(100)),
+				},
+			},
+		}
+		if pendingCluster != nil {
+			rs.Status.PendingServiceStatus = rayv1.RayServiceStatus{
+				RayClusterName:       pendingCluster.Name,
+				TrafficRoutedPercent: new(int32(0)),
+				TargetCapacity:       new(int32(100)),
+			}
+		}
+		return rs
+	}
+
+	httpOnlyPorts := []corev1.ContainerPort{{Name: utils.ServingPortName, ContainerPort: servePort}}
+	bothPorts := []corev1.ContainerPort{
+		{Name: utils.ServingPortName, ContainerPort: servePort},
+		{Name: utils.ServingGrpcPortName, ContainerPort: grpcPort},
+	}
+	grpcOnlyPorts := []corev1.ContainerPort{{Name: utils.ServingGrpcPortName, ContainerPort: grpcPort}}
+
+	tests := []struct {
+		name              string
+		activePorts       []corev1.ContainerPort
+		pendingPorts      []corev1.ContainerPort // nil means no pending cluster
+		expectHTTPRule    bool
+		expectGRPCRule    bool
+		expectedHTTPPorts []gwv1.PortNumber
+		expectedGRPCPorts []gwv1.PortNumber
+	}{
+		{
+			name:              "HTTP-only clusters get a single HTTP rule",
+			activePorts:       httpOnlyPorts,
+			pendingPorts:      httpOnlyPorts,
+			expectHTTPRule:    true,
+			expectedHTTPPorts: []gwv1.PortNumber{servePort, servePort},
+		},
+		{
+			name:              "clusters serving both protocols get an HTTP and a gRPC rule",
+			activePorts:       bothPorts,
+			pendingPorts:      bothPorts,
+			expectHTTPRule:    true,
+			expectGRPCRule:    true,
+			expectedHTTPPorts: []gwv1.PortNumber{servePort, servePort},
+			expectedGRPCPorts: []gwv1.PortNumber{grpcPort, grpcPort},
+		},
+		{
+			name:              "gRPC-only clusters omit the HTTP rule",
+			activePorts:       grpcOnlyPorts,
+			pendingPorts:      grpcOnlyPorts,
+			expectGRPCRule:    true,
+			expectedGRPCPorts: []gwv1.PortNumber{grpcPort, grpcPort},
+		},
+		{
+			name:              "upgrade from HTTP-only to gRPC-only clusters keeps both rules",
+			activePorts:       httpOnlyPorts,
+			pendingPorts:      grpcOnlyPorts,
+			expectHTTPRule:    true,
+			expectGRPCRule:    true,
+			expectedHTTPPorts: []gwv1.PortNumber{servePort},
+			expectedGRPCPorts: []gwv1.PortNumber{grpcPort},
+		},
+		{
+			name:              "clusters declaring neither port default to the HTTP rule on port 8000",
+			expectHTTPRule:    true,
+			expectedHTTPPorts: []gwv1.PortNumber{servePort},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			activeCluster := makeClusterWithPorts("active-ray-cluster", namespace, tt.activePorts...)
+			var pendingCluster *rayv1.RayCluster
+			if tt.pendingPorts != nil {
+				pendingCluster = makeClusterWithPorts("pending-ray-cluster", namespace, tt.pendingPorts...)
+			}
+			gateway := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice-gateway", Namespace: namespace}}
+			rayService := makeRayService(activeCluster, pendingCluster)
+
+			runtimeObjects := []runtime.Object{rayService, activeCluster, gateway}
+			if pendingCluster != nil {
+				runtimeObjects = append(runtimeObjects, pendingCluster)
+			}
+
+			newScheme := runtime.NewScheme()
+			_ = rayv1.AddToScheme(newScheme)
+			_ = corev1.AddToScheme(newScheme)
+			_ = gwv1.Install(newScheme)
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(runtimeObjects...).Build()
+			reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+			route, err := reconciler.createHTTPRoute(ctx, rayService, false)
+			require.NoError(t, err)
+			require.NotNil(t, route)
+
+			expectedRules := 0
+			if tt.expectHTTPRule {
+				expectedRules++
+			}
+			if tt.expectGRPCRule {
+				expectedRules++
+			}
+			require.Len(t, route.Spec.Rules, expectedRules)
+
+			ruleIdx := 0
+			if tt.expectHTTPRule {
+				rule := route.Spec.Rules[ruleIdx]
+				require.Len(t, rule.Matches, 1)
+				assert.Empty(t, rule.Matches[0].Headers, "the HTTP rule must not match on headers")
+				require.Len(t, rule.BackendRefs, len(tt.expectedHTTPPorts))
+				for i, expectedPort := range tt.expectedHTTPPorts {
+					assert.Equal(t, expectedPort, *rule.BackendRefs[i].Port)
+				}
+				ruleIdx++
+			}
+
+			if tt.expectGRPCRule {
+				rule := route.Spec.Rules[ruleIdx]
+				require.Len(t, rule.Matches, len(grpcContentTypeValues))
+				seen := map[string]bool{}
+				for _, match := range rule.Matches {
+					require.NotNil(t, match.Path)
+					require.Len(t, match.Headers, 1)
+					assert.Equal(t, "content-type", string(match.Headers[0].Name))
+					require.NotNil(t, match.Headers[0].Type)
+					assert.Equal(t, gwv1.HeaderMatchExact, *match.Headers[0].Type)
+					seen[match.Headers[0].Value] = true
+				}
+				for _, contentType := range grpcContentTypeValues {
+					assert.True(t, seen[contentType], "missing Content-Type match for %s", contentType)
+				}
+				require.Len(t, rule.BackendRefs, len(tt.expectedGRPCPorts))
+				for i, expectedPort := range tt.expectedGRPCPorts {
+					assert.Equal(t, expectedPort, *rule.BackendRefs[i].Port)
+				}
+			}
+		})
+	}
+}
+
+// gRPC backends carry the same active/pending weights as the HTTP rule.
+func TestCreateHTTPRouteGrpcWeights(t *testing.T) {
+	ctx := context.TODO()
+	namespace := "test-ns"
+	stepSize := int32(10)
+	interval := int32(30)
+
+	ports := []corev1.ContainerPort{
+		{Name: utils.ServingPortName, ContainerPort: 8000},
+		{Name: utils.ServingGrpcPortName, ContainerPort: 9000},
+	}
+	activeCluster := makeClusterWithPorts("active-ray-cluster", namespace, ports...)
+	pendingCluster := makeClusterWithPorts("pending-ray-cluster", namespace, ports...)
+	gateway := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice-gateway", Namespace: namespace}}
+
+	rayService := &rayv1.RayService{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice", Namespace: namespace},
+		Spec: rayv1.RayServiceSpec{
+			UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+				Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+				ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+					StepSizePercent:  &stepSize,
+					IntervalSeconds:  &interval,
+					GatewayClassName: "istio",
+				},
+			},
+		},
+		Status: rayv1.RayServiceStatuses{
+			ActiveServiceStatus: rayv1.RayServiceStatus{
+				RayClusterName:       activeCluster.Name,
+				TrafficRoutedPercent: new(int32(100)),
+				TargetCapacity:       new(int32(100)),
+			},
+			PendingServiceStatus: rayv1.RayServiceStatus{
+				RayClusterName:          pendingCluster.Name,
+				TrafficRoutedPercent:    new(int32(0)),
+				TargetCapacity:          new(int32(100)),
+				LastTrafficMigratedTime: &metav1.Time{Time: time.Now().Add(-time.Duration(interval+1) * time.Second)},
+			},
+		},
+	}
+
+	newScheme := runtime.NewScheme()
+	_ = rayv1.AddToScheme(newScheme)
+	_ = corev1.AddToScheme(newScheme)
+	_ = gwv1.Install(newScheme)
+	fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+		WithRuntimeObjects(rayService, activeCluster, pendingCluster, gateway).Build()
+	reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+	route, err := reconciler.createHTTPRoute(ctx, rayService, true)
+	require.NoError(t, err)
+	require.NotNil(t, route)
+	require.Len(t, route.Spec.Rules, 2)
+
+	for _, rule := range route.Spec.Rules {
+		require.Len(t, rule.BackendRefs, 2)
+		assert.Equal(t, int32(90), *rule.BackendRefs[0].Weight)
+		assert.Equal(t, int32(10), *rule.BackendRefs[1].Weight)
+	}
+}
+
 func TestReconcileGateway(t *testing.T) {
 	newScheme := runtime.NewScheme()
 	_ = rayv1.AddToScheme(newScheme)

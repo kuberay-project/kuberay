@@ -906,6 +906,7 @@ func (r *RayServiceReconciler) createGateway(rayServiceInstance *rayv1.RayServic
 	}
 
 	gatewayName := rayServiceInstance.Name + "-gateway"
+
 	// Define the desired Gateway object
 	rayServiceGateway := &gwv1.Gateway{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1059,23 +1060,18 @@ func (r *RayServiceReconciler) calculateTrafficRoutedPercent(ctx context.Context
 	return activeClusterWeight, pendingClusterWeight, nil
 }
 
-// createHTTPRoute creates a desired HTTPRoute object for RayService incremental upgrade.
-//
-// The function performs the following operations:
-// 1. Retrieves Gateway instance to attach the HTTPRoute
-// 2. Gets active and pending RayCluster instances and their Serve services
-// 3. Calls `calculateTrafficRoutedPercent` to calculate the new traffic weights
-// 4. Configures HTTPRoute with appropriate backend references and weights
-//
-// Returns the configured HTTPRoute object or error if any step fails.
-func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) (*gwv1.HTTPRoute, error) {
-	logger := ctrl.LoggerFrom(ctx)
+// trafficTarget pairs a RayCluster with the traffic weight assigned to it for this
+// reconcile pass.
+type trafficTarget struct {
+	cluster *rayv1.RayCluster
+	weight  int32
+}
 
-	// Retrieve Gateway instance to attach this HTTPRoute to.
-	gatewayInstance := &gwv1.Gateway{}
-	if err := r.Get(ctx, common.RayServiceGatewayNamespacedName(rayServiceInstance), gatewayInstance); err != nil {
-		return nil, err
-	}
+// getTrafficTargets returns the active and pending (if any) RayClusters with their
+// computed traffic weights. Returns nil (with nil error) when the active RayCluster
+// does not exist yet, so route creation can be skipped.
+func (r *RayServiceReconciler) getTrafficTargets(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) ([]trafficTarget, error) {
+	logger := ctrl.LoggerFrom(ctx)
 
 	// Retrieve the active RayCluster
 	activeRayCluster, err := r.getRayClusterByNamespacedName(ctx, common.RayServiceActiveRayClusterNamespacedName(rayServiceInstance))
@@ -1101,48 +1097,23 @@ func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceIn
 		return nil, err
 	}
 
-	activeClusterServeSvcName := utils.GenerateServeServiceName(activeRayCluster.Name)
-	activeServePort := common.GetServePort(activeRayCluster)
-
-	// Serve services are in the RayService's namespace, which may differ from the
-	// Gateway's namespace when using a shared Gateway.
-	backendRefs := []gwv1.HTTPBackendRef{
-		{
-			BackendRef: gwv1.BackendRef{
-				BackendObjectReference: gwv1.BackendObjectReference{
-					Name:      gwv1.ObjectName(activeClusterServeSvcName),
-					Namespace: new(gwv1.Namespace(rayServiceInstance.Namespace)),
-					Port:      new(activeServePort),
-				},
-				Weight: new(activeClusterWeight),
-			},
-		},
-	}
-
+	targets := []trafficTarget{{cluster: activeRayCluster, weight: activeClusterWeight}}
 	if pendingRayCluster != nil {
 		logger.Info("Pending RayCluster exists. Including it in HTTPRoute.", "RayCluster", pendingRayCluster.Name)
-		pendingClusterServeSvcName := utils.GenerateServeServiceName(pendingRayCluster.Name)
-		pendingServePort := common.GetServePort(pendingRayCluster)
-
-		backendRefs = append(backendRefs, gwv1.HTTPBackendRef{
-			BackendRef: gwv1.BackendRef{
-				BackendObjectReference: gwv1.BackendObjectReference{
-					Name:      gwv1.ObjectName(pendingClusterServeSvcName),
-					Namespace: new(gwv1.Namespace(rayServiceInstance.Namespace)),
-					Port:      new(pendingServePort),
-				},
-				Weight: new(pendingClusterWeight),
-			},
-		})
+		targets = append(targets, trafficTarget{cluster: pendingRayCluster, weight: pendingClusterWeight})
 	}
 
-	httpRouteName := rayServiceInstance.Name + "-httproute"
+	return targets, nil
+}
+
+// buildRouteParentRef builds the route's parentRef from the Gateway the route attaches
+// to. GatewayRef pins the parentRef to a specific listener on the referenced Gateway.
+func buildRouteParentRef(gatewayInstance *gwv1.Gateway, rayServiceInstance *rayv1.RayService) gwv1.ParentReference {
 	parentRef := gwv1.ParentReference{
 		Name:      gwv1.ObjectName(gatewayInstance.Name),
 		Namespace: new(gwv1.Namespace(gatewayInstance.Namespace)),
 	}
 
-	// GatewayRef pins the parentRef to a specific listener on the referenced Gateway.
 	if opts := utils.GetRayServiceClusterUpgradeOptions(&rayServiceInstance.Spec); opts != nil && opts.GatewayRef != nil {
 		if opts.GatewayRef.SectionName != "" {
 			parentRef.SectionName = new(gwv1.SectionName(opts.GatewayRef.SectionName))
@@ -1152,25 +1123,132 @@ func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceIn
 		}
 	}
 
+	return parentRef
+}
+
+// grpcContentTypeValues are the Content-Type header values that identify gRPC traffic.
+var grpcContentTypeValues = []string{"application/grpc", "application/grpc+proto", "application/grpc+json"}
+
+// buildHTTPRouteRules builds one HTTPRoute rule per protocol the RayClusters serve:
+//
+//   - HTTP: matches path "/" and routes to each cluster's Serve Service on its "serve"
+//     port (default 8000). A cluster that declares "serve-grpc" without "serve" is
+//     gRPC-only and is excluded.
+//   - gRPC: matches path "/" with an exact Content-Type header match for each value in
+//     grpcContentTypeValues and routes to each cluster's Serve Service on its declared
+//     "serve-grpc" port.
+//
+// A rule is omitted when no cluster serves that protocol. Backend references are placed
+// in the RayService's namespace, which may differ from the Gateway's namespace when
+// using a shared Gateway.
+func buildHTTPRouteRules(targets []trafficTarget, rayServiceNamespace string) []gwv1.HTTPRouteRule {
+	pathMatch := func() *gwv1.HTTPPathMatch {
+		return &gwv1.HTTPPathMatch{Type: ptr.To(gwv1.PathMatchPathPrefix), Value: new("/")}
+	}
+	backendRef := func(target trafficTarget, port gwv1.PortNumber) gwv1.HTTPBackendRef {
+		return gwv1.HTTPBackendRef{
+			BackendRef: gwv1.BackendRef{
+				BackendObjectReference: gwv1.BackendObjectReference{
+					Name:      gwv1.ObjectName(utils.GenerateServeServiceName(target.cluster.Name)),
+					Namespace: new(gwv1.Namespace(rayServiceNamespace)),
+					Port:      new(port),
+				},
+				Weight: new(target.weight),
+			},
+		}
+	}
+
+	rules := make([]gwv1.HTTPRouteRule, 0, 2)
+
+	// HTTP rule: every cluster that is not gRPC-only.
+	httpBackendRefs := make([]gwv1.HTTPBackendRef, 0, len(targets))
+	for _, target := range targets {
+		httpPort, httpDeclared, _, grpcDeclared := common.GetServePorts(target.cluster)
+		if grpcDeclared && !httpDeclared {
+			continue
+		}
+		httpBackendRefs = append(httpBackendRefs, backendRef(target, httpPort))
+	}
+	if len(httpBackendRefs) > 0 {
+		rules = append(rules, gwv1.HTTPRouteRule{
+			Matches:     []gwv1.HTTPRouteMatch{{Path: pathMatch()}},
+			BackendRefs: httpBackendRefs,
+		})
+	}
+
+	// gRPC rule: every cluster that declares a "serve-grpc" port.
+	grpcBackendRefs := make([]gwv1.HTTPBackendRef, 0, len(targets))
+	for _, target := range targets {
+		_, _, grpcPort, grpcDeclared := common.GetServePorts(target.cluster)
+		if !grpcDeclared {
+			continue
+		}
+		grpcBackendRefs = append(grpcBackendRefs, backendRef(target, grpcPort))
+	}
+	if len(grpcBackendRefs) > 0 {
+		matches := make([]gwv1.HTTPRouteMatch, 0, len(grpcContentTypeValues))
+		for _, contentType := range grpcContentTypeValues {
+			matches = append(matches, gwv1.HTTPRouteMatch{
+				Path: pathMatch(),
+				Headers: []gwv1.HTTPHeaderMatch{
+					{
+						Type:  ptr.To(gwv1.HeaderMatchExact),
+						Name:  "content-type",
+						Value: contentType,
+					},
+				},
+			})
+		}
+		rules = append(rules, gwv1.HTTPRouteRule{
+			Matches:     matches,
+			BackendRefs: grpcBackendRefs,
+		})
+	}
+
+	return rules
+}
+
+// createHTTPRoute creates a desired HTTPRoute object for RayService incremental upgrade.
+//
+// The function performs the following operations:
+//  1. Retrieves Gateway instance to attach the HTTPRoute
+//  2. Gets active and pending RayCluster instances and their Serve services
+//  3. Calls `calculateTrafficRoutedPercent` to calculate the new traffic weights
+//  4. Configures HTTPRoute with an HTTP rule and, when a cluster declares a "serve-grpc"
+//     port, a gRPC rule matching gRPC Content-Type headers with the same weights
+//
+// Returns the configured HTTPRoute object or error if any step fails.
+func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) (*gwv1.HTTPRoute, error) {
+	// Retrieve Gateway instance to attach this HTTPRoute to.
+	gatewayInstance := &gwv1.Gateway{}
+	if err := r.Get(ctx, common.RayServiceGatewayNamespacedName(rayServiceInstance), gatewayInstance); err != nil {
+		return nil, err
+	}
+
+	targets, err := r.getTrafficTargets(ctx, rayServiceInstance, isPendingClusterReady)
+	if err != nil {
+		return nil, err
+	}
+	if targets == nil {
+		return nil, nil
+	}
+
+	rules := buildHTTPRouteRules(targets, rayServiceInstance.Namespace)
+	if len(rules) == 0 {
+		ctrl.LoggerFrom(ctx).Info("No HTTP or gRPC rules to configure for the RayClusters.")
+		return nil, nil
+	}
+
+	httpRouteName := rayServiceInstance.Name + "-httproute"
+	parentRef := buildRouteParentRef(gatewayInstance, rayServiceInstance)
+
 	desiredHTTPRoute := &gwv1.HTTPRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: httpRouteName, Namespace: rayServiceInstance.Namespace},
 		Spec: gwv1.HTTPRouteSpec{
 			CommonRouteSpec: gwv1.CommonRouteSpec{
 				ParentRefs: []gwv1.ParentReference{parentRef},
 			},
-			Rules: []gwv1.HTTPRouteRule{
-				{
-					Matches: []gwv1.HTTPRouteMatch{
-						{
-							Path: &gwv1.HTTPPathMatch{
-								Type:  ptr.To(gwv1.PathMatchPathPrefix),
-								Value: new("/"),
-							},
-						},
-					},
-					BackendRefs: backendRefs,
-				},
-			},
+			Rules: rules,
 		},
 	}
 
@@ -1678,7 +1756,7 @@ func (r *RayServiceReconciler) checkIfNeedTargetCapacityUpdate(ctx context.Conte
 		return false, "Both active and pending RayCluster instances are required for NewClusterWithIncrementalUpgrade."
 	}
 
-	// Validate Gateway and HTTPRoute objects are ready
+	// Validate Gateway and route objects are ready
 	gatewayInstance := &gwv1.Gateway{}
 	if err := r.Get(ctx, common.RayServiceGatewayNamespacedName(rayServiceInstance), gatewayInstance); err != nil {
 		return false, fmt.Sprintf("Failed to retrieve Gateway for RayService: %v", err)
