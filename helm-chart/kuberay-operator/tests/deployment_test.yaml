@@ -574,3 +574,32 @@ tests:
       - equal:
           path: spec.template.spec.volumes[?(@.name=="cert")].secret.secretName
           value: kuberay-operator-webhook-server-cert
+
+  - it: Should not include allowed-gateway-refs arg when allowedGatewayRefs is empty
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args[*]
+          pattern: "^--allowed-gateway-refs="
+
+  - it: Should include allowed-gateway-refs arg when allowedGatewayRefs is set (command-line mode)
+    set:
+      configuration:
+        enabled: false
+      allowedGatewayRefs:
+        - gateway/shared-gateway
+        - platform/*
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-gateway-refs=gateway/shared-gateway,platform/*"
+
+  - it: Should not include allowed-gateway-refs arg when configuration is enabled
+    set:
+      configuration:
+        enabled: true
+      allowedGatewayRefs:
+        - gateway/shared-gateway
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-gateway-refs=gateway/shared-gateway"

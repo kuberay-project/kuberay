@@ -156,6 +156,9 @@ spec:
             {{- end -}}
             {{- end -}}
             {{- end -}}
+            {{- if .Values.allowedGatewayRefs -}}
+            {{- $argList = append $argList (printf "--allowed-gateway-refs=%s" (join "," .Values.allowedGatewayRefs)) -}}
+            {{- end -}}
             {{- if hasKey .Values "reconcileConcurrency" -}}
             {{- $argList = append $argList (printf "--reconcile-concurrency=%v" .Values.reconcileConcurrency) -}}
             {{- end -}}

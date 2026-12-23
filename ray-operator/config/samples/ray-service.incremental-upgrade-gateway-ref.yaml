@@ -14,6 +14,8 @@
 #   - gatewayClassName must be omitted (the two are mutually exclusive).
 #   - The referenced Gateway must allow HTTPRoutes from this RayService's namespace
 #     (listeners[].allowedRoutes.namespaces).
+#   - When referencing a Gateway in another namespace, configure the operator with
+#     --allowed-gateway-refs=gateway/shared-gateway.
 #
 # Prerequisite: the Gateway referenced below must already exist. Example:
 #
@@ -30,7 +32,10 @@
 #       port: 80
 #       allowedRoutes:
 #         namespaces:
-#           from: All                  # must permit routes from this RayService's namespace
+#           from: Selector             # restrict to permitted RayService namespaces
+#           selector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: default
 #
 # See also ray-service.incremental-upgrade.yaml for the default (KubeRay-created
 # Gateway) variant.

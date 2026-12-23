@@ -64,6 +64,11 @@ func (in *Configuration) DeepCopyInto(out *Configuration) {
 		}
 	}
 	in.NodeEventForwarder.DeepCopyInto(&out.NodeEventForwarder)
+	if in.AllowedGatewayRefs != nil {
+		in, out := &in.AllowedGatewayRefs, &out.AllowedGatewayRefs
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.AllowedNodeLabels != nil {
 		in, out := &in.AllowedNodeLabels, &out.AllowedNodeLabels
 		*out = make([]string, len(*in))

@@ -1159,6 +1159,55 @@ func HasSubmitter(rayJobInstance *rayv1.RayJob) bool {
 	return rayJobInstance.Spec.SubmissionMode == rayv1.K8sJobMode || rayJobInstance.Spec.SubmissionMode == rayv1.SidecarMode
 }
 
+// IsGatewayRefAllowed reports whether a RayService in rayServiceNamespace may
+// reference gateway under the operator's allowed cross-namespace gatewayRef
+// list ("<namespace>/<name>", "<namespace>/*", or "*"). Same-namespace
+// references are always allowed.
+func IsGatewayRefAllowed(rayServiceNamespace string, gateway types.NamespacedName, allowed []string) bool {
+	if gateway.Namespace == "" || gateway.Namespace == rayServiceNamespace {
+		return true
+	}
+	exact := gateway.Namespace + "/" + gateway.Name
+	wildcard := gateway.Namespace + "/*"
+	for _, entry := range allowed {
+		if entry == "*" || entry == wildcard || entry == exact {
+			return true
+		}
+	}
+	return false
+}
+
+// IsHTTPRouteParentRefsEqual reports whether two ParentReference slices target
+// the same parents in the same order, treating omitted Group, Kind, and
+// Namespace fields as their Gateway API defaults ("gateway.networking.k8s.io",
+// "Gateway", and defaultNamespace, respectively).
+func IsHTTPRouteParentRefsEqual(a, b []gwv1.ParentReference, defaultNamespace string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		aRef := a[i]
+		bRef := b[i]
+		aNamespace := string(ptr.Deref(aRef.Namespace, ""))
+		if aNamespace == "" {
+			aNamespace = defaultNamespace
+		}
+		bNamespace := string(ptr.Deref(bRef.Namespace, ""))
+		if bNamespace == "" {
+			bNamespace = defaultNamespace
+		}
+		if string(ptr.Deref(aRef.Group, gwv1.GroupName)) != string(ptr.Deref(bRef.Group, gwv1.GroupName)) ||
+			string(ptr.Deref(aRef.Kind, "Gateway")) != string(ptr.Deref(bRef.Kind, "Gateway")) ||
+			aNamespace != bNamespace ||
+			string(aRef.Name) != string(bRef.Name) ||
+			string(ptr.Deref(aRef.SectionName, "")) != string(ptr.Deref(bRef.SectionName, "")) ||
+			ptr.Deref(aRef.Port, 0) != ptr.Deref(bRef.Port, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 // IsHTTPRouteEqual checks if the existing HTTPRoute matches the desired HTTPRoute.
 // This check only compares the fields explicitly managed by the RayService controller.
 func IsHTTPRouteEqual(existing, desired *gwv1.HTTPRoute) bool {
@@ -1176,19 +1225,12 @@ func IsHTTPRouteEqual(existing, desired *gwv1.HTTPRoute) bool {
 	}
 
 	// Compare ParentRefs
-	if len(existing.Spec.ParentRefs) != len(desired.Spec.ParentRefs) {
-		return false
+	defaultNamespace := existing.Namespace
+	if defaultNamespace == "" {
+		defaultNamespace = desired.Namespace
 	}
-	for i := range desired.Spec.ParentRefs {
-		eRef := existing.Spec.ParentRefs[i]
-		dRef := desired.Spec.ParentRefs[i]
-
-		if string(eRef.Name) != string(dRef.Name) ||
-			string(ptr.Deref(eRef.Namespace, "")) != string(ptr.Deref(dRef.Namespace, "")) ||
-			string(ptr.Deref(eRef.SectionName, "")) != string(ptr.Deref(dRef.SectionName, "")) ||
-			ptr.Deref(eRef.Port, 0) != ptr.Deref(dRef.Port, 0) {
-			return false
-		}
+	if !IsHTTPRouteParentRefsEqual(existing.Spec.ParentRefs, desired.Spec.ParentRefs, defaultNamespace) {
+		return false
 	}
 
 	// Compare Rules

@@ -195,6 +195,7 @@ spec:
 | featureGates[8].enabled | bool | `false` |  |
 | featureGates[9].name | string | `"NodeLabelDelivery"` |  |
 | featureGates[9].enabled | bool | `false` |  |
+| allowedGatewayRefs | list | `[]` | Cross-namespace Gateway references permitted for RayService `gatewayRef` (`<namespace>/<name>`, `<namespace>/*`, or `*`). Same-namespace references are always allowed. Empty (default) disallows cross-namespace references. |
 | nodeEventForwarder.enabled | bool | `false` | Whether KubeRay operator should forward Kubernetes Node events to RayCluster custom resources. Note: not supported when singleNamespaceInstall is true. |
 | nodeEventForwarder.sources | list | `[]` | Only forward Node events emitted by these components, matched against both source.component and reportingController. Empty means all sources. |
 | nodeEventForwarder.reasons | list | `[]` | Only forward Node events with these reasons, e.g. ["XIDError"]. Empty means all reasons. |
