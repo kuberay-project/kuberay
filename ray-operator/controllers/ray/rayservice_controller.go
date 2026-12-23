@@ -132,8 +132,7 @@ func (r *RayServiceReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	if !rayServiceInstance.DeletionTimestamp.IsZero() {
 		if !hasRayClustersToClean {
 			logger.Info("No RayClusters exist, removing finalizer")
-			controllerutil.RemoveFinalizer(rayServiceInstance, utils.RayServiceFinalizer)
-			if err := r.Update(ctx, rayServiceInstance); err != nil {
+			if err := removeFinalizer(ctx, r.Client, rayServiceInstance, utils.RayServiceFinalizer); err != nil {
 				logger.Error(err, "Failed to remove finalizer for RayService")
 				return ctrl.Result{RequeueAfter: ServiceDefaultRequeueDuration}, err
 			}

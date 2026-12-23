@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -42,7 +43,7 @@ func (w *RayServiceWebhook) ValidateCreate(_ context.Context, rayService *rayv1.
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type
 func (w *RayServiceWebhook) ValidateUpdate(_ context.Context, old, rayService *rayv1.RayService) (admission.Warnings, error) {
 	rayServiceLog.Info("validate update", "name", rayService.Name)
-	return nil, w.validateRayService(&old.Spec.RayClusterSpec, rayService)
+	return nil, w.validateRayService(&old.Spec, rayService)
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type
@@ -50,14 +51,30 @@ func (w *RayServiceWebhook) ValidateDelete(_ context.Context, _ *rayv1.RayServic
 	return nil, nil
 }
 
-func (w *RayServiceWebhook) validateRayService(old *rayv1.RayClusterSpec, rayService *rayv1.RayService) error {
+func (w *RayServiceWebhook) validateRayService(old *rayv1.RayServiceSpec, rayService *rayv1.RayService) error {
 	var allErrs field.ErrorList
 
 	if err := utils.ValidateRayServiceMetadata(rayService.ObjectMeta); err != nil {
 		allErrs = append(allErrs, field.Invalid(field.NewPath("metadata").Child("name"), rayService.Name, err.Error()))
 	}
 
-	if err := validateLabelRefs(&rayService.Spec.RayClusterSpec, old, rayService.Annotations, w.AllowedNodeLabels, field.NewPath("spec").Child("rayClusterConfig")); err != nil {
+	var oldClusterSpec *rayv1.RayClusterSpec
+	var oldHeadService, oldServeService *corev1.Service
+	if old != nil {
+		oldClusterSpec = &old.RayClusterSpec
+		oldHeadService = old.RayClusterSpec.HeadGroupSpec.HeadService
+		oldServeService = old.ServeService
+	}
+
+	if err := validateLabelRefs(&rayService.Spec.RayClusterSpec, oldClusterSpec, rayService.Annotations, w.AllowedNodeLabels, field.NewPath("spec").Child("rayClusterConfig")); err != nil {
+		allErrs = append(allErrs, err)
+	}
+
+	if err := validateServiceExternalIPs(field.NewPath("spec", "rayClusterConfig", "headGroupSpec", "headService"), oldHeadService, rayService.Spec.RayClusterSpec.HeadGroupSpec.HeadService); err != nil {
+		allErrs = append(allErrs, err)
+	}
+
+	if err := validateServiceExternalIPs(field.NewPath("spec", "serveService"), oldServeService, rayService.Spec.ServeService); err != nil {
 		allErrs = append(allErrs, err)
 	}
 

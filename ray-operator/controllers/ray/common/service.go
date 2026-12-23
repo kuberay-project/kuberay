@@ -77,6 +77,9 @@ func BuildServiceForHeadPod(ctx context.Context, cluster rayv1.RayCluster, label
 		ports = append(ports, svcPort)
 	}
 	if cluster.Spec.HeadGroupSpec.HeadService != nil {
+		if err := utils.ValidateServiceExternalIPs(cluster.Spec.HeadGroupSpec.HeadService, "headGroupSpec.headService"); err != nil {
+			return nil, err
+		}
 		// Use the provided "custom" HeadService.
 		// Deep copy the HeadService to avoid modifying the original object
 		headService := cluster.Spec.HeadGroupSpec.HeadService.DeepCopy()
@@ -225,6 +228,9 @@ func BuildServeService(ctx context.Context, rayService rayv1.RayService, rayClus
 
 	if isRayService {
 		// We are invoked from RayService
+		if err := utils.ValidateServiceExternalIPs(rayService.Spec.ServeService, "spec.serveService"); err != nil {
+			return nil, err
+		}
 		if len(ports) == 0 && rayService.Spec.ServeService == nil {
 			return nil, fmt.Errorf("Please specify a port named 'serve' (or with the prefix 'serve-', e.g. 'serve-grpc') " +
 				"in the Ray head container; otherwise, the Kubernetes service for Ray Serve will not be created.")
