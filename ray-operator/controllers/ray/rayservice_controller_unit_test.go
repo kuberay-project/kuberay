@@ -626,42 +626,82 @@ func initFakeDashboardClient(appName string, deploymentStatus string, appStatus 
 	return &fakeDashboardClient
 }
 
-func initFakeRayHttpProxyClient(isHealthy bool) utils.RayHttpProxyClientInterface {
-	return &utils.FakeRayHttpProxyClient{
-		IsHealthy: isHealthy,
+type countingRayHttpProxyClient struct {
+	isHealthy bool
+	called    bool
+}
+
+func (c *countingRayHttpProxyClient) CheckProxyActorHealth(_ context.Context) error {
+	c.called = true
+	if !c.isHealthy {
+		return fmt.Errorf("unhealthy")
 	}
+	return nil
 }
 
 func TestLabelHeadPodForServeStatus(t *testing.T) {
 	tests := []struct {
 		name                       string
 		expectServeResult          string
+		clusterUID                 types.UID
+		podPhase                   corev1.PodPhase
+		wantErr                    string
 		excludeHeadPodFromServeSvc bool
 		isHealthy                  bool
+		podControlled              bool
+		wantHealthCheckCalled      bool
 	}{
 		{
 			name:                       "Ray serve application is running, excludeHeadPodFromServeSvc is true",
 			expectServeResult:          "false",
 			excludeHeadPodFromServeSvc: true,
 			isHealthy:                  true,
+			podPhase:                   corev1.PodRunning,
 		},
 		{
 			name:                       "Ray serve application is running, excludeHeadPodFromServeSvc is false",
 			expectServeResult:          "true",
 			excludeHeadPodFromServeSvc: false,
 			isHealthy:                  true,
+			podPhase:                   corev1.PodRunning,
+			wantHealthCheckCalled:      true,
 		},
 		{
 			name:                       "Ray serve application is unhealthy, excludeHeadPodFromServeSvc is true",
 			expectServeResult:          "false",
 			excludeHeadPodFromServeSvc: true,
 			isHealthy:                  false,
+			podPhase:                   corev1.PodRunning,
 		},
 		{
 			name:                       "Ray serve application is unhealthy, excludeHeadPodFromServeSvc is false",
 			expectServeResult:          "false",
 			excludeHeadPodFromServeSvc: false,
 			isHealthy:                  false,
+			podPhase:                   corev1.PodRunning,
+			wantHealthCheckCalled:      true,
+		},
+		{
+			name:                  "Pending head pod skips health check and sets serve label to false",
+			expectServeResult:     "false",
+			isHealthy:             true,
+			podPhase:              corev1.PodPending,
+			wantHealthCheckCalled: false,
+		},
+		{
+			name:                  "Failed head pod skips health check and sets serve label to false",
+			expectServeResult:     "false",
+			isHealthy:             true,
+			podPhase:              corev1.PodFailed,
+			wantHealthCheckCalled: false,
+		},
+		{
+			name:          "Unowned head pod returns error when cluster has UID",
+			clusterUID:    "cluster-uid-1",
+			isHealthy:     true,
+			podPhase:      corev1.PodRunning,
+			podControlled: false,
+			wantErr:       "is not controlled by RayCluster",
 		},
 	}
 
@@ -675,6 +715,7 @@ func TestLabelHeadPodForServeStatus(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-cluster",
 					Namespace: namespace,
+					UID:       tc.clusterUID,
 				},
 			}
 			headPod := &corev1.Pod{
@@ -693,29 +734,43 @@ func TestLabelHeadPodForServeStatus(t *testing.T) {
 						},
 					},
 				},
+				Status: corev1.PodStatus{
+					Phase: tc.podPhase,
+				},
+			}
+			if tc.podControlled && tc.clusterUID != "" {
+				headPod.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(&cluster, rayv1.SchemeGroupVersion.WithKind("RayCluster")),
+				}
 			}
 			// Initialize a fake client with newScheme and runtimeObjects.
 			runtimeObjects := []runtime.Object{headPod}
 			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(runtimeObjects...).Build()
 			ctx := context.TODO()
 
-			fakeRayHttpProxyClient := initFakeRayHttpProxyClient(tc.isHealthy)
+			proxyClient := &countingRayHttpProxyClient{isHealthy: tc.isHealthy}
 			// Initialize RayService reconciler.
 			r := &RayServiceReconciler{
 				Client:   fakeClient,
 				Recorder: &events.FakeRecorder{},
 				Scheme:   newScheme,
 				httpProxyClientFunc: func(_, _, _ string, _ int) utils.RayHttpProxyClientInterface {
-					return fakeRayHttpProxyClient
+					return proxyClient
 				},
 			}
 
 			err := r.updateHeadPodServeLabel(ctx, &rayv1.RayService{}, &cluster, tc.excludeHeadPodFromServeSvc)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.False(t, proxyClient.called)
+				return
+			}
 			require.NoError(t, err)
+			assert.Equal(t, tc.wantHealthCheckCalled, proxyClient.called)
 			// Get latest headPod status
 			headPod, err = common.GetRayClusterHeadPod(ctx, r, &cluster)
-			assert.Equal(t, headPod.Labels[utils.RayClusterServingServiceLabelKey], tc.expectServeResult)
 			require.NoError(t, err)
+			assert.Equal(t, headPod.Labels[utils.RayClusterServingServiceLabelKey], tc.expectServeResult)
 		})
 	}
 }

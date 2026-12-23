@@ -93,7 +93,7 @@ type Configuration struct {
 	// by Volcano to support gang scheduling.
 	EnableBatchScheduler bool `json:"enableBatchScheduler,omitempty"`
 
-	// UseKubernetesProxy indicates that the services/proxy and pods/proxy subresource should be used
+	// UseKubernetesProxy indicates that the pods/proxy subresource should be used
 	// when connecting to the Ray Head node. This is useful when network policies disallow
 	// ingress traffic to the Ray cluster from other pods or KubeRay is running in a network without
 	// connectivity to Pods.

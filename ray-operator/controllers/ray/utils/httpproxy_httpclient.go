@@ -19,12 +19,16 @@ type RayHttpProxyClient struct {
 
 func (r *RayHttpProxyClient) InitClient() {
 	r.client = &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout:       2 * time.Second,
+		CheckRedirect: disallowHTTPRedirects,
 	}
 }
 
 // CheckProxyActorHealth checks the health status of the Ray Serve proxy actor.
 func (r *RayHttpProxyClient) CheckProxyActorHealth(ctx context.Context) error {
+	if r.httpProxyURL == "" {
+		return fmt.Errorf("CheckProxyActorHealth fails: empty httpProxyURL")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.httpProxyURL+RayServeProxyHealthPath, nil)
 	if err != nil {
 		return err

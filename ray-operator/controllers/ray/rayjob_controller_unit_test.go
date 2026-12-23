@@ -32,6 +32,7 @@ import (
 	schedulerinterface "github.com/ray-project/kuberay/ray-operator/controllers/ray/batchscheduler/interface"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/metrics/mocks"
 	utils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils/dashboardclient"
 	"github.com/ray-project/kuberay/ray-operator/pkg/client/clientset/versioned/scheme"
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
@@ -1843,4 +1844,144 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 			}
 		})
 	}
+}
+
+type recordingStopJobClient struct {
+	utils.FakeRayDashboardClient
+	stoppedJobID string
+}
+
+func (c *recordingStopJobClient) StopJob(_ context.Context, jobName string) error {
+	c.stoppedJobID = jobName
+	return nil
+}
+
+func TestReconcileRayJobDeletion(t *testing.T) {
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	newDeletingRayJob := func(name string) *rayv1.RayJob {
+		now := metav1.Now()
+		return &rayv1.RayJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         "default",
+				Finalizers:        []string{utils.RayJobStopJobFinalizer},
+				DeletionTimestamp: &now,
+			},
+			Spec: rayv1.RayJobSpec{
+				SubmissionMode:  rayv1.HTTPMode,
+				Entrypoint:      "echo hi",
+				ClusterSelector: map[string]string{utils.RayJobClusterSelectorKey: "my-cluster"},
+			},
+			Status: rayv1.RayJobStatus{
+				JobId:               "job-123",
+				JobStatus:           rayv1.JobStatusRunning,
+				JobDeploymentStatus: rayv1.JobDeploymentStatusRunning,
+				RayClusterName:      "my-cluster",
+			},
+		}
+	}
+
+	t.Run("missing RayCluster still removes finalizer", func(t *testing.T) {
+		job := newDeletingRayJob("job-missing-cluster")
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(job).Build()
+		called := false
+		r := &RayJobReconciler{
+			Client:   fakeClient,
+			Scheme:   newScheme,
+			Recorder: events.NewFakeRecorder(10),
+			dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+				called = true
+				return nil, errors.New("should not be called")
+			},
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+		require.NoError(t, err)
+		assert.False(t, called)
+		got := &rayv1.RayJob{}
+		assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(job), got)))
+	})
+
+	t.Run("dashboardClientFunc error still removes finalizer", func(t *testing.T) {
+		job := newDeletingRayJob("job-client-err")
+		cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "default"}}
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(job, cluster).Build()
+		r := &RayJobReconciler{
+			Client:   fakeClient,
+			Scheme:   newScheme,
+			Recorder: events.NewFakeRecorder(10),
+			dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+				return nil, errors.New("head pod not running")
+			},
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+		require.NoError(t, err)
+		got := &rayv1.RayJob{}
+		assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(job), got)))
+	})
+
+	t.Run("existing RayCluster calls StopJob and removes finalizer", func(t *testing.T) {
+		job := newDeletingRayJob("job-stop-ok")
+		cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "default"}}
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(job, cluster).Build()
+		stopClient := &recordingStopJobClient{}
+		r := &RayJobReconciler{
+			Client:   fakeClient,
+			Scheme:   newScheme,
+			Recorder: events.NewFakeRecorder(10),
+			dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+				return stopClient, nil
+			},
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+		require.NoError(t, err)
+		assert.Equal(t, "job-123", stopClient.stoppedJobID)
+		got := &rayv1.RayJob{}
+		assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(job), got)))
+	})
+}
+
+func TestReconcileRayJobRunningDashboardClientErrorRecordsFailure(t *testing.T) {
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "default"}}
+	job := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "job-running", Namespace: "default"},
+		Spec: rayv1.RayJobSpec{
+			SubmissionMode:  rayv1.HTTPMode,
+			Entrypoint:      "echo hi",
+			ClusterSelector: map[string]string{utils.RayJobClusterSelectorKey: cluster.Name},
+		},
+		Status: rayv1.RayJobStatus{
+			JobId:               "job-123",
+			JobStatus:           rayv1.JobStatusNew,
+			JobDeploymentStatus: rayv1.JobDeploymentStatusRunning,
+			RayClusterName:      cluster.Name,
+			StartTime:           &metav1.Time{Time: time.Now()},
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(job, cluster).
+		WithStatusSubresource(job).
+		Build()
+	r := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+		dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+			return nil, errors.New("head pod missing")
+		},
+	}
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+	require.NoError(t, err)
+	updated := &rayv1.RayJob{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(job), updated))
+	assert.NotNil(t, updated.Status.JobStatusCheckFailureStartTime)
 }
