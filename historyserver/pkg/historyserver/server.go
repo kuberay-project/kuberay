@@ -27,6 +27,8 @@ type ServerHandler struct {
 	useKubernetesProxy bool
 	useAuthTokenMode   bool
 	enableLiveClusters bool
+	metricsConfig      MetricsConfig
+	metricsHTTPClient  *http.Client
 }
 
 func NewServerHandler(
@@ -38,6 +40,7 @@ func NewServerHandler(
 	useKubernetesProxy bool,
 	useAuthTokenMode bool,
 	enableLiveClusters bool,
+	metricsConfig MetricsConfig,
 ) (*ServerHandler, error) {
 	handler := &ServerHandler{
 		reader:        reader,
@@ -51,6 +54,8 @@ func NewServerHandler(
 
 		useAuthTokenMode:   useAuthTokenMode,
 		enableLiveClusters: enableLiveClusters,
+		metricsConfig:      metricsConfig,
+		metricsHTTPClient:  &http.Client{Timeout: 5 * time.Second},
 	}
 
 	if len(clientManager.configs) > 0 {
