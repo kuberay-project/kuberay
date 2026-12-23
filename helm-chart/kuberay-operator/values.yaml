@@ -362,6 +362,10 @@ readinessProbe:
   periodSeconds: 5
   failureThreshold: 5
 
+# Set to false to run the operator pod in its own user namespace.
+# See <https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/>
+# hostUsers: false
+
 # -- Set up `securityContext` to improve Pod security.
 podSecurityContext: {}
 

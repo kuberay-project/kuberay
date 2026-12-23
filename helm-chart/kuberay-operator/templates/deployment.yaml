@@ -57,6 +57,9 @@ spec:
             secretName: {{ include "kuberay-operator.webhook.certSecretName" . }}
       {{- end }}
       {{- end }}
+      {{- if hasKey .Values "hostUsers" }}
+      hostUsers: {{ .Values.hostUsers }}
+      {{- end }}
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
