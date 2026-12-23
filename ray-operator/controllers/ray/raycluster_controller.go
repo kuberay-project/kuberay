@@ -2393,9 +2393,6 @@ func (r *RayClusterReconciler) reconcileAutoscalerServiceAccount(ctx context.Con
 			return err
 		}
 
-		// making sure the name is valid
-		serviceAccount.Name = utils.CheckName(serviceAccount.Name)
-
 		// Set controller reference
 		if err := controllerutil.SetControllerReference(instance, serviceAccount, r.Scheme); err != nil {
 			return err
