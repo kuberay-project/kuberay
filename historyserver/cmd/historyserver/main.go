@@ -46,6 +46,7 @@ func main() {
 	flag.IntVar(&sessionCacheSize, "session-cache-size", historyserver.DefaultSessionCacheSize, "Max number of dead-session snapshots held in the LRU cache.")
 	flag.StringVar(&sessionCacheMaxMemory, "session-cache-max-memory", historyserver.DefaultSessionCacheMaxMemory, `Soft cap on memory held by cached snapshots, as a Kubernetes quantity (e.g. "1Gi"); tune under pod memory. "0" disables the bound.`)
 	flag.DurationVar(&sessionCacheTTL, "session-cache-ttl", historyserver.DefaultSessionCacheTTL, "How long a dead-session snapshot stays cached after last access. 0 disables TTL.")
+	enablePprof := flag.Bool("enable-pprof", false, "Expose profiling endpoints on the HTTP server.")
 	flag.Parse()
 
 	if val := os.Getenv("STORAGE_BACKEND"); val != "" {
@@ -144,6 +145,7 @@ func main() {
 		logrus.Fatalf("Failed to create server handler: %v", err)
 	}
 
+	handler.EnablePprof = *enablePprof
 	wg.Go(func() {
 		if err := handler.Run(stop); err != nil {
 			logrus.Errorf("HTTP server exited with error: %v", err)
