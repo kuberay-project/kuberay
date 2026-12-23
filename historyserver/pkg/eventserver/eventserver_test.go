@@ -658,6 +658,112 @@ func TestStoreRay256TaskLogInfoJSONL(t *testing.T) {
 	assert.Equal(t, int64(6331), task.TaskLogInfo.StderrEnd)
 }
 
+func TestStoreRay261SubmissionJobEventsJSONL(t *testing.T) {
+	// Captured SUBMISSION_JOB_* events with the node IP replaced. They are reordered so a
+	// lifecycle event precedes its definition, and one RUNNING event is delivered twice.
+	const capturedEvents = `
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-ok","stateTransitions":[{"state":"SUCCEEDED","timestamp":"2026-12-08T18:32:37.495946Z","message":"Job finished successfully.","driverNodeId":"a7R3HGzSwtevz4toZoh7lictlGV5ue4VP7/NSw==","driverAgentHttpAddress":"http://10.244.0.12:52365","driverExitCode":0,"errorType":""}]}}
+{"eventType":"SUBMISSION_JOB_DEFINITION_EVENT","submissionJobDefinitionEvent":{"submissionId":"sub-ok","entrypoint":"python -c \"import ray; ray.init(); print('driver', ray.get_runtime_context().get_job_id())\"","config":{"serializedRuntimeEnv":"{\"env_vars\":{\"HF_TOKEN\":\"<redacted>\"}}","metadata":{"owner":"hs-5494"}},"entrypointResources":{"numCpus":0.0,"numGpus":0.0,"memory":"0","customResources":{}}}}
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-ok","stateTransitions":[{"state":"RUNNING","timestamp":"2026-12-08T18:32:36.153357Z","message":"Job is currently running.","driverNodeId":"a7R3HGzSwtevz4toZoh7lictlGV5ue4VP7/NSw==","driverAgentHttpAddress":"http://10.244.0.12:52365","errorType":""}]}}
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-ok","stateTransitions":[{"state":"RUNNING","timestamp":"2026-12-08T18:32:36.153357Z","message":"Job is currently running.","driverNodeId":"a7R3HGzSwtevz4toZoh7lictlGV5ue4VP7/NSw==","driverAgentHttpAddress":"http://10.244.0.12:52365","errorType":""}]}}
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-ok","stateTransitions":[{"state":"PENDING","timestamp":"2026-12-08T18:32:35.178015Z","message":"Job has not started yet. It may be waiting for the runtime environment to be set up.","errorType":"","driverNodeId":"","driverAgentHttpAddress":""}]}}
+{"eventType":"SUBMISSION_JOB_DEFINITION_EVENT","submissionJobDefinitionEvent":{"submissionId":"sub-no-driver","entrypoint":"sh -c 'exit 3'","config":{"serializedRuntimeEnv":"{}","metadata":{}},"entrypointResources":{"numCpus":0.0,"numGpus":0.0,"memory":"0","customResources":{}}}}
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-no-driver","stateTransitions":[{"state":"PENDING","timestamp":"2026-12-08T18:32:35.239060Z","message":"Job has not started yet.","errorType":"","driverNodeId":"","driverAgentHttpAddress":""}]}}
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-no-driver","stateTransitions":[{"state":"RUNNING","timestamp":"2026-12-08T18:32:36.211281Z","message":"Job is currently running.","driverNodeId":"a7R3HGzSwtevz4toZoh7lictlGV5ue4VP7/NSw==","driverAgentHttpAddress":"http://10.244.0.12:52365","errorType":""}]}}
+{"eventType":"SUBMISSION_JOB_LIFECYCLE_EVENT","submissionJobLifecycleEvent":{"submissionId":"sub-no-driver","stateTransitions":[{"state":"FAILED","timestamp":"2026-12-08T18:32:36.349650Z","message":"Job entrypoint command failed with exit code 3, last available logs (truncated to 20,000 chars):\n2026-12-08 18:32:35,240\tINFO job_manager.py:588 -- Runtime env is setting up.\nRunning entrypoint for job sub-no-driver: sh -c 'exit 3'\n","errorType":"JOB_ENTRYPOINT_COMMAND_ERROR","driverNodeId":"a7R3HGzSwtevz4toZoh7lictlGV5ue4VP7/NSw==","driverAgentHttpAddress":"http://10.244.0.12:52365","driverExitCode":3}]}}
+`
+
+	events, err := DecodeEventFileBytes("ray-2.61-events.jsonl", []byte(capturedEvents))
+	require.NoError(t, err)
+	require.Len(t, events, 9)
+
+	clusterInfo := utils.ClusterInfo{Name: "cluster", Namespace: "ns", SessionName: "session1"}
+	h := NewEventHandler(nil)
+	for _, event := range events {
+		require.NoError(t, h.storeEvent("cluster_ns_session1", event))
+	}
+	jobs := h.BuildSnapshot(clusterInfo).SubmissionJobs
+	require.Len(t, jobs, 2)
+
+	states := func(job types.SubmissionJob) []types.JobStatus {
+		var got []types.JobStatus
+		for _, tr := range job.StateTransitions {
+			got = append(got, tr.State)
+		}
+		return got
+	}
+
+	withDriver := jobs["sub-ok"]
+	assert.Equal(t, `python -c "import ray; ray.init(); print('driver', ray.get_runtime_context().get_job_id())"`, withDriver.EntryPoint)
+	assert.Equal(t, map[string]string{"owner": "hs-5494"}, withDriver.Config.Metadata)
+	assert.JSONEq(t, `{"env_vars":{"HF_TOKEN":"<redacted>"}}`, withDriver.Config.SerializedRuntimeEnv)
+	// The duplicate is dropped and the out-of-order events are sorted.
+	assert.Equal(t, []types.JobStatus{types.PENDING, types.JOBRUNNING, types.SUCCEEDED}, states(withDriver))
+	latest, _ := withDriver.LatestTransition()
+	assert.Equal(t, "Job finished successfully.", latest.Message)
+	assert.Equal(t, "6bb4771c6cd2c2d7afcf8b6866887b96272d946579b9ee153fbfcd4b", latest.DriverNodeID)
+	assert.Equal(t, "http://10.244.0.12:52365", latest.DriverAgentHttpAddress)
+	require.NotNil(t, latest.DriverExitCode)
+	assert.Equal(t, 0, *latest.DriverExitCode)
+
+	noDriver := jobs["sub-no-driver"]
+	assert.Equal(t, []types.JobStatus{types.PENDING, types.JOBRUNNING, types.JOBFAILED}, states(noDriver))
+	// Ray sends no exit code until the entrypoint exits.
+	assert.Nil(t, noDriver.StateTransitions[1].DriverExitCode)
+	latest, _ = noDriver.LatestTransition()
+	assert.Equal(t, "JOB_ENTRYPOINT_COMMAND_ERROR", latest.ErrorType)
+	require.NotNil(t, latest.DriverExitCode)
+	assert.Equal(t, 3, *latest.DriverExitCode)
+}
+
+func TestStoreSubmissionJobEventErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		event   map[string]any
+		wantErr string
+	}{
+		{
+			name:    "definition without payload",
+			event:   map[string]any{"eventType": string(types.SUBMISSION_JOB_DEFINITION_EVENT)},
+			wantErr: "does not have 'submissionJobDefinitionEvent'",
+		},
+		{
+			name: "definition without submission ID",
+			event: map[string]any{
+				"eventType":                    string(types.SUBMISSION_JOB_DEFINITION_EVENT),
+				"submissionJobDefinitionEvent": map[string]any{"entrypoint": "echo hi"},
+			},
+			wantErr: "submission ID is empty",
+		},
+		{
+			name: "lifecycle without submission ID",
+			event: map[string]any{
+				"eventType": string(types.SUBMISSION_JOB_LIFECYCLE_EVENT),
+				"submissionJobLifecycleEvent": map[string]any{
+					"stateTransitions": []any{map[string]any{"state": "PENDING", "timestamp": "2026-12-08T18:32:35Z"}},
+				},
+			},
+			wantErr: "submission ID is empty",
+		},
+		{
+			name: "lifecycle without state transitions",
+			event: map[string]any{
+				"eventType":                   string(types.SUBMISSION_JOB_LIFECYCLE_EVENT),
+				"submissionJobLifecycleEvent": map[string]any{"submissionId": "sub-1"},
+			},
+			wantErr: "does not have any state transitions",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewEventHandler(nil)
+			err := h.storeEvent("cluster1", tt.event)
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Empty(t, h.getSubmissionJobsMap("cluster1"))
+		})
+	}
+}
+
 // TestActorLifecycleEventDeduplication verifies that duplicate actor events are correctly filtered
 func TestActorLifecycleEventDeduplication(t *testing.T) {
 	// IDs follow Ray's ID spec; see TestStoreEvent for rationale.

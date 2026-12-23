@@ -3170,7 +3170,11 @@ func TestBuildCollectorContainerAndPodInjection(t *testing.T) {
 					Template: corev1.PodTemplateSpec{
 						Spec: corev1.PodSpec{
 							Containers: []corev1.Container{
-								{Name: "ray-worker", Image: "rayproject/ray:latest"},
+								{
+									Name:  "ray-worker",
+									Image: "rayproject/ray:latest",
+									Env:   []corev1.EnvVar{{Name: utils.RAY_ENABLE_PYTHON_RAY_EVENT_TYPES, Value: "PLATFORM_EVENT"}},
+								},
 							},
 						},
 					},
@@ -3228,6 +3232,9 @@ func TestBuildCollectorContainerAndPodInjection(t *testing.T) {
 	eventTypesV2Env, ok := utils.EnvVarByName(utils.RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_HTTP_ENDPOINT_EXPOSABLE_EVENT_TYPES, headPod.Spec.Containers[utils.RayContainerIndex].Env)
 	assert.True(t, ok)
 	assert.Equal(t, utils.DEFAULT_RAY_EXPOSABLE_EVENT_TYPES, eventTypesV2Env.Value)
+	pythonEventTypesEnv, ok := utils.EnvVarByName(utils.RAY_ENABLE_PYTHON_RAY_EVENT_TYPES, headPod.Spec.Containers[utils.RayContainerIndex].Env)
+	assert.True(t, ok)
+	assert.Equal(t, utils.DEFAULT_RAY_ENABLE_PYTHON_RAY_EVENT_TYPES, pythonEventTypesEnv.Value)
 
 	// Test DefaultWorkerPodTemplate injection and BuildPod volume mounting
 	workerPodTemplate := DefaultWorkerPodTemplate(ctx, *cluster, cluster.Spec.WorkerGroupSpecs[0], "pod-worker", fqdnRayIP, "6379", "group-1", 0, 0)
@@ -3254,6 +3261,9 @@ func TestBuildCollectorContainerAndPodInjection(t *testing.T) {
 	workerEventTypesV2Env, ok := utils.EnvVarByName(utils.RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_HTTP_ENDPOINT_EXPOSABLE_EVENT_TYPES, workerPod.Spec.Containers[utils.RayContainerIndex].Env)
 	assert.True(t, ok)
 	assert.Equal(t, utils.DEFAULT_RAY_EXPOSABLE_EVENT_TYPES, workerEventTypesV2Env.Value)
+	workerPythonEventTypesEnv, ok := utils.EnvVarByName(utils.RAY_ENABLE_PYTHON_RAY_EVENT_TYPES, workerPod.Spec.Containers[utils.RayContainerIndex].Env)
+	assert.True(t, ok)
+	assert.Equal(t, "PLATFORM_EVENT", workerPythonEventTypesEnv.Value)
 }
 
 func TestBuildCollectorContainerSecurityContext(t *testing.T) {
