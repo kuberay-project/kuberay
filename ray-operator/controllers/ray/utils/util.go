@@ -1102,7 +1102,8 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 		}
 
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: doNotFollowRedirects,
 		}
 		dashboardURL := fmt.Sprintf("http://%s", url)
 
@@ -1129,7 +1130,8 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 	return func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: doNotFollowRedirects,
 		}
 		httpProxyURL := fmt.Sprintf("http://%s:%d/", hostIp, port)
 
@@ -1144,6 +1146,12 @@ func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) fun
 			httpProxyURL: httpProxyURL,
 		}
 	}
+}
+
+// doNotFollowRedirects prevents user-controlled Ray heads from redirecting
+// operator requests and potentially leaking operator credentials in proxy mode.
+func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // rayHTTPClientTimeout returns the request deadline for Ray HTTP clients.
