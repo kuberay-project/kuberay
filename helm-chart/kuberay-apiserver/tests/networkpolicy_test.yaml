@@ -1,0 +1,97 @@
+suite: Test NetworkPolicy
+
+release:
+  name: kuberay-apiserver
+  namespace: kuberay-system
+
+templates:
+  - networkpolicy.yaml
+
+tests:
+  - it: Should not create a NetworkPolicy by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should create a NetworkPolicy with default target ports when enabled
+    set:
+      networkPolicy:
+        enabled: true
+    asserts:
+      - containsDocument:
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          name: kuberay-apiserver
+          namespace: kuberay-system
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/component: kuberay-apiserver
+            app.kubernetes.io/name: kuberay-apiserver
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: 8888
+                - protocol: TCP
+                  port: 8887
+
+  - it: Should admit sidecar local ports when `security` is set
+    set:
+      networkPolicy:
+        enabled: true
+      security:
+        proxy:
+          repository: test-repository/test-image
+          tag: test-tag
+        env:
+          HTTP_LOCAL_PORT: 9088
+          GRPC_LOCAL_PORT: 9087
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: 9088
+                - protocol: TCP
+                  port: 9087
+
+  - it: Should include `from` peers when `networkPolicy.from` is set
+    set:
+      networkPolicy:
+        enabled: true
+        from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: ingress-system
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: ingress-system
+
+  - it: Should preserve named `targetPort` values in ingress rules
+    set:
+      networkPolicy:
+        enabled: true
+      service:
+        ports:
+          - name: http
+            protocol: TCP
+            port: 8888
+            targetPort: http
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: http
