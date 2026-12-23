@@ -257,6 +257,7 @@ func main() {
 
 	// Manager options
 	options := ctrl.Options{
+		NewCache: managercache.NewCache,
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{},
 		},

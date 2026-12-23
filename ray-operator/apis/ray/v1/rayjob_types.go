@@ -271,9 +271,15 @@ type RayJobSpec struct {
 	// +optional
 	EntrypointResources string `json:"entrypointResources,omitempty"`
 	// EntrypointNumCpus specifies the number of cpus to reserve for the entrypoint command.
+	// +kubebuilder:validation:Format=float
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3.4e38
 	// +optional
 	EntrypointNumCpus float32 `json:"entrypointNumCpus,omitempty"`
 	// EntrypointNumGpus specifies the number of gpus to reserve for the entrypoint command.
+	// +kubebuilder:validation:Format=float
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3.4e38
 	// +optional
 	EntrypointNumGpus float32 `json:"entrypointNumGpus,omitempty"`
 	// TTLSecondsAfterFinished is the TTL to clean up RayCluster.
