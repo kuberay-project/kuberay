@@ -3,8 +3,9 @@ package session
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -23,7 +25,9 @@ import (
 
 type appPort struct {
 	name string
+	role string
 	port int
+	http bool
 }
 
 type SessionOptions struct {
@@ -41,7 +45,9 @@ const reconnectDelay = 3 * time.Second
 var (
 	dashboardPort = appPort{
 		name: "Ray Dashboard",
+		role: "dashboard",
 		port: 8265,
+		http: true,
 	}
 	clientPort = appPort{
 		name: "Ray Interactive Client",
@@ -49,7 +55,9 @@ var (
 	}
 	servePort = appPort{
 		name: "Ray Serve",
+		role: "serve",
 		port: 8000,
+		http: true,
 	}
 )
 
@@ -58,6 +66,7 @@ var (
 		Forward local ports to the Ray resources.
 
 		Forward different local ports depending on the resource type: RayCluster, RayJob, or RayService.
+		HTTP endpoints are served on a per-resource .localhost hostname so browser state stays separated across resources.
 	`)
 
 	sessionExample = templates.Examples(`
@@ -154,8 +163,6 @@ func (options *SessionOptions) Complete(cmd *cobra.Command, args []string) error
 }
 
 func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory) error {
-	// Cancel on SIGINT/SIGTERM so the port-forward child is torn down along with
-	// the session rather than being reparented to init.
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -168,7 +175,19 @@ func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Forwarding ports to service %s\n", svcName)
+	if svcName == "" {
+		return fmt.Errorf("the head service of %s %s/%s is not available yet", options.ResourceType, options.namespace, options.ResourceName)
+	}
+
+	restConfig, err := factory.ToRESTConfig()
+	if err != nil {
+		return fmt.Errorf("failed to get REST config: %w", err)
+	}
+
+	svc, err := k8sClient.KubernetesClient().CoreV1().Services(options.namespace).Get(ctx, svcName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to get head service %s/%s: %w", options.namespace, svcName, err)
+	}
 
 	var appPorts []appPort
 	switch options.ResourceType {
@@ -182,51 +201,126 @@ func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory)
 		return fmt.Errorf("unsupported resource type: %s", options.ResourceType)
 	}
 
-	var kubectlArgs []string
-	if options.currentContext != "" {
-		kubectlArgs = append(kubectlArgs, "--context", options.currentContext)
-	}
-	// TODO (dxia): forward more global kubectl flags like --server, --insecure-skip-tls-verify, --token, --tls-server-name, --user, --password, etc?
-
-	kubectlArgs = append(kubectlArgs, "port-forward", "-n", options.namespace, "service/"+svcName)
-	for _, appPort := range appPorts {
-		kubectlArgs = append(kubectlArgs, fmt.Sprintf("%d:%d", appPort.port, appPort.port))
+	apiServerHost := restConfig.Host
+	if parsed, parseErr := url.Parse(restConfig.Host); parseErr == nil && parsed.Host != "" {
+		apiServerHost = parsed.Host
 	}
 
-	for _, appPort := range appPorts {
-		fmt.Printf("%s: http://localhost:%d\n", appPort.name, appPort.port)
+	type endpoint struct {
+		host      string
+		listeners []loopbackListener
+		appPort   appPort
 	}
-	fmt.Println()
+
+	endpoints := make([]endpoint, 0, len(appPorts))
+	closeAllListeners := func() {
+		for _, ep := range endpoints {
+			for _, ln := range ep.listeners {
+				_ = ln.Close()
+			}
+		}
+	}
+
+	for _, p := range appPorts {
+		listeners, listenErr := listenLoopback(ctx, p.port)
+		if listenErr != nil {
+			closeAllListeners()
+			return fmt.Errorf("failed to listen on local port %d: %w", p.port, listenErr)
+		}
+		ep := endpoint{
+			appPort:   p,
+			listeners: listeners,
+		}
+		if p.http {
+			ep.host = sessionHostname(apiServerHost, options.namespace, options.ResourceType, options.ResourceName, svc.Name, string(svc.UID), p.role)
+		}
+		endpoints = append(endpoints, ep)
+	}
+	defer closeAllListeners()
+
+	out := options.ioStreams.Out
+	_, _ = fmt.Fprintf(out, "Forwarding ports to service %s\n", svcName)
+	for _, ep := range endpoints {
+		if ep.appPort.http {
+			_, _ = fmt.Fprintf(out, "%s: http://%s:%d\n", ep.appPort.name, ep.host, ep.appPort.port)
+		} else {
+			_, _ = fmt.Fprintf(out, "%s: http://localhost:%d\n", ep.appPort.name, ep.appPort.port)
+		}
+	}
+	_, _ = fmt.Fprintln(out)
+
+	var (
+		transportsMu sync.Mutex
+		transports   []*http.Transport
+		servers      []*http.Server
+	)
+
+	tunnel := newPodTunnel(k8sClient.KubernetesClient(), restConfig, options.namespace, svcName, appPorts, out, options.Verbose, func() {
+		transportsMu.Lock()
+		snapshot := append([]*http.Transport(nil), transports...)
+		transportsMu.Unlock()
+		for _, tr := range snapshot {
+			tr.CloseIdleConnections()
+		}
+	})
+
+	for _, ep := range endpoints {
+		if !ep.appPort.http {
+			continue
+		}
+		port := ep.appPort.port
+		tr := &http.Transport{
+			DialContext: func(dialCtx context.Context, _, _ string) (conn loopbackConn, err error) {
+				return tunnel.dialPipe(dialCtx, port)
+			},
+			ForceAttemptHTTP2:   false,
+			DisableCompression:  true,
+			IdleConnTimeout:     90 * time.Second,
+			MaxIdleConnsPerHost: 32,
+		}
+		transports = append(transports, tr)
+		proxy := newSessionReverseProxy(ep.host, port, tr)
+		handler := newSessionHTTPHandler(ep.appPort.name, ep.host, port, proxy)
+		srv := &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		servers = append(servers, srv)
+	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for {
-			portforwardCmd := exec.CommandContext(ctx, "kubectl", kubectlArgs...)
-			portforwardCmd.Stdout = options.ioStreams.Out
-			portforwardCmd.Stderr = options.ioStreams.ErrOut
+		tunnel.run(ctx)
+	})
 
-			if options.Verbose {
-				fmt.Printf("Running: %s\n", strings.Join(portforwardCmd.Args, " "))
+	serverIdx := 0
+	for _, ep := range endpoints {
+		if ep.appPort.http {
+			srv := servers[serverIdx]
+			serverIdx++
+			for _, ln := range ep.listeners {
+				wg.Go(func() {
+					_ = srv.Serve(ln)
+				})
 			}
-
-			if err = portforwardCmd.Run(); err == nil {
-				return
-			}
-
-			// The session was terminated: exec.CommandContext has already killed
-			// the port-forward child, so stop trying to reconnect.
-			if ctx.Err() != nil {
-				return
-			}
-
-			fmt.Printf("failed to port-forward: %v. Retrying in %v ...\n\n", err, reconnectDelay)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(reconnectDelay):
+		} else {
+			port := ep.appPort.port
+			for _, ln := range ep.listeners {
+				wg.Go(func() {
+					serveTCPListener(ctx, ln, func(conn loopbackConn) {
+						tunnel.forwardTCPConn(ctx, conn, port)
+					})
+				})
 			}
 		}
-	})
+	}
+
+	<-ctx.Done()
+	for _, srv := range servers {
+		_ = srv.Close()
+	}
+	closeAllListeners()
+	tunnel.closeActive()
 
 	wg.Wait()
 	return nil
