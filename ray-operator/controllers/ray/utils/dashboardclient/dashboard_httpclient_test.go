@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jarcoal/httpmock"
 	. "github.com/onsi/ginkgo/v2"
@@ -316,16 +319,64 @@ func gzipBytes(data []byte) []byte {
 	return buf.Bytes()
 }
 
+type countingReadCloser struct {
+	rc    io.ReadCloser
+	count *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	c.count.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+type countingRoundTripper struct {
+	base  http.RoundTripper
+	count *atomic.Int64
+}
+
+func (c *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := c.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &countingReadCloser{rc: resp.Body, count: c.count}
+	return resp, nil
+}
+
+func buildNestedObjectJSON(wrapperPrefix string, count int, suffix string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(wrapperPrefix)
+	for i := range count {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('"')
+		buf.WriteString(strconv.Itoa(i))
+		buf.WriteString(`":{}`)
+	}
+	buf.WriteString(suffix)
+	return buf.Bytes()
+}
+
 var _ = Describe("RayDashboardClient response size limits", func() {
 	var (
-		server *httptest.Server
-		client *RayDashboardClient
+		server    *httptest.Server
+		client    *RayDashboardClient
+		bytesRead atomic.Int64
 	)
 
 	startServer := func(handler http.HandlerFunc) {
+		bytesRead.Store(0)
 		server = httptest.NewServer(handler)
 		client = &RayDashboardClient{}
-		client.InitClient(&http.Client{}, server.URL, "")
+		client.InitClient(&http.Client{
+			Transport: &countingRoundTripper{base: http.DefaultTransport, count: &bytesRead},
+		}, server.URL, "")
 	}
 
 	AfterEach(func() {
@@ -376,8 +427,57 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 			Expect(info.JobStatus).To(Equal(rayv1.JobStatusRunning))
 		})
 
+		It("accepts a full RayJobInfo with nested runtime_env, metadata, and unknown fields", func() {
+			raw := []byte(`{
+				"error_type": "SCRIPT_ERROR",
+				"metadata": {"owner": "team-a", "env": "dev"},
+				"runtime_env": {
+					"working_dir": "./",
+					"pip": ["requests==2.32.0"],
+					"env_vars": {"FOO": "bar"},
+					"eager_install": false,
+					"retries": 2
+				},
+				"status": "RUNNING",
+				"entrypoint": "python main.py",
+				"job_id": "01000000",
+				"submission_id": "sub-1",
+				"message": "running",
+				"start_time": 1700000000000,
+				"end_time": 1700000005000,
+				"extra_ignored": {"nested": [1, 2, 3]}
+			}`)
+			gz := gzipBytes(raw)
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			info, err := client.GetJobInfo(context.Background(), "job-full")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(info.ErrorType).ToNot(BeNil())
+			Expect(*info.ErrorType).To(Equal("SCRIPT_ERROR"))
+			Expect(info.Metadata).To(Equal(map[string]string{"owner": "team-a", "env": "dev"}))
+			Expect(info.RuntimeEnv["working_dir"]).To(Equal("./"))
+			Expect(info.RuntimeEnv["pip"]).To(Equal([]any{"requests==2.32.0"}))
+			Expect(info.RuntimeEnv["env_vars"]).To(Equal(map[string]any{"FOO": "bar"}))
+			Expect(info.RuntimeEnv["eager_install"]).To(BeFalse())
+			Expect(info.RuntimeEnv["retries"]).To(Equal(float64(2)))
+			Expect(info.JobStatus).To(Equal(rayv1.JobStatusRunning))
+			Expect(info.Entrypoint).To(Equal("python main.py"))
+			Expect(info.JobId).To(Equal("01000000"))
+			Expect(info.SubmissionId).To(Equal("sub-1"))
+			Expect(info.Message).To(Equal("running"))
+			Expect(info.StartTime).To(Equal(uint64(1700000000000)))
+			Expect(info.EndTime).To(Equal(uint64(1700000005000)))
+		})
+
 		It("rejects a gzipped response exceeding the limit", func() {
-			gz := gzipBytes(make([]byte, 16<<20))
+			payload := append(bytes.Repeat([]byte(" "), int(defaultMaxResponseBodyBytes)), []byte(`{"status":"RUNNING"}`)...)
+			gz := gzipBytes(payload)
 
 			startServer(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Encoding", "gzip")
@@ -389,6 +489,85 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 			_, err := client.GetJobInfo(context.Background(), "job-gz")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed size"))
+		})
+
+		It("rejects a large gzipped invalid payload without reading the whole body", func() {
+			gz := gzipBytes(make([]byte, 16<<20))
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			_, err := client.GetJobInfo(context.Background(), "job-nul")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("GetJobInfo fail:"))
+			Expect(err.Error()).To(ContainSubstring("...(truncated)"))
+			Expect(len(err.Error())).To(BeNumerically("<=", maxErrorBodySnippetBytes+128))
+			Expect(bytesRead.Load()).To(BeNumerically("<", 64<<10))
+		})
+
+		It("rejects runtime_env with too many values within the byte limit", func() {
+			var buf bytes.Buffer
+			buf.WriteString(`{"status":"RUNNING","runtime_env":{"a":[`)
+			for i := range maxJobRuntimeEnvValues + 10 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteString(`{}`)
+			}
+			buf.WriteString(`]}}`)
+			Expect(int64(buf.Len())).To(BeNumerically("<", defaultMaxResponseBodyBytes))
+			gz := gzipBytes(buf.Bytes())
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			_, err := client.GetJobInfo(context.Background(), "job-env-count")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed values"))
+		})
+
+		It("rejects runtime_env exceeding maximum nesting depth", func() {
+			depth := maxRuntimeEnvDepth + 2
+			raw := `{"status":"RUNNING","runtime_env":` + strings.Repeat(`{"a":`, depth) + `1` + strings.Repeat(`}`, depth) + `}`
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(raw))
+			})
+
+			_, err := client.GetJobInfo(context.Background(), "job-env-depth")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed nesting depth"))
+		})
+
+		It("rejects metadata with too many entries within the byte limit", func() {
+			var buf bytes.Buffer
+			buf.WriteString(`{"status":"RUNNING","metadata":{`)
+			for i := range maxJobMetadataEntries + 1 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteByte('"')
+				buf.WriteString(strconv.Itoa(i))
+				buf.WriteString(`":""`)
+			}
+			buf.WriteString(`}}`)
+			Expect(int64(buf.Len())).To(BeNumerically("<", defaultMaxResponseBodyBytes))
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(buf.Bytes())
+			})
+
+			_, err := client.GetJobInfo(context.Background(), "job-metadata-count")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed entries"))
 		})
 
 		It("rejects an uncompressed response exceeding the limit with Content-Length", func() {
@@ -405,7 +584,7 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 		})
 
 		It("rejects a chunked uncompressed response exceeding the limit without Content-Length", func() {
-			chunk := bytes.Repeat([]byte("b"), 64<<10)
+			chunk := bytes.Repeat([]byte(" "), 64<<10)
 			target := int(defaultMaxResponseBodyBytes) + 1
 
 			startServer(func(w http.ResponseWriter, _ *http.Request) {
@@ -459,8 +638,208 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 	})
 
 	Describe("GetServeDetails", func() {
+		It("accepts Ray Serve JSON with null fields, unknown fields, and a large skipped replicas array", func() {
+			largeReplicas := strings.Repeat(`{"replica_id":"r1","state":"RUNNING"},`, 100000) + `{"replica_id":"last","state":"RUNNING"}`
+			Expect(len(largeReplicas)).To(BeNumerically(">", 3<<20))
+			raw := fmt.Sprintf(`{
+				"deploy_mode": "MULTI_APP",
+				"proxies": {"node-1": {"status": "HEALTHY"}},
+				"applications": {
+					"app1": {
+						"name": "app1",
+						"route_prefix": null,
+						"docs_path": null,
+						"status": "RUNNING",
+						"message": "",
+						"last_deployed_time_s": 1700000000.5,
+						"deployments": {
+							"dep1": {
+								"name": "dep1",
+								"status": "HEALTHY",
+								"message": "ok",
+								"route_prefix": null,
+								"deployment_config": {"num_replicas": 1},
+								"replicas": [%s]
+							}
+						}
+					}
+				}
+			}`, largeReplicas)
+			gz := gzipBytes([]byte(raw))
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			statuses, err := client.GetMultiApplicationStatus(context.Background())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(statuses).To(HaveKey("app1"))
+			Expect(statuses["app1"].Status).To(Equal("RUNNING"))
+			Expect(statuses["app1"].Deployments["dep1"].Status).To(Equal("HEALTHY"))
+			Expect(statuses["app1"].Deployments["dep1"].Message).To(Equal("ok"))
+		})
+
+		It("converts ServeDetails directly including nil and empty maps", func() {
+			statuses, err := client.ConvertServeDetailsToApplicationStatuses(nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(statuses).To(BeEmpty())
+
+			statuses, err = client.ConvertServeDetailsToApplicationStatuses(&utiltypes.ServeDetails{
+				Applications: map[string]utiltypes.ServeApplicationDetails{
+					"nil-deps": {
+						ServeApplicationStatus: utiltypes.ServeApplicationStatus{Name: "nil-deps", Status: "DEPLOYING"},
+						Deployments:            nil,
+					},
+					"empty-deps": {
+						ServeApplicationStatus: utiltypes.ServeApplicationStatus{Name: "empty-deps", Status: "RUNNING", Message: "ready"},
+						Deployments:            map[string]utiltypes.ServeDeploymentDetails{},
+					},
+					"with-deps": {
+						ServeApplicationStatus: utiltypes.ServeApplicationStatus{Name: "with-deps", Status: "RUNNING"},
+						Deployments: map[string]utiltypes.ServeDeploymentDetails{
+							"d1": {
+								ServeDeploymentStatus: utiltypes.ServeDeploymentStatus{Name: "d1", Status: "HEALTHY", Message: "ok"},
+								RoutePrefix:           "/d1",
+							},
+						},
+					},
+				},
+			})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(statuses["nil-deps"].Deployments).To(BeNil())
+			Expect(statuses["empty-deps"].Deployments).ToNot(BeNil())
+			Expect(statuses["empty-deps"].Deployments).To(BeEmpty())
+			Expect(statuses["with-deps"].Deployments["d1"]).To(Equal(utiltypes.ServeDeploymentStatus{
+				Name:    "d1",
+				Status:  "HEALTHY",
+				Message: "ok",
+			}))
+		})
+
+		It("rejects a 10 MiB gzipped applications map early with bounded memory", func() {
+			payload := buildNestedObjectJSON(`{"applications":{`, 883068, `}}`)
+			Expect(int64(len(payload))).To(BeNumerically("<", maxServeDetailsResponseBodyBytes))
+			gz := gzipBytes(payload)
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			_, err := client.GetMultiApplicationStatus(context.Background())
+			runtime.ReadMemStats(&after)
+
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed applications"))
+			Expect(bytesRead.Load()).To(BeNumerically("<", 1<<20))
+			Expect(after.TotalAlloc - before.TotalAlloc).To(BeNumerically("<", 10<<20))
+		})
+
+		It("rejects a single application exceeding maxServeDeployments", func() {
+			payload := buildNestedObjectJSON(`{"applications":{"app1":{"deployments":{`, maxServeDeployments+1, `}}}}`)
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(payload)
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed deployments"))
+		})
+
+		It("rejects cumulative deployments across applications exceeding maxServeDeployments", func() {
+			var buf bytes.Buffer
+			buf.WriteString(`{"applications":{`)
+			for appIdx := range 5 {
+				if appIdx > 0 {
+					buf.WriteByte(',')
+				}
+				fmt.Fprintf(&buf, `"app%d":{"deployments":{`, appIdx)
+				for depIdx := range 1000 {
+					if depIdx > 0 {
+						buf.WriteByte(',')
+					}
+					fmt.Fprintf(&buf, `"d%d":{}`, depIdx)
+				}
+				buf.WriteString(`}}`)
+			}
+			buf.WriteString(`}}`)
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(buf.Bytes())
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed deployments"))
+		})
+
+		It("rejects duplicate application keys exceeding maxServeApplications", func() {
+			var buf bytes.Buffer
+			buf.WriteString(`{"applications":{`)
+			for i := range maxServeApplications + 1 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteString(`"dup":{}`)
+			}
+			buf.WriteString(`}}`)
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(buf.Bytes())
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed applications"))
+		})
+
+		It("rejects repeated top-level applications keys whose sum exceeds maxServeApplications", func() {
+			half := buildNestedObjectJSON(`{`, maxServeApplications/2+1, `}`)
+			payload := fmt.Sprintf(`{"applications":%s,"applications":%s}`, half, half)
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(payload))
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed applications"))
+		})
+
+		It("rejects retained strings exceeding maxServeDetailsExtractedBytes", func() {
+			payload := fmt.Sprintf(`{"applications":{"app1":{"message":"%s"}}}`, strings.Repeat("m", maxServeDetailsExtractedBytes+1))
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(payload))
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("serve details strings exceed maximum allowed size"))
+		})
+
+		It("rejects trailing JSON tokens", func() {
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"applications":{}}{}`))
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("GetServeDetails failed. Failed to unmarshal bytes:"))
+		})
+
 		It("rejects a gzipped response exceeding the limit", func() {
-			gz := gzipBytes(make([]byte, 12<<20))
+			payload := append(bytes.Repeat([]byte(" "), int(maxServeDetailsResponseBodyBytes)), []byte(`{"applications":{}}`)...)
+			gz := gzipBytes(payload)
 
 			startServer(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Encoding", "gzip")
@@ -472,6 +851,24 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 			_, err := client.GetServeDetails(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed size"))
+		})
+
+		It("rejects a large gzipped invalid payload early", func() {
+			gz := gzipBytes(make([]byte, 12<<20))
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			_, err := client.GetServeDetails(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("GetServeDetails failed. Failed to unmarshal bytes:"))
+			Expect(err.Error()).To(ContainSubstring("...(truncated)"))
+			Expect(len(err.Error())).To(BeNumerically("<=", maxErrorBodySnippetBytes+128))
+			Expect(bytesRead.Load()).To(BeNumerically("<", 64<<10))
 		})
 
 		It("truncates large invalid JSON bodies in errors", func() {
@@ -560,7 +957,8 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 		})
 
 		It("rejects a gzipped response exceeding the limit", func() {
-			gz := gzipBytes(make([]byte, 12<<20))
+			payload := append(bytes.Repeat([]byte(" "), int(maxListJobsResponseBodyBytes)), []byte(`[]`)...)
+			gz := gzipBytes(payload)
 
 			startServer(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Encoding", "gzip")
@@ -571,6 +969,81 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 			_, err := client.ListJobs(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed size"))
+		})
+
+		It("rejects a job list exceeding maxListJobsCount within the byte limit", func() {
+			var buf bytes.Buffer
+			buf.WriteByte('[')
+			for i := range maxListJobsCount + 1 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteString(`{}`)
+			}
+			buf.WriteByte(']')
+			Expect(int64(buf.Len())).To(BeNumerically("<", maxListJobsResponseBodyBytes))
+			gz := gzipBytes(buf.Bytes())
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			_, err := client.ListJobs(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed entries"))
+			Expect(bytesRead.Load()).To(BeNumerically("<", 256<<10))
+		})
+
+		It("rejects a job list exceeding cumulative runtime_env values", func() {
+			var buf bytes.Buffer
+			buf.WriteString(`[{"runtime_env":{"a":[`)
+			for i := range maxListJobsRuntimeEnvValues + 1 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteString(`{}`)
+			}
+			buf.WriteString(`]}}]`)
+			Expect(int64(buf.Len())).To(BeNumerically("<", maxListJobsResponseBodyBytes))
+			gz := gzipBytes(buf.Bytes())
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			_, err := client.ListJobs(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed values"))
+		})
+
+		It("rejects a job list exceeding cumulative metadata entries", func() {
+			var buf bytes.Buffer
+			buf.WriteString(`[{"metadata":{`)
+			for i := range maxListJobsMetadataEntries + 1 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteByte('"')
+				buf.WriteString(strconv.Itoa(i))
+				buf.WriteString(`":""`)
+			}
+			buf.WriteString(`}}]`)
+			Expect(int64(buf.Len())).To(BeNumerically("<", maxListJobsResponseBodyBytes))
+			gz := gzipBytes(buf.Bytes())
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			_, err := client.ListJobs(context.Background())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("exceeds maximum allowed entries"))
 		})
 	})
 
@@ -623,8 +1096,24 @@ var _ = Describe("RayDashboardClient response size limits", func() {
 	})
 
 	Describe("GetJobLog", func() {
+		It("accepts a valid gzipped log response with unknown fields", func() {
+			gz := gzipBytes([]byte(`{"logs":"line1\nline2","extra":[1,2,3]}`))
+
+			startServer(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+
+			logs, err := client.GetJobLog(context.Background(), "job-log")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(logs).ToNot(BeNil())
+			Expect(*logs).To(Equal("line1\nline2"))
+		})
+
 		It("rejects a gzipped response exceeding the limit", func() {
-			gz := gzipBytes(make([]byte, 12<<20))
+			payload := append(bytes.Repeat([]byte(" "), int(maxJobLogResponseBodyBytes)), []byte(`{"logs":""}`)...)
+			gz := gzipBytes(payload)
 
 			startServer(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Encoding", "gzip")
