@@ -239,3 +239,24 @@ tests:
       - equal:
           path: spec.template.spec.serviceAccountName
           value: test-sa
+
+  - it: Should default to `--auth-mode=passthrough`
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--auth-mode=passthrough"
+
+  - it: Should pass `--auth-mode=service-account` when configured
+    set:
+      authMode: service-account
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--auth-mode=service-account"
+
+  - it: Should fail rendering when `authMode` is invalid
+    set:
+      authMode: invalid
+    asserts:
+      - failedTemplate:
+          errorMessage: 'invalid authMode "invalid": expected "passthrough" or "service-account"'

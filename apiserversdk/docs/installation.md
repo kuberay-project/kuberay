@@ -70,8 +70,10 @@ helm install kuberay-apiserver .
 ```
 
 > [!IMPORTANT]
-> You may receive an "Unauthorized" error when making a request if you install the
-> APIServer with security proxy. Please try the APIServer without a security proxy.
+> By default, the APIServer forwards each caller's Kubernetes Bearer token
+> (`-H 'Authorization: Bearer <token>'`) to the Kubernetes API server so RBAC
+> governs every request. To use the APIServer's own ServiceAccount credentials
+> instead, install with `--set authMode=service-account --set rbacEnable=true`.
 
 ## Step 4: Port-forwarding the APIServer service
 

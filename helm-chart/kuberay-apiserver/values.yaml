@@ -96,14 +96,17 @@ route:
   enabled: false
   annotations: {}
 
-# -- Install Default RBAC roles and bindings
-rbacEnable: true
+# -- Install Default RBAC roles and bindings (only needed when authMode is "service-account")
+rbacEnable: false
 
 # -- The chart can be installed by users with permissions to a single namespace only
 singleNamespaceInstall: false
 
 # -- If set to true, APIServer v2 would be served on the same port as the APIServer v1.
 enableAPIServerV2: true
+
+# -- Kubernetes authentication mode for API requests ("passthrough" or "service-account").
+authMode: "passthrough"
 
 # security definition. Comment it out if security is not required
 security:

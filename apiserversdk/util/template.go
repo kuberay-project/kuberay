@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
 
+	"github.com/ray-project/kuberay/apiserver/pkg/auth"
 	"github.com/ray-project/kuberay/apiserver/pkg/manager"
 	"github.com/ray-project/kuberay/apiserver/pkg/model"
 	"github.com/ray-project/kuberay/apiserver/pkg/util"
@@ -81,10 +85,10 @@ func NewComputeTemplateMiddleware(clientManager manager.ClientManagerInterface) 
 			resourceManager := manager.NewResourceManager(clientManager)
 
 			if headGroupMap != nil {
-				computeTemplate, err := getComputeTemplate(context.Background(), resourceManager, headGroupMap, namespace)
+				computeTemplate, err := getComputeTemplate(r.Context(), resourceManager, headGroupMap, namespace)
 				if err != nil {
 					klog.Errorf("ComputeTemplate middleware: Failed to get compute template for head group: %v", err)
-					http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+					writeComputeTemplateError(w, err)
 					return
 				}
 				if computeTemplate != nil {
@@ -95,10 +99,10 @@ func NewComputeTemplateMiddleware(clientManager manager.ClientManagerInterface) 
 			// Apply compute templates to worker groups
 			for i, workerGroupSpec := range workerGroupMaps {
 				if workerGroupMap, ok := workerGroupSpec.(map[string]any); ok {
-					computeTemplate, err := getComputeTemplate(context.Background(), resourceManager, workerGroupMap, namespace)
+					computeTemplate, err := getComputeTemplate(r.Context(), resourceManager, workerGroupMap, namespace)
 					if err != nil {
 						klog.Errorf("ComputeTemplate middleware: Failed to get compute template for worker group %d: %v", i, err)
-						http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+						writeComputeTemplateError(w, err)
 						return
 					}
 					if computeTemplate != nil {
@@ -126,6 +130,19 @@ func NewComputeTemplateMiddleware(clientManager manager.ClientManagerInterface) 
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func writeComputeTemplateError(w http.ResponseWriter, err error) {
+	if util.IsUserErrorCodeMatch(err, codes.Unauthenticated) || apierrors.IsUnauthorized(err) || errors.Is(err, auth.ErrMissingBearerAuth) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+		return
+	}
+	if util.IsUserErrorCodeMatch(err, codes.PermissionDenied) || apierrors.IsForbidden(err) {
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 }
 
 // Convert the request body to map, handling both JSON and YAML formats

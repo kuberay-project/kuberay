@@ -3,6 +3,7 @@ package apiserversdk
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,11 +11,13 @@ import (
 	"net/url"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/ray-project/kuberay/apiserver/pkg/auth"
 	"github.com/ray-project/kuberay/apiserver/pkg/manager"
 	apiserversdkutil "github.com/ray-project/kuberay/apiserversdk/util"
 	rayutil "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -23,41 +26,82 @@ import (
 type MuxConfig struct {
 	KubernetesConfig *rest.Config
 	Middleware       func(http.Handler) http.Handler
+	AuthMode         auth.Mode
 }
 
 func NewMux(config MuxConfig, clientManager manager.ClientManagerInterface) (*http.ServeMux, error) {
+	if config.KubernetesConfig == nil {
+		return nil, errors.New("kubernetes config is required")
+	}
+	mode, err := auth.ParseMode(string(config.AuthMode))
+	if err != nil {
+		return nil, err
+	}
+
 	u, err := url.Parse(config.KubernetesConfig.Host) // parse the K8s API server URL from the KubernetesConfig.
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse url %s from config: %w", config.KubernetesConfig.Host, err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(u)
-	baseTransport, err := rest.TransportFor(config.KubernetesConfig) // rest.TransportFor provides the auth to the K8s API server.
-	if err != nil {
-		return nil, fmt.Errorf("failed to get transport for config: %w", err)
+
+	var proxyTransport http.RoundTripper
+	var k8sClient *kubernetes.Clientset
+	switch mode {
+	case auth.ModePassthrough:
+		anonCfg, anonTransport, err := auth.NewAnonymousTransport(config.KubernetesConfig)
+		if err != nil {
+			return nil, err
+		}
+		proxyTransport = &auth.ContextBearerAuthRoundTripper{Base: anonTransport}
+		k8sClient, err = kubernetes.NewForConfigAndClient(anonCfg, &http.Client{Transport: proxyTransport})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
+		}
+		if cm, ok := clientManager.(*manager.ClientManager); clientManager == nil || (ok && cm.AuthMode() != auth.ModePassthrough) {
+			clientManager, err = manager.NewClientManagerWithAuthMode(config.KubernetesConfig, auth.ModePassthrough)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create passthrough client manager: %w", err)
+			}
+		}
+	case auth.ModeServiceAccount:
+		baseTransport, err := rest.TransportFor(config.KubernetesConfig) // rest.TransportFor provides the auth to the K8s API server.
+		if err != nil {
+			return nil, fmt.Errorf("failed to get transport for config: %w", err)
+		}
+		proxyTransport = baseTransport
+		k8sClient, err = kubernetes.NewForConfig(config.KubernetesConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
+		}
 	}
-	proxy.Transport = newRetryRoundTripper(baseTransport)
-	var handler http.Handler = proxy
-	if config.Middleware != nil {
-		handler = config.Middleware(proxy)
+
+	proxy.Transport = newRetryRoundTripper(proxyTransport)
+
+	wrap := func(h http.Handler) http.Handler {
+		if mode == auth.ModePassthrough {
+			h = auth.RequireBearerTokenMiddleware(h)
+		}
+		if config.Middleware != nil {
+			h = config.Middleware(h)
+		}
+		return h
 	}
 
 	mux := http.NewServeMux()
 	// TODO: add template features to specify routes.
-	mux.Handle("/apis/ray.io/v1/", handler)                                                                                              // forward KubeRay CR requests.
-	mux.Handle("GET /apis/events.k8s.io/v1/namespaces/{namespace}/events", withFieldSelector(handler, "regarding.apiVersion=ray.io/v1")) // allow querying KubeRay CR events.
-
-	k8sClient := kubernetes.NewForConfigOrDie(config.KubernetesConfig)
+	mux.Handle("/apis/ray.io/v1/", wrap(proxy))                                                                                              // forward KubeRay CR requests.
+	mux.Handle("GET /apis/events.k8s.io/v1/namespaces/{namespace}/events", wrap(withFieldSelector(proxy, "regarding.apiVersion=ray.io/v1"))) // allow querying KubeRay CR events.
 
 	// Compute Template middleware
 	ctMiddleware := apiserversdkutil.NewComputeTemplateMiddleware(clientManager)
-	mux.Handle("POST /apis/ray.io/v1/namespaces/{namespace}/rayclusters", ctMiddleware(handler))
-	mux.Handle("PUT /apis/ray.io/v1/namespaces/{namespace}/rayclusters/{name}", ctMiddleware(handler))
-	mux.Handle("POST /apis/ray.io/v1/namespaces/{namespace}/rayjobs", ctMiddleware(handler))
-	mux.Handle("PUT /apis/ray.io/v1/namespaces/{namespace}/rayjobs/{name}", ctMiddleware(handler))
-	mux.Handle("POST /apis/ray.io/v1/namespaces/{namespace}/rayservices", ctMiddleware(handler))
-	mux.Handle("PUT /apis/ray.io/v1/namespaces/{namespace}/rayservices/{name}", ctMiddleware(handler))
+	mux.Handle("POST /apis/ray.io/v1/namespaces/{namespace}/rayclusters", wrap(ctMiddleware(proxy)))
+	mux.Handle("PUT /apis/ray.io/v1/namespaces/{namespace}/rayclusters/{name}", wrap(ctMiddleware(proxy)))
+	mux.Handle("POST /apis/ray.io/v1/namespaces/{namespace}/rayjobs", wrap(ctMiddleware(proxy)))
+	mux.Handle("PUT /apis/ray.io/v1/namespaces/{namespace}/rayjobs/{name}", wrap(ctMiddleware(proxy)))
+	mux.Handle("POST /apis/ray.io/v1/namespaces/{namespace}/rayservices", wrap(ctMiddleware(proxy)))
+	mux.Handle("PUT /apis/ray.io/v1/namespaces/{namespace}/rayservices/{name}", wrap(ctMiddleware(proxy)))
 
-	requireKubeRayServiceHandler := requireKubeRayService(handler, k8sClient)
+	requireKubeRayServiceHandler := wrap(requireKubeRayService(proxy, k8sClient))
 	// Allow accessing KubeRay dashboards and job submissions.
 	// Note: We also register "/proxy" to avoid the trailing slash redirection
 	// See https://pkg.go.dev/net/http#hdr-Trailing_slash_redirection-ServeMux
@@ -92,6 +136,15 @@ func requireKubeRayService(handler http.Handler, k8sClient *kubernetes.Clientset
 			LabelSelector: "app.kubernetes.io/name=" + rayutil.ApplicationName,
 		})
 		if err != nil {
+			if apierrors.IsUnauthorized(err) || errors.Is(err, auth.ErrMissingBearerAuth) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+				return
+			}
+			if apierrors.IsForbidden(err) {
+				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				return
+			}
 			http.Error(w, "failed to list kuberay services", http.StatusInternalServerError)
 			return
 		}
