@@ -7,6 +7,21 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
 
+func TestDecodePathSessionTimezone(t *testing.T) {
+	location, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "cluster-metadata/raycluster/default_example/session_2026-12-22_11-05-39_547468_77"
+	c, err := DecodePath(key, "", location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CreateTime != "2026-12-22T03:05:39Z" || c.CreateTimeStamp != 1797908739 {
+		t.Fatalf("session in %s: got %s (%d), want 2026-12-22T03:05:39Z (1797908739)", location, c.CreateTime, c.CreateTimeStamp)
+	}
+}
+
 func TestDecodePath(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -105,7 +120,7 @@ func TestDecodePath(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := DecodePath(tc.filePath, tc.rootDir)
+			c, err := DecodePath(tc.filePath, tc.rootDir, time.UTC)
 
 			if tc.expectErr {
 				if err == nil {
@@ -143,7 +158,7 @@ func TestDecodePath(t *testing.T) {
 
 func TestMetadirPathRoundTrip(t *testing.T) {
 	const sessionID = "session_2026-05-15_10-30-55_123456"
-	sessionTime, _ := utils.GetDateTimeFromSessionID(sessionID)
+	sessionTime, _ := utils.GetDateTimeFromSessionID(sessionID, time.UTC)
 
 	cases := []utils.ClusterInfo{
 		{Namespace: "default", Name: "raycluster1"},
@@ -158,7 +173,7 @@ func TestMetadirPathRoundTrip(t *testing.T) {
 			t.Run(rootDir+"/"+in.Namespace+"/"+in.Name, func(t *testing.T) {
 				fullKey := EncodePath(in, rootDir, sessionID)
 
-				got, err := DecodePath(fullKey, rootDir)
+				got, err := DecodePath(fullKey, rootDir, time.UTC)
 				if err != nil {
 					t.Fatalf("DecodePath(%q) failed: %v", fullKey, err)
 				}

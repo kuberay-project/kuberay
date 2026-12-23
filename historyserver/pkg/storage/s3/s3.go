@@ -45,6 +45,7 @@ import (
 const timeout = 2 * time.Minute
 
 type RayLogsHandler struct {
+	sessionLocation     *time.Location
 	S3Client            *s3.S3
 	LogFiles            chan string
 	HttpClient          *http.Client
@@ -185,7 +186,7 @@ func (r *RayLogsHandler) List() (res []utils.ClusterInfo) {
 					prefix, len(page.Contents), len(page.CommonPrefixes))
 
 				for _, object := range page.Contents {
-					c, err := clustermetadata.DecodePath(*object.Key, r.S3RootDir)
+					c, err := clustermetadata.DecodePath(*object.Key, r.S3RootDir, r.sessionLocation)
 					if err != nil {
 						logrus.Errorf("Failed to parse meta file path: %s, error: %v", *object.Key, err)
 						continue
@@ -270,7 +271,12 @@ func NewReader(c *types.RayHistoryServerConfig, jd map[string]any) (storage.Stor
 	config := &config{}
 	config.completeHSConfig(c, jd)
 
-	return New(config)
+	reader, err := New(config)
+	if err != nil {
+		return nil, err
+	}
+	reader.sessionLocation = c.SessionLocation
+	return reader, nil
 }
 
 func NewWriter(c *types.RayCollectorConfig, jd map[string]any) (storage.StorageWriter, error) {

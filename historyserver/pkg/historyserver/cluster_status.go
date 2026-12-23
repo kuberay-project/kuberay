@@ -1,6 +1,7 @@
 package historyserver
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -61,7 +62,7 @@ func NewClusterStatusBuilder() *ClusterStatusBuilder {
 // ParseSessionTimestamp parses the session timestamp from sessionName.
 // Expected format: "session_2006-01-02_15-04-05_123456" or "session_2006-01-02_15-04-05_123456_1"
 // Returns zero time if parsing fails.
-func ParseSessionTimestamp(sessionName string) time.Time {
+func ParseSessionTimestamp(sessionName string, location *time.Location) time.Time {
 	rest, ok := strings.CutPrefix(sessionName, "session_")
 	if !ok {
 		return time.Time{}
@@ -73,12 +74,12 @@ func ParseSessionTimestamp(sessionName string) time.Time {
 	}
 
 	tsStr := parts[0] + "_" + parts[1]
-	ts, err := time.Parse(sessionTimestampFormat, tsStr)
+	ts, err := time.ParseInLocation(sessionTimestampFormat, tsStr, cmp.Or(location, time.UTC))
 	if err != nil {
 		return time.Time{}
 	}
 
-	return ts
+	return ts.UTC()
 }
 
 // GetLastTimestamp returns the latest EndTime from tasks and actors.
