@@ -13,6 +13,7 @@ package eventserver
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,23 +56,28 @@ func NewLogEventReader(reader storage.StorageReader) *LogEventReader {
 //
 // Return an error if any listed file fails to read (total or partial).
 func (r *LogEventReader) ReadLogEvents(clusterInfo utils.ClusterInfo, clusterSessionKey string, eventStore *types.ClusterLogEventMap) error {
-	// Build storage prefix used by StorageReader
+	nodeIDs := clusterlogs.ListSessionNodeDirs(r.reader, clusterlogs.Prefix("", clusterInfo), clusterInfo.SessionName)
+	return r.readNodeLogEvents(context.Background(), clusterInfo, clusterSessionKey, eventStore, nodeIDs)
+}
+
+func (r *LogEventReader) readNodeLogEvents(ctx context.Context, clusterInfo utils.ClusterInfo, clusterSessionKey string, eventStore *types.ClusterLogEventMap, nodeIDs []string) error {
 	clusterLogPathPrefix := clusterlogs.Prefix("", clusterInfo)
-
-	// Get or create the JobEventMap for this cluster session
 	jobEventMap := eventStore.GetOrCreateJobEventMap(clusterSessionKey)
-
-	// Find candidate nodes under {sessionName}/
-	nodeIDs := clusterlogs.ListSessionNodeDirs(r.reader, clusterLogPathPrefix, clusterInfo.SessionName)
 	logrus.Debugf("Found candidate node directories for cluster %s: %v", clusterSessionKey, nodeIDs)
 
 	total := 0
 	read := 0
 	for _, nodeID := range nodeIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Events directory: hierarchical (<sessionName>/<nodeId>/logs/events)
 		eventsDir := path.Join(clusterlogs.RelLogsDir(clusterInfo.SessionName, nodeID), "events")
 		eventFileNames := clusterlogs.ListLogFiles(r.reader, clusterLogPathPrefix, eventsDir)
 		for _, fileName := range eventFileNames {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if !strings.HasPrefix(fileName, "event_") || !strings.HasSuffix(fileName, ".log") {
 				continue
 			}

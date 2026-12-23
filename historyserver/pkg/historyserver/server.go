@@ -53,6 +53,13 @@ func NewServerHandler(
 		enableLiveClusters: enableLiveClusters,
 	}
 
+	// Storage-only replay never initializes a Kubernetes client or live proxy.
+	if clientManager == nil {
+		if enableLiveClusters {
+			return nil, fmt.Errorf("live cluster access requires a Kubernetes client")
+		}
+		return handler, nil
+	}
 	if len(clientManager.configs) > 0 {
 		k8sRestConfig := clientManager.configs[0]
 		if useKubernetesProxy {

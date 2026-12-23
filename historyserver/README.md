@@ -64,15 +64,19 @@ docker buildx build -t <image-name>:<tag> --platform linux/amd64,linux/arm64 . -
 The history server can be configured using command-line flags:
 
 - `--storage-backend`: Storage backend type (e.g., "s3", "aliyunoss", "localtest")
-- `--ray-root-dir`: Root directory for Ray logs
+- `--storage-root-dir`: Root directory for archived sessions in the storage backend
 - `--kubeconfigs`: Path to kubeconfig file(s) for accessing Kubernetes clusters
 - `--dashboard-dir`: Directory containing dashboard assets (default: "/dashboard")
 - `--storage-backend-config-path`: Path to storage backend configuration file
 - `--enable-live-clusters`: Serve RayClusters that are still running by reverse-proxying to their
   head dashboard (default: `false`). When disabled, a running RayCluster is served from storage
-  using whatever the collector has uploaded so far. The cached snapshot does not refresh on its
-  own; use the reload button on the cluster selector page (or enter the cluster with
-  `?reload=true`) to re-read it.
+  using whatever the collector has uploaded so far. By default the server still needs Kubernetes
+  access to check for RayCluster deletion and reload the snapshot after the final uploads.
+- `--storage-only` (default: `false`): Use storage for both replay and refresh. The server skips
+  Kubernetes client setup and RayCluster lookups. Incompatible with `--enable-live-clusters`.
+- `--storage-refresh-interval` (default: `1m`): Minimum time between storage checks for each
+  active session in storage-only mode. Must be a positive Go duration, such as `30s` or `5m`.
+  The environment variables `STORAGE_ONLY` and `STORAGE_REFRESH_INTERVAL` override the corresponding flags.
 
 > [!WARNING]
 > The history server does not authenticate its own callers, and the RayCluster it proxies to is
@@ -147,8 +151,29 @@ Each backend requires specific configuration parameters passed through environme
 ```bash
 ./output/bin/historyserver \
   --storage-backend=s3 \
-  --ray-root-dir=/path/to/logs
+  --storage-root-dir=archives
 ```
+
+#### Replay without Kubernetes access
+
+Use storage-only mode to inspect archives from another Kubernetes cluster or after the source
+cluster has been retired. Configure the usual storage credentials with list and read access.
+The collector and archive layout stay the same.
+
+```bash
+./output/bin/historyserver \
+  --storage-backend=s3 \
+  --storage-root-dir=archives \
+  --storage-only \
+  --storage-refresh-interval=1m
+```
+
+The first dashboard request after the interval triggers a background check for that session.
+Requests continue to use the current snapshot until a refresh succeeds. Idle sessions cause
+no periodic reads. The server checks mutable event logs even if the set of rotated Ray event
+files has not changed. Older collectors that reuse hourly filenames require a full reread.
+Use the reload button on the cluster selector or pass `?reload=true` to `/enter_cluster/...`
+to force a reread immediately.
 
 ### Running the Collector
 
@@ -234,8 +259,8 @@ time curl -s -o /dev/null \
 ```
 
 > [!NOTE]
-> Cold path runs synchronously: K8s probe + event parse. Expect this to take seconds. Subsequent endpoint calls
-> (`/api/v0/jobs`, `/api/v0/tasks/...`) read from in-memory state populated by this call.
+> The first visit parses events synchronously and probes Kubernetes unless storage-only mode is enabled.
+> Subsequent requests to `/api/jobs/` and `/api/v0/tasks` read the cached snapshot.
 
 ### 4. Warm Path (subsequent visits on same replica)
 
@@ -247,8 +272,7 @@ time curl -s -o /dev/null \
 ```
 
 > [!NOTE]
-> Warm path returns immediately — SessionLoader's loaded-session set fast-paths the request without re-parsing. If the HS
-> process restarts, the next visit returns to cold-path latency.
+> A cache hit returns immediately. After a restart, the next visit loads the archive again.
 
 ### 5. Tail Logs
 
@@ -257,7 +281,7 @@ kubectl logs -f -l app=historyserver --tail=50
 ```
 
 You should see one `current eventFileList for cluster ...` line (and the per-file `Reading event file: ...` entries)
-per first-time cold-path call. Warm-path calls produce no parse log lines.
+on the first load. Further reads can occur on a manual reload or a background refresh.
 
 ## Deployment
 
