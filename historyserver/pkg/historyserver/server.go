@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/client-go/transport"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
@@ -23,6 +24,8 @@ type ServerHandler struct {
 	clientManager *ClientManager
 	sessionLoader *SessionLoader
 	httpClient    *http.Client
+	// sessionPrefixCache remembers which session a sessionPathPrefix URL resolved to.
+	sessionPrefixCache *cache.LRUExpireCache
 
 	useKubernetesProxy bool
 	useAuthTokenMode   bool
@@ -43,6 +46,8 @@ func NewServerHandler(
 		reader:        reader,
 		clientManager: clientManager,
 		sessionLoader: sessionLoader,
+
+		sessionPrefixCache: newSessionPrefixCache(),
 
 		rootDir:      c.RootDir,
 		dashboardDir: dashboardDir,
@@ -92,6 +97,9 @@ func (s *ServerHandler) Run(stop <-chan struct{}) error {
 		WriteTimeout: 35 * time.Second, // Write response timeout (must be >= httpClient.Timeout for proxy requests)
 		IdleTimeout:  60 * time.Second, // Idle timeout
 	}
+	// The routes register on the default mux. Wrapping it lets a request name its cluster
+	// session in the URL, see sessionPathPrefix.
+	server.Handler = s.sessionPrefixHandler(http.DefaultServeMux)
 	go func() {
 		logrus.Infof("Starting server on %s", port)
 		err := server.ListenAndServe()
