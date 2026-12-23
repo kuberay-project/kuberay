@@ -242,8 +242,8 @@ rules:
   - ""
   resources:
   - pods/proxy
-  - services/status
   verbs:
+  - create
   - get
   - patch
   - update
@@ -277,9 +277,8 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - services/proxy
+  - services/status
   verbs:
-  - create
   - get
   - patch
   - update

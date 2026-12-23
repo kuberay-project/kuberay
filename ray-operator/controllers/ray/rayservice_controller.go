@@ -92,7 +92,6 @@ func NewRayServiceReconciler(ctx context.Context, mgr manager.Manager, provider 
 // +kubebuilder:rbac:groups=core,resources=pods/proxy,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=core,resources=services/proxy,verbs=get;update;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update
 // +kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="gateway.networking.k8s.io",resources=gateways,verbs=get;list;watch;create;update;delete
@@ -2116,6 +2115,9 @@ func (r *RayServiceReconciler) updateHeadPodServeLabel(ctx context.Context, rayS
 	if headPod == nil {
 		return fmt.Errorf("found 0 head. cluster name %s, namespace %v", rayClusterInstance.Name, rayClusterInstance.Namespace)
 	}
+	if rayClusterInstance.UID != "" && !metav1.IsControlledBy(headPod, rayClusterInstance) {
+		return fmt.Errorf("head pod %s/%s is not controlled by RayCluster %s/%s", headPod.Namespace, headPod.Name, rayClusterInstance.Namespace, rayClusterInstance.Name)
+	}
 
 	rayContainer := headPod.Spec.Containers[utils.RayContainerIndex]
 	servingPort := int(utils.FindContainerPort(&rayContainer, utils.ServingPortName, utils.DefaultServingPort))
@@ -2129,8 +2131,8 @@ func (r *RayServiceReconciler) updateHeadPodServeLabel(ctx context.Context, rayS
 
 	// If excludeHeadPodFromServeSvc is true, head Pod will not be used to serve requests
 	// no matter whether the proxy actor is healthy or not. Therefore, only send the health
-	// check request if excludeHeadPodFromServeSvc is false.
-	if !excludeHeadPodFromServeSvc {
+	// check request if excludeHeadPodFromServeSvc is false and the head Pod is running.
+	if !excludeHeadPodFromServeSvc && headPod.Status.Phase == corev1.PodRunning {
 		isHealthy := client.CheckProxyActorHealth(ctx) == nil
 		newLabel = strconv.FormatBool(isHealthy)
 	}
