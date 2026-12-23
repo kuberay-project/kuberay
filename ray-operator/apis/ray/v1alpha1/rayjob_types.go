@@ -66,8 +66,14 @@ type RayJobSpec struct {
 	// +kubebuilder:default:=0
 	TTLSecondsAfterFinished int32 `json:"ttlSecondsAfterFinished,omitempty"`
 	// EntrypointNumCpus specifies the number of cpus to reserve for the entrypoint command.
+	// +kubebuilder:validation:Format=float
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3.4e38
 	EntrypointNumCpus float32 `json:"entrypointNumCpus,omitempty"`
 	// EntrypointNumGpus specifies the number of gpus to reserve for the entrypoint command.
+	// +kubebuilder:validation:Format=float
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3.4e38
 	EntrypointNumGpus float32 `json:"entrypointNumGpus,omitempty"`
 	// ShutdownAfterJobFinishes will determine whether to delete the ray cluster once rayJob succeed or failed.
 	ShutdownAfterJobFinishes bool `json:"shutdownAfterJobFinishes,omitempty"`
