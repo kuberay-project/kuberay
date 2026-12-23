@@ -1886,7 +1886,7 @@ func getAndCheckServeStatus(ctx context.Context, dashboardClient dashboardclient
 
 	isReady := true
 
-	newApplications := make(map[string]rayv1.AppStatus)
+	newApplications := make(map[string]rayv1.AppStatus, len(serveAppStatuses))
 	for appName, app := range serveAppStatuses {
 		if appName == "" {
 			appName = utils.DefaultServeAppName
@@ -1895,7 +1895,7 @@ func getAndCheckServeStatus(ctx context.Context, dashboardClient dashboardclient
 		applicationStatus := rayv1.AppStatus{
 			Message:     app.Message,
 			Status:      app.Status,
-			Deployments: make(map[string]rayv1.ServeDeploymentStatus),
+			Deployments: make(map[string]rayv1.ServeDeploymentStatus, len(app.Deployments)),
 		}
 
 		// `isReady` is used to determine whether the Serve application is ready or not. The cluster switchover only happens when all Serve
