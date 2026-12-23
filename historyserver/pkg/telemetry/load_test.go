@@ -40,6 +40,11 @@ func TestLoadSummary(t *testing.T) {
 	assert.InDelta(t, before+2, testutil.ToFloat64(Events.WithLabelValues("unsupported")), 0)
 }
 
+func TestFinishWithoutLoad(t *testing.T) {
+	var l *Load
+	assert.NotPanics(t, func() { l.Finish("example/session", "success", false) })
+}
+
 type testReader struct{ storage.StorageReader }
 
 func (testReader) GetContent(string, string) io.Reader { return strings.NewReader("event bytes") }

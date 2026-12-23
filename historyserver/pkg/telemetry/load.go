@@ -88,6 +88,9 @@ func (l *Load) Event(kind string, supported bool) {
 
 // Finish emits exactly one structured record for the attempt.
 func (l *Load) Finish(session, outcome string, hit bool) {
+	if l == nil {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	elapsed := time.Since(l.started)
