@@ -4,10 +4,10 @@ updates:
   # Maintain go dependencies for sub-projects
   - package-ecosystem: "gomod"
     directories:
+      - "/"
       - "/ray-operator"
-      - "/apiserver"
-      - "/kubectl-plugin"
-      - "/proto"
+      - "/historyserver"
+      - "/podpool"
     schedule:
       interval: "weekly"
     groups:
