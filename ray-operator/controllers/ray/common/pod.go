@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ const (
 	SharedMemoryVolumeName      = "shared-mem"
 	SharedMemoryVolumeMountPath = "/dev/shm"
 	PlasmaDirectoryParamKey     = "plasma-directory"
+	TempDirParamKey             = "temp-dir"
 	RayLogVolumeName            = "ray-logs"
 	RayLogVolumeMountPath       = "/tmp/ray"
 	AutoscalerContainerName     = "autoscaler"
@@ -908,8 +910,7 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	}
 	if features.Enabled(features.RayClusterHistoryServer) {
 		if collectorContainerIndex := getCollectorContainerIndex(pod); collectorContainerIndex != -1 {
-			addEmptyDir(ctx, &pod.Spec.Containers[utils.RayContainerIndex], &pod, RayLogVolumeName, RayLogVolumeMountPath, corev1.StorageMediumDefault)
-			addEmptyDir(ctx, &pod.Spec.Containers[collectorContainerIndex], &pod, RayLogVolumeName, RayLogVolumeMountPath, corev1.StorageMediumDefault)
+			configureCollectorTempDir(ctx, &pod, &pod.Spec.Containers[utils.RayContainerIndex], &pod.Spec.Containers[collectorContainerIndex], rayStartParams)
 		}
 	}
 
@@ -1611,6 +1612,86 @@ func convertParamMap(rayStartParams map[string]string) (s string) {
 		}
 	}
 	return flags.String()
+}
+
+// resolveRayTempDir resolves the Ray session root from rayStartParams["temp-dir"],
+// falling back to RayLogVolumeMountPath (/tmp/ray) when unset.
+func resolveRayTempDir(rayStartParams map[string]string) string {
+	if tempDir := strings.TrimSpace(rayStartParams[TempDirParamKey]); tempDir != "" {
+		return path.Clean(tempDir)
+	}
+	return RayLogVolumeMountPath
+}
+
+// findCoveringVolumeMount returns the most specific volumeMount on container that covers targetPath.
+func findCoveringVolumeMount(container *corev1.Container, targetPath string) (corev1.VolumeMount, bool) {
+	cleanTarget := path.Clean(targetPath)
+	var best corev1.VolumeMount
+	bestLen := -1
+	for _, vm := range container.VolumeMounts {
+		cleanMount := path.Clean(vm.MountPath)
+		if cleanTarget == cleanMount || cleanMount == "/" || strings.HasPrefix(cleanTarget, cleanMount+"/") {
+			if len(cleanMount) > bestLen {
+				best = vm
+				bestLen = len(cleanMount)
+			}
+		}
+	}
+	if bestLen == -1 {
+		return corev1.VolumeMount{}, false
+	}
+	return best, true
+}
+
+// nonCollidingVolumeName returns preferred if unused in pod.Spec.Volumes,
+// otherwise appends a numeric suffix until an unused volume name is found.
+func nonCollidingVolumeName(pod *corev1.Pod, preferred string) string {
+	if !checkIfVolumeExists(pod, preferred) {
+		return preferred
+	}
+	for i := 1; ; i++ {
+		candidate := fmt.Sprintf("%s-%d", preferred, i)
+		if !checkIfVolumeExists(pod, candidate) {
+			return candidate
+		}
+	}
+}
+
+// configureCollectorTempDir shares the Ray session directory with the History Server collector
+// sidecar and sets RAY_TMP_ROOT on the collector when a non-default temp-dir is configured.
+func configureCollectorTempDir(
+	ctx context.Context,
+	pod *corev1.Pod,
+	rayContainer *corev1.Container,
+	collectorContainer *corev1.Container,
+	rayStartParams map[string]string,
+) {
+	sessionRoot := resolveRayTempDir(rayStartParams)
+
+	if existingMount, ok := findCoveringVolumeMount(rayContainer, sessionRoot); ok && checkIfVolumeExists(pod, existingMount.Name) {
+		if _, collectorCovered := findCoveringVolumeMount(collectorContainer, sessionRoot); !collectorCovered {
+			collectorContainer.VolumeMounts = append(collectorContainer.VolumeMounts, corev1.VolumeMount{
+				Name:        existingMount.Name,
+				MountPath:   existingMount.MountPath,
+				SubPath:     existingMount.SubPath,
+				SubPathExpr: existingMount.SubPathExpr,
+				ReadOnly:    false,
+			})
+		}
+	} else {
+		volumeName := nonCollidingVolumeName(pod, RayLogVolumeName)
+		addEmptyDir(ctx, rayContainer, pod, volumeName, sessionRoot, corev1.StorageMediumDefault)
+		if _, collectorCovered := findCoveringVolumeMount(collectorContainer, sessionRoot); !collectorCovered {
+			addEmptyDir(ctx, collectorContainer, pod, volumeName, sessionRoot, corev1.StorageMediumDefault)
+		}
+	}
+
+	if sessionRoot != RayLogVolumeMountPath && !utils.EnvVarExists(utils.RAY_TMP_ROOT, collectorContainer.Env) {
+		collectorContainer.Env = append(collectorContainer.Env, corev1.EnvVar{
+			Name:  utils.RAY_TMP_ROOT,
+			Value: sessionRoot,
+		})
+	}
 }
 
 // addEmptyDir adds an emptyDir volume to the pod and a corresponding volume mount to the container
