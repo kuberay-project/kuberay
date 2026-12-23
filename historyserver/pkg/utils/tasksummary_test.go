@@ -307,6 +307,11 @@ func TestToSummaryByLineageActorNameResolution(t *testing.T) {
 			expectedName: "Counter",
 		},
 		{
+			scenario:     "uses the nested Python class name when the actor is unknown",
+			className:    "train.<locals>.Worker",
+			expectedName: "Worker",
+		},
+		{
 			scenario:     "falls back to UnknownActor when nothing is available",
 			actors:       nil,
 			className:    "",

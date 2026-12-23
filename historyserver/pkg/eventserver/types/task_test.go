@@ -58,3 +58,24 @@ func TestTaskLogInfoProtoJSON(t *testing.T) {
 		assert.JSONEq(t, `{"stdoutFile":"worker.out","stderrFile":"worker.err","stdoutStart":"10","stdoutEnd":"20","stderrStart":"30","stderrEnd":"40"}`, string(data))
 	})
 }
+
+func TestGetFuncNameForNestedPythonTasks(t *testing.T) {
+	task := Task{
+		TaskType: NORMAL_TASK,
+		TaskFunc: &FunctionDescriptor{
+			PythonFunctionDescriptor: &PythonFunctionDescriptor{FunctionName: "train.<locals>.preprocess"},
+		},
+	}
+	assert.Equal(t, "preprocess", task.GetFuncName())
+
+	actor := Task{
+		TaskType: ACTOR_TASK,
+		ActorFunc: &FunctionDescriptor{
+			PythonFunctionDescriptor: &PythonFunctionDescriptor{
+				ClassName:    "train.<locals>.Worker",
+				FunctionName: "train.<locals>.Worker.step",
+			},
+		},
+	}
+	assert.Equal(t, "Worker.step", actor.GetFuncName())
+}
