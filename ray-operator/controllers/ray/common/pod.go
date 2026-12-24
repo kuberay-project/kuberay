@@ -923,7 +923,12 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 
 	// Increase the open file descriptor limit of the `ray start` process and its child processes.
 	// If RAY_START_ULIMIT_OPEN_FILES is set, use its value; otherwise, fallback to 65536.
-	ulimitCmd := fmt.Sprintf("ulimit -n ${%s:-65536}", utils.RAY_START_ULIMIT_OPEN_FILES)
+	// `-S` raises only the soft limit, so a container runtime that granted a higher hard limit
+	// (or `unlimited`) is never lowered and a cluster can still opt into a higher value.
+	// Requesting more than the hard limit makes `ulimit` fail and leaves the soft limit at the
+	// inherited value, so fall back to the hard limit; raising the soft limit up to the hard
+	// limit is always allowed.
+	ulimitCmd := fmt.Sprintf("ulimit -Sn ${%s:-65536} 2>/dev/null || ulimit -Sn $(ulimit -Hn)", utils.RAY_START_ULIMIT_OPEN_FILES)
 	// Generate the `ray start` command.
 	rayStartCmd := generateRayStartCommand(ctx, rayNodeType, rayStartParams, pod.Spec.Containers[utils.RayContainerIndex].Resources)
 
@@ -974,7 +979,7 @@ func BuildAutoscalerContainer(autoscalerImage string) corev1.Container {
 	// autoscalerStartCmd is the command KubeRay generates to start the autoscaler process.
 	// It is stored in the KUBERAY_GEN_AUTOSCALER_START_CMD environment variable so that users
 	// who override Args via AutoscalerOptions can still reference the generated command, e.g.:
-	//   args: ["ulimit -n 65536; $KUBERAY_GEN_AUTOSCALER_START_CMD"]
+	//   args: ["ulimit -Sn 65536 2>/dev/null || ulimit -Sn $(ulimit -Hn); $KUBERAY_GEN_AUTOSCALER_START_CMD"]
 	// This mirrors the KUBERAY_GEN_RAY_START_CMD pattern for Ray head/worker containers.
 	autoscalerStartCmd := "ray kuberay-autoscaler --cluster-name $(RAY_CLUSTER_NAME) --cluster-namespace $(RAY_CLUSTER_NAMESPACE)"
 
