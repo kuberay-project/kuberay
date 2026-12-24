@@ -96,19 +96,14 @@ func slotWorkerGroupAC(name string, replicas int32) *rayv1ac.WorkerGroupSpecAppl
 }
 
 func newPlacementRayClusterAC(name, namespace string, topology map[string]string, groups ...*rayv1ac.WorkerGroupSpecApplyConfiguration) *rayv1ac.RayClusterApplyConfiguration {
-	raw, err := json.Marshal(topology)
-	if err != nil {
-		panic(err)
-	}
 	return rayv1ac.RayCluster(name, namespace).
 		WithLabels(map[string]string{utils.RayGangSchedulingEnabled: "true"}).
-		WithAnnotations(map[string]string{utils.RayWorkerGroupTopologyAnnotation: string(raw)}).
 		WithSpec(rayv1ac.RayClusterSpec().
 			WithRayVersion(GetRayVersion()).
 			WithHeadGroupSpec(rayv1ac.HeadGroupSpec().
 				WithRayStartParams(map[string]string{"dashboard-host": "0.0.0.0"}).
 				WithTemplate(HeadPodTemplateApplyConfiguration())).
-			WithWorkerGroupSpecs(groups...))
+			WithWorkerGroupSpecs(withTopologyKeys(topology, groups...)...))
 }
 
 // groupDomains returns the set of values of the node label key over the group's scheduled pods, and

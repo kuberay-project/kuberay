@@ -980,7 +980,7 @@ func (r *RayClusterReconciler) cleanupBatchSchedulerResources(ctx context.Contex
 // to ordinary scheduling, and the WAS plugin is not called at all when it is disabled, so this check
 // lives in the controller.
 func (r *RayClusterReconciler) validateTopologyActivation(instance *rayv1.RayCluster) error {
-	if _, requested := instance.Annotations[utils.RayWorkerGroupTopologyAnnotation]; !requested {
+	if !utils.RequestsTopology(instance) {
 		return nil
 	}
 	pluginEnabled := false
@@ -993,11 +993,11 @@ func (r *RayClusterReconciler) validateTopologyActivation(instance *rayv1.RayClu
 	}
 	if !pluginEnabled {
 		return fmt.Errorf("RayCluster %s/%s sets annotation %s but the %s feature gate is not enabled on the operator",
-			instance.Namespace, instance.Name, utils.RayWorkerGroupTopologyAnnotation, features.KubernetesWAS)
+			instance.Namespace, instance.Name, utils.RayTopologyKeyAnnotation, features.KubernetesWAS)
 	}
 	if !strings.EqualFold(instance.Labels[utils.RayGangSchedulingEnabled], "true") {
 		return fmt.Errorf("RayCluster %s/%s sets annotation %s but is not opted in to gang scheduling; add label %s=true",
-			instance.Namespace, instance.Name, utils.RayWorkerGroupTopologyAnnotation, utils.RayGangSchedulingEnabled)
+			instance.Namespace, instance.Name, utils.RayTopologyKeyAnnotation, utils.RayGangSchedulingEnabled)
 	}
 	return nil
 }

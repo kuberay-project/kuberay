@@ -41,10 +41,30 @@ func newTopologyRayCluster() *rayv1.RayCluster {
 		workerGroupWithNumOfHosts("data", 2, 2),
 		newWorkerGroupWithReplicas("plain", 1),
 	)
-	rayCluster.Annotations = map[string]string{
-		utils.RayWorkerGroupTopologyAnnotation: `{"training":"` + rackKey + `","data":"` + zoneKey + `"}`,
-	}
+	setTopologyKey(rayCluster, "training", rackKey)
+	setTopologyKey(rayCluster, "data", zoneKey)
 	return rayCluster
+}
+
+// setTopologyKey sets the topology key annotation on a worker group's Pod template.
+func setTopologyKey(rayCluster *rayv1.RayCluster, groupName, key string) {
+	for i := range rayCluster.Spec.WorkerGroupSpecs {
+		template := &rayCluster.Spec.WorkerGroupSpecs[i].Template
+		if rayCluster.Spec.WorkerGroupSpecs[i].GroupName == groupName {
+			if template.Annotations == nil {
+				template.Annotations = map[string]string{}
+			}
+			template.Annotations[utils.RayTopologyKeyAnnotation] = key
+		}
+	}
+}
+
+// removeTopologyKeys removes the topology key annotation from every Pod template.
+func removeTopologyKeys(rayCluster *rayv1.RayCluster) {
+	delete(rayCluster.Spec.HeadGroupSpec.Template.Annotations, utils.RayTopologyKeyAnnotation)
+	for i := range rayCluster.Spec.WorkerGroupSpecs {
+		delete(rayCluster.Spec.WorkerGroupSpecs[i].Template.Annotations, utils.RayTopologyKeyAnnotation)
+	}
 }
 
 // noExistingLeaf is a RayCluster whose hierarchy has not been created.
@@ -83,6 +103,8 @@ func TestTopologyBuildLeavesUsesAutoscalingFloor(t *testing.T) {
 	rayCluster.Spec.WorkerGroupSpecs[1] = newAutoscalingWorkerGroup("data", 1, 3)
 	rayCluster.Spec.WorkerGroupSpecs[1].NumOfHosts = 2
 	rayCluster.Spec.WorkerGroupSpecs[2] = newAutoscalingWorkerGroup("plain", 1, 5)
+	setTopologyKey(rayCluster, "training", rackKey)
+	setTopologyKey(rayCluster, "data", zoneKey)
 
 	leaves, _, err := topologyLeaves(rayCluster, noExistingLeaf)
 	require.NoError(t, err)
@@ -109,16 +131,14 @@ func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
 		name    string
 		wantErr string
 	}{
-		{name: "not json", mutate: func(rc *rayv1.RayCluster) { rc.Annotations[utils.RayWorkerGroupTopologyAnnotation] = "rack" }, wantErr: "JSON object"},
-		{name: "empty", mutate: func(rc *rayv1.RayCluster) { rc.Annotations[utils.RayWorkerGroupTopologyAnnotation] = "{}" }, wantErr: "at least one"},
-		{name: "unknown group", mutate: func(rc *rayv1.RayCluster) {
-			rc.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"nope":"` + rackKey + `"}`
-		}, wantErr: `unknown worker group "nope"`},
-		{name: "invalid key", mutate: func(rc *rayv1.RayCluster) {
-			rc.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"training":"Not A Key!"}`
-		}, wantErr: "invalid topology key"},
+		{name: "on the head", mutate: func(rc *rayv1.RayCluster) {
+			rc.Spec.HeadGroupSpec.Template.Annotations = map[string]string{utils.RayTopologyKeyAnnotation: rackKey}
+		}, wantErr: "not the head"},
+		{name: "empty key", mutate: func(rc *rayv1.RayCluster) { setTopologyKey(rc, "plain", "") }, wantErr: "invalid topology key"},
+		{name: "invalid key", mutate: func(rc *rayv1.RayCluster) { setTopologyKey(rc, "training", "Not A Key!") }, wantErr: "invalid topology key"},
 		{name: "floor zero with topology", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs[0] = newWorkerGroupWithReplicas("training", 0)
+			setTopologyKey(rc, "training", rackKey)
 		}, wantErr: "gang floor of zero"},
 		{name: "suspended before creation with topology", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs[0].Suspend = new(true)
@@ -151,7 +171,7 @@ func TestTopologyLeafNamesDoNotCollideAcrossClusters(t *testing.T) {
 		rayCluster := newTestRayCluster(newWorkerGroupWithReplicas(tc.group, 1))
 		rayCluster.Name = tc.cluster
 		rayCluster.UID = types.UID(tc.cluster)
-		rayCluster.Annotations = map[string]string{utils.RayWorkerGroupTopologyAnnotation: `{"` + tc.group + `":"` + rackKey + `"}`}
+		setTopologyKey(rayCluster, tc.group, rackKey)
 		require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster), tc.cluster)
 	}
 	names := []string{}
@@ -297,11 +317,11 @@ func TestTopologyRequiresCompositePodGroupsServed(t *testing.T) {
 func TestTopologyRejectsInvalidRequestBeforeCreatingAnything(t *testing.T) {
 	scheduler, cli := newTopologyScheduler(t)
 	rayCluster := newTopologyRayCluster()
-	rayCluster.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"nope":"` + rackKey + `"}`
+	setTopologyKey(rayCluster, "training", "Not A Key!")
 
 	err := scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster)
 
-	require.ErrorContains(t, err, "unknown worker group")
+	require.ErrorContains(t, err, "invalid topology key")
 	assert.Empty(t, listPodGroups(t, cli))
 }
 
@@ -333,6 +353,7 @@ func TestTopologyResizePatchesLeafMinCountInPlace(t *testing.T) {
 	before := getWorkload(t, cli).UID
 
 	rayCluster.Spec.WorkerGroupSpecs[0] = newWorkerGroupWithReplicas("training", 6)
+	setTopologyKey(rayCluster, "training", rackKey)
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
 
 	assert.Equal(t, before, getWorkload(t, cli).UID, "Workload must not be recreated")
@@ -364,10 +385,10 @@ func TestTopologyStructuralChangesAreRejected(t *testing.T) {
 		name   string
 	}{
 		{name: "topology key changed", mutate: func(rc *rayv1.RayCluster) {
-			rc.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"training":"` + zoneKey + `","data":"` + zoneKey + `"}`
+			setTopologyKey(rc, "training", zoneKey)
 		}},
 		{name: "topology removed from a group", mutate: func(rc *rayv1.RayCluster) {
-			rc.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"training":"` + rackKey + `"}`
+			delete(rc.Spec.WorkerGroupSpecs[1].Template.Annotations, utils.RayTopologyKeyAnnotation)
 		}},
 		{name: "worker group added", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs = append(rc.Spec.WorkerGroupSpecs, newWorkerGroupWithReplicas("extra", 1))
@@ -419,11 +440,11 @@ func TestTopologySuspendingWorkerGroupsKeepsTheHierarchy(t *testing.T) {
 func TestTopologyAddedToExistingFlatClusterIsRejected(t *testing.T) {
 	scheduler, cli := newTopologyScheduler(t)
 	rayCluster := newTopologyRayCluster()
-	delete(rayCluster.Annotations, utils.RayWorkerGroupTopologyAnnotation)
+	removeTopologyKeys(rayCluster)
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
 	require.Len(t, listPodGroups(t, cli), 1)
 
-	rayCluster.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"training":"` + rackKey + `"}`
+	setTopologyKey(rayCluster, "training", rackKey)
 	err := scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster)
 
 	require.ErrorContains(t, err, "recreate the RayCluster")
@@ -434,7 +455,7 @@ func TestTopologyRemovedFromExistingTopologyClusterIsRejected(t *testing.T) {
 	rayCluster := newTopologyRayCluster()
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
 
-	delete(rayCluster.Annotations, utils.RayWorkerGroupTopologyAnnotation)
+	removeTopologyKeys(rayCluster)
 	err := scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster)
 
 	require.ErrorContains(t, err, "no longer requests topology")
@@ -491,7 +512,7 @@ func TestTopologyCleanupDeletesLeavesThenRootThenWorkload(t *testing.T) {
 	}
 
 	delete(rayCluster.Labels, utils.RayGangSchedulingEnabled)
-	delete(rayCluster.Annotations, utils.RayWorkerGroupTopologyAnnotation)
+	removeTopologyKeys(rayCluster)
 	require.ErrorContains(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster), "waiting for")
 	assert.Empty(t, listPodGroups(t, cli))
 	roots := &schedulingv1alpha3.CompositePodGroupList{}
@@ -518,7 +539,7 @@ func TestTopologyCleanupIgnoresForeignObjects(t *testing.T) {
 	scheduler, cli := newTopologyScheduler(t, foreign)
 
 	delete(rayCluster.Labels, utils.RayGangSchedulingEnabled)
-	delete(rayCluster.Annotations, utils.RayWorkerGroupTopologyAnnotation)
+	removeTopologyKeys(rayCluster)
 	err := scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster)
 
 	require.NoError(t, err)

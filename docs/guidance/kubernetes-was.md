@@ -100,19 +100,30 @@ To keep each worker group within its own topology domain, enable `TopologyAwareW
 `CompositePodGroup=true` on kube-apiserver and kube-scheduler, in addition to the prerequisites above.
 These Kubernetes 1.38 features are disabled by default. KubeRay's annotation interface remains alpha.
 
-Add the annotation when creating the RayCluster:
+Add the `ray.io/topology-key` annotation to the Pod template of each worker group to co-locate when creating
+the RayCluster:
 
 ```yaml
 metadata:
   labels:
     ray.io/gang-scheduling-enabled: "true"
-  annotations:
-    ray.io/worker-group-topology: '{"training":"topology.kubernetes.io/zone","data":"example.com/rack"}'
+spec:
+  workerGroupSpecs:
+  - groupName: training
+    template:
+      metadata:
+        annotations:
+          ray.io/topology-key: topology.kubernetes.io/zone
+  - groupName: data
+    template:
+      metadata:
+        annotations:
+          ray.io/topology-key: example.com/rack
 ```
 
-Each entry maps a worker group name to a **node label key**, not a label value. All pods in that group must
-share one value of that key; Kubernetes chooses the domain. This is a hard placement constraint, not a preference.
-Different worker groups can use different keys and different domains.
+The value is a **node label key**, not a label value. All pods in that group must share one value of that key;
+Kubernetes chooses the domain. This is a hard placement constraint, not a preference. Different worker groups
+can use different keys and different domains. The annotation is not supported on the head Pod template.
 
 KubeRay creates one Workload with this hierarchy:
 
@@ -123,10 +134,10 @@ KubeRay creates one Workload with this hierarchy:
   <raycluster>.wg-data        PodGroup: data workers, same rack
 ```
 
-Every positive-floor worker group gets its own PodGroup, including groups not named in the annotation.
-Unnamed groups have no topology constraint. Pods reference their leaf PodGroup; neither the head nor the
-root constrains the whole RayCluster to one domain. Without the annotation, the existing single-PodGroup
-behavior is unchanged.
+Every positive-floor worker group gets its own PodGroup, including groups without the annotation, which have
+no topology constraint. Pods reference their leaf PodGroup; neither the head nor the root constrains the whole
+RayCluster to one domain. Without the annotation on any worker group, the existing single-PodGroup behavior is
+unchanged.
 
 ### Topology limitations
 

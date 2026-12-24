@@ -2,7 +2,6 @@ package v1alpha3
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -21,8 +20,8 @@ import (
 
 // Alpha topology-aware scheduling.
 //
-// A RayCluster that requests topology (utils.RayWorkerGroupTopologyAnnotation) is mapped to a
-// Workload with one root CompositePodGroup and a PodGroup leaf per participating member:
+// A RayCluster that requests topology (utils.RayTopologyKeyAnnotation on worker group Pod templates)
+// is mapped to a Workload with one root CompositePodGroup and a PodGroup leaf per participating member:
 //
 //	<raycluster>-cluster          CompositePodGroup, gang over every leaf, no topology
 //	  <raycluster>.head           PodGroup, minCount 1, no topology
@@ -53,17 +52,20 @@ func (l leaf) podGroupName(clusterName string) string {
 	return clusterName + "." + l.templateName
 }
 
-// topologyRequest parses the topology annotation. requested is false when it is absent.
+// topologyRequest maps worker group names to the topology key on their Pod template.
+// requested is false when no Pod template sets the annotation.
 func topologyRequest(rayCluster *rayv1.RayCluster) (request map[string]string, requested bool, err error) {
-	raw, ok := rayCluster.GetAnnotations()[utils.RayWorkerGroupTopologyAnnotation]
-	if !ok {
+	if !utils.RequestsTopology(rayCluster) {
 		return nil, false, nil
 	}
-	if err := json.Unmarshal([]byte(raw), &request); err != nil {
-		return nil, true, fmt.Errorf("annotation %s must be a JSON object mapping worker group names to node label keys: %w", utils.RayWorkerGroupTopologyAnnotation, err)
+	if _, ok := rayCluster.Spec.HeadGroupSpec.Template.Annotations[utils.RayTopologyKeyAnnotation]; ok {
+		return nil, true, fmt.Errorf("annotation %s is only supported on worker group Pod templates, not the head", utils.RayTopologyKeyAnnotation)
 	}
-	if len(request) == 0 {
-		return nil, true, fmt.Errorf("annotation %s must name at least one worker group", utils.RayWorkerGroupTopologyAnnotation)
+	request = map[string]string{}
+	for _, group := range rayCluster.Spec.WorkerGroupSpecs {
+		if key, ok := group.Template.Annotations[utils.RayTopologyKeyAnnotation]; ok {
+			request[group.GroupName] = key
+		}
 	}
 	return request, true, nil
 }
@@ -91,15 +93,18 @@ func anyExistingLeaf(string) bool { return true }
 // creation has none and cannot request topology.
 func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists existingLeaf) ([]leaf, error) {
 	leaves := []leaf{{templateName: headTemplateName, groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1}}
-	known := map[string]bool{}
 	for _, group := range rayCluster.Spec.WorkerGroupSpecs {
-		known[group.GroupName] = true
 		templateName := workerTemplateNamePrefix + group.GroupName
 		floor := workerGroupGangFloor(rayCluster, group)
-		key := request[group.GroupName]
+		key, hasKey := request[group.GroupName]
+		if hasKey {
+			if errs := validation.IsQualifiedName(key); len(errs) > 0 {
+				return nil, fmt.Errorf("worker group %q has invalid topology key %q: %s", group.GroupName, key, strings.Join(errs, "; "))
+			}
+		}
 		suspendedWithoutLeaf := ptr.Deref(group.Suspend, false) && !exists(templateName)
 		if floor == 0 || suspendedWithoutLeaf {
-			if key != "" {
+			if hasKey {
 				reason := "has a gang floor of zero (zero replicas or minReplicas 0)"
 				if floor > 0 {
 					reason = "was suspended at creation"
@@ -114,14 +119,6 @@ func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists
 			topologyKey:  key,
 			minCount:     floor,
 		})
-	}
-	for name, key := range request {
-		if !known[name] {
-			return nil, fmt.Errorf("annotation %s names unknown worker group %q", utils.RayWorkerGroupTopologyAnnotation, name)
-		}
-		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
-			return nil, fmt.Errorf("worker group %q has invalid topology key %q: %s", name, key, strings.Join(errs, "; "))
-		}
 	}
 	if len(leaves) > maxLeafPodGroups {
 		return nil, fmt.Errorf("topology scheduling supports the head plus at most %d worker groups, found %d", maxLeafPodGroups-1, len(leaves)-1)
@@ -311,8 +308,8 @@ func templateTopologyKey(constraints *schedulingv1alpha3.PodGroupSchedulingConst
 }
 
 func errLayoutMismatch(kind string, key client.ObjectKey, want, got []string) error {
-	return fmt.Errorf("%s %s does not match the requested topology layout (want %v, found %v). Either the worker groups or the %s annotation changed after creation, which is not supported (recreate the RayCluster), or the API server dropped the topology constraint (enable TopologyAwareWorkloadScheduling and CompositePodGroup on kube-apiserver)",
-		kind, key, want, got, utils.RayWorkerGroupTopologyAnnotation)
+	return fmt.Errorf("%s %s does not match the requested topology layout (want %v, found %v). Either the worker groups or their %s annotations changed after creation, which is not supported (recreate the RayCluster), or the API server dropped the topology constraint (enable TopologyAwareWorkloadScheduling and CompositePodGroup on kube-apiserver)",
+		kind, key, want, got, utils.RayTopologyKeyAnnotation)
 }
 
 func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Context, rayCluster *rayv1.RayCluster, desired *schedulingv1alpha3.Workload) error {

@@ -78,8 +78,8 @@ func workerGroupAC(name string, replicas int32) *rayv1ac.WorkerGroupSpecApplyCon
 		WithTemplate(WorkerPodTemplateApplyConfiguration())
 }
 
-// newTopologyRayClusterAC builds a RayCluster with worker groups "training" (topology) and "plain".
-// gang=false omits the gang label and a nil topology omits the annotation.
+// newTopologyRayClusterAC builds a RayCluster with worker groups "training" and "plain".
+// gang=false omits the gang label; topology maps group names to their topology key annotation.
 func newTopologyRayClusterAC(name, namespace string, gang bool, topology map[string]string, training int32) *rayv1ac.RayClusterApplyConfiguration {
 	ac := rayv1ac.RayCluster(name, namespace).
 		WithSpec(rayv1ac.RayClusterSpec().
@@ -87,18 +87,21 @@ func newTopologyRayClusterAC(name, namespace string, gang bool, topology map[str
 			WithHeadGroupSpec(rayv1ac.HeadGroupSpec().
 				WithRayStartParams(map[string]string{"dashboard-host": "0.0.0.0"}).
 				WithTemplate(HeadPodTemplateApplyConfiguration())).
-			WithWorkerGroupSpecs(workerGroupAC("training", training), workerGroupAC("plain", 1)))
+			WithWorkerGroupSpecs(withTopologyKeys(topology, workerGroupAC("training", training), workerGroupAC("plain", 1))...))
 	if gang {
 		ac = ac.WithLabels(map[string]string{utils.RayGangSchedulingEnabled: "true"})
 	}
-	if topology != nil {
-		raw, err := json.Marshal(topology)
-		if err != nil {
-			panic(err)
-		}
-		ac = ac.WithAnnotations(map[string]string{utils.RayWorkerGroupTopologyAnnotation: string(raw)})
-	}
 	return ac
+}
+
+// withTopologyKeys sets the topology key annotation on the Pod template of each group named in topology.
+func withTopologyKeys(topology map[string]string, groups ...*rayv1ac.WorkerGroupSpecApplyConfiguration) []*rayv1ac.WorkerGroupSpecApplyConfiguration {
+	for _, group := range groups {
+		if key, ok := topology[*group.GroupName]; ok {
+			group.Template.WithAnnotations(map[string]string{utils.RayTopologyKeyAnnotation: key})
+		}
+	}
+	return groups
 }
 
 func leafTemplates(w *schedulingv1alpha3.Workload) map[string]schedulingv1alpha3.PodGroupTemplate {
@@ -505,14 +508,14 @@ func TestKubernetesWASTopology_RequestWithoutGangLabelCreatesNothing(t *testing.
 	expectNoSchedulingObjects(test, g, rayCluster)
 }
 
-// TestKubernetesWASTopology_InvalidRequestCreatesNothing verifies that an invalid request (a group
-// that does not exist) is rejected before any scheduling object or pod is created.
+// TestKubernetesWASTopology_InvalidRequestCreatesNothing verifies that an invalid request (an invalid
+// topology key) is rejected before any scheduling object or pod is created.
 func TestKubernetesWASTopology_InvalidRequestCreatesNothing(t *testing.T) {
 	test := With(t)
 	g := NewWithT(t)
 	namespace := test.NewTestNamespace()
 
-	rayClusterAC := newTopologyRayClusterAC("topo-invalid", namespace.Name, true, map[string]string{"no-such-group": topologyKey}, 1)
+	rayClusterAC := newTopologyRayClusterAC("topo-invalid", namespace.Name, true, map[string]string{"training": "Not A Key!"}, 1)
 	rayCluster, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
 	g.Expect(err).NotTo(HaveOccurred())
 

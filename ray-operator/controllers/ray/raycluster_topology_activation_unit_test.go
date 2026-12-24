@@ -17,9 +17,10 @@ import (
 
 func TestValidateTopologyActivation(t *testing.T) {
 	newCluster := func(annotated, gangLabel bool) *rayv1.RayCluster {
-		cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns", Labels: map[string]string{}, Annotations: map[string]string{}}}
+		cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "rc", Namespace: "ns", Labels: map[string]string{}}}
+		cluster.Spec.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{{GroupName: "g"}}
 		if annotated {
-			cluster.Annotations[utils.RayWorkerGroupTopologyAnnotation] = `{"g":"topology.example.com/rack"}`
+			cluster.Spec.WorkerGroupSpecs[0].Template.Annotations = map[string]string{utils.RayTopologyKeyAnnotation: "topology.example.com/rack"}
 		}
 		if gangLabel {
 			cluster.Labels[utils.RayGangSchedulingEnabled] = "true"
