@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1783,8 +1784,38 @@ func TestCalculateStatus(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.RayClusterStatusConditions, true)
 
 	// Test CheckRayHeadRunningAndReady with head pod running and ready
-	newInstance, _ = r.calculateStatus(ctx, testRayCluster, nil)
+	newInstance, err = r.calculateStatus(ctx, testRayCluster, nil)
+	require.NoError(t, err)
 	assert.True(t, meta.IsStatusConditionPresentAndEqual(newInstance.Status.Conditions, string(rayv1.HeadPodReady), metav1.ConditionTrue))
+	require.Equal(t, rayv1.Ready, newInstance.Status.State)
+	require.True(t, meta.IsStatusConditionTrue(newInstance.Status.Conditions, string(rayv1.RayClusterProvisioned)))
+
+	// Hold one Pod at a time in deletion while it still reports Ready.
+	for index, obj := range runtimeObjects {
+		pod, ok := obj.(*corev1.Pod)
+		if !ok {
+			continue
+		}
+		t.Run("terminating "+pod.Name, func(t *testing.T) {
+			pod := pod.DeepCopy()
+			pod.Finalizers = []string{"test.example/hold"}
+			pod.DeletionTimestamp = new(metav1.Now())
+			objects := slices.Clone(runtimeObjects)
+			objects[index] = pod
+			c := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(objects...).Build()
+			reconciler := &RayClusterReconciler{Client: c, Scheme: newScheme}
+
+			first, err := reconciler.calculateStatus(ctx, testRayCluster, nil)
+			require.NoError(t, err)
+			assert.NotEqual(t, rayv1.Ready, first.Status.State)
+			assert.True(t, meta.IsStatusConditionFalse(first.Status.Conditions, string(rayv1.RayClusterProvisioned)))
+
+			// A later deletion must not erase the first successful provisioning.
+			later, err := reconciler.calculateStatus(ctx, newInstance, nil)
+			require.NoError(t, err)
+			assert.True(t, meta.IsStatusConditionTrue(later.Status.Conditions, string(rayv1.RayClusterProvisioned)))
+		})
+	}
 
 	// Test CheckRayHeadRunningAndReady with head pod not ready
 	headPod.Status.Conditions = []corev1.PodCondition{
