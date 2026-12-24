@@ -1,0 +1,95 @@
+# Render with the explicit envsubst variable list in pkg/storage/tos/README.md.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: historyserver-tos
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: historyserver-tos-reader
+rules:
+- apiGroups: ["ray.io"]
+  resources: ["rayclusters"]
+  verbs: ["list", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: historyserver-tos-reader
+subjects:
+- kind: ServiceAccount
+  name: historyserver-tos
+  namespace: "${NAMESPACE}"
+roleRef:
+  kind: ClusterRole
+  name: historyserver-tos-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: historyserver-tos
+spec:
+  selector:
+    app: historyserver-tos
+  ports:
+  - name: http
+    port: 30080
+    targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: historyserver-tos
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: historyserver-tos
+  template:
+    metadata:
+      labels:
+        app: historyserver-tos
+    spec:
+      serviceAccountName: historyserver-tos
+      containers:
+      - name: historyserver
+        image: "${HISTORY_SERVER_IMAGE}"
+        imagePullPolicy: IfNotPresent
+        args:
+        - --storage-backend=tos
+        - --session-cache-max-memory=1Gi
+        env:
+        - name: RAY_HISTORY_TOS_BUCKET
+          value: "${RAY_HISTORY_TOS_BUCKET}"
+        - name: RAY_HISTORY_TOS_ENDPOINT
+          value: "${RAY_HISTORY_TOS_ENDPOINT}"
+        - name: RAY_HISTORY_TOS_REGION
+          value: "${RAY_HISTORY_TOS_REGION}"
+        - name: STORAGE_ROOT_DIR
+          value: "${STORAGE_ROOT_DIR}"
+        - name: RAY_HISTORY_TOS_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: tos-credentials
+              key: access-key
+        - name: RAY_HISTORY_TOS_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: tos-credentials
+              key: secret-key
+        - name: RAY_HISTORY_TOS_SECURITY_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: tos-credentials
+              key: security-token
+              optional: true
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            memory: "2Gi"
