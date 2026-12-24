@@ -446,6 +446,34 @@ func routerRayClusterSet(s *ServerHandler) {
 		Writes(""))
 }
 
+func routerProfiling(s *ServerHandler) {
+	for _, endpoint := range []string{
+		"/worker/cpu_profile", "/worker/traceback",
+		"/task/cpu_profile", "/task/traceback",
+		"/memory_profile",
+	} {
+		ws := new(restful.WebService)
+		ws.Path(endpoint).Produces(restful.MIME_JSON, "text/plain", "image/svg+xml", "text/html")
+		ws.Route(ws.GET("").To(s.getProfile).Filter(s.CookieHandle))
+		restful.Add(ws)
+	}
+}
+
+func (s *ServerHandler) getProfile(req *restful.Request, resp *restful.Response) {
+	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
+	if sessionName != "live" {
+		// A 404 makes the proxy dashboard try to profile its own cluster.
+		resp.WriteErrorString(http.StatusBadRequest, "profiling requires a live RayCluster")
+		return
+	}
+
+	// Ray returns interactive SVG and HTML reports. Run their inline scripts in
+	// an opaque origin so they cannot access the dashboard's cookies or DOM.
+	resp.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:")
+	resp.Header().Set("X-Content-Type-Options", "nosniff")
+	s.redirectRequest(req, resp)
+}
+
 func (s *ServerHandler) RegisterRouter() {
 	routerRayClusterSet(s)
 	routerClusters(s)
@@ -458,6 +486,7 @@ func (s *ServerHandler) RegisterRouter() {
 	// routerHomepage(s)
 	routerHealthz(s)
 	routerLogical(s)
+	routerProfiling(s)
 }
 
 func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Response) {
