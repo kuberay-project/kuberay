@@ -460,7 +460,8 @@ func routerProfiling(s *ServerHandler) {
 }
 
 func (s *ServerHandler) getProfile(req *restful.Request, resp *restful.Response) {
-	if req.Attribute(COOKIE_SESSION_NAME_KEY) != "live" {
+	sessionName := req.Attribute(COOKIE_SESSION_NAME_KEY).(string)
+	if sessionName != "live" {
 		// A 404 makes the proxy dashboard try to profile its own cluster.
 		resp.WriteErrorString(http.StatusBadRequest, "profiling requires a live RayCluster")
 		return
