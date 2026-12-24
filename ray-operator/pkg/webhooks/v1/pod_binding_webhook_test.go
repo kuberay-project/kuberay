@@ -3,6 +3,8 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -271,6 +273,164 @@ func TestPodBindingWebhookHandle(t *testing.T) {
 		binding := newBinding(topoPod.Name, "node-a")
 		binding.Annotations = map[string]string{utils.RayNodeLabelsAnnotationKey: "{}"}
 		passThrough(t, handler.Handle(ctx, newBindingRequest(t, binding, false)), recorder)
+	})
+}
+
+func TestPodBindingWebhookHandleMultiHostDeterministicNames(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.NodeLabelDelivery, true)
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, rayv1.AddToScheme(scheme))
+
+	zoneNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-a",
+			Labels: map[string]string{"topology.kubernetes.io/zone": "us-central1-a"},
+		},
+	}
+
+	makeMultiHostCluster := func(name, groupName string) *rayv1.RayCluster {
+		return &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: rayv1.RayClusterSpec{
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{{
+					GroupName:  groupName,
+					NumOfHosts: 4,
+					LabelRefs:  []rayv1.LabelRef{nodeLabelRef("topology.kubernetes.io/zone", "")},
+				}},
+			},
+		}
+	}
+
+	makeMultiHostPod := func(clusterName, groupName, podName string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      podName,
+				Namespace: "default",
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:   clusterName,
+					utils.RayNodeTypeLabelKey:  string(rayv1.WorkerNode),
+					utils.RayNodeGroupLabelKey: groupName,
+					utils.RayNodeLabelKey:      "yes",
+				},
+			},
+		}
+	}
+
+	t.Run("delivers labels for short cluster deterministic names when RayMultiHostIndexing is enabled", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+		cluster := makeMultiHostCluster("short-cluster", "tpu-workers")
+		replicaName := "tpu-workers-abcde"
+		pod0 := makeMultiHostPod(cluster.Name, "tpu-workers", utils.DeterministicWorkerPodName(cluster.Name, replicaName, 0))
+		pod4095 := makeMultiHostPod(cluster.Name, "tpu-workers", utils.DeterministicWorkerPodName(cluster.Name, replicaName, 4095))
+		unrelated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nginx-pod", Namespace: "default"}}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, pod0, pod4095, unrelated, zoneNode).Build()
+		apiReader := &countingReader{Reader: c}
+		recorder := events.NewFakeRecorder(10)
+		handler := &PodBindingWebhook{
+			Client:            c,
+			APIReader:         apiReader,
+			Recorder:          recorder,
+			Decoder:           admission.NewDecoder(scheme),
+			AllowedNodeLabels: sets.New("topology.kubernetes.io/zone"),
+		}
+
+		for _, pod := range []*corev1.Pod{pod0, pod4095} {
+			resp := handler.Handle(ctx, newBindingRequest(t, newBinding(pod.Name, "node-a"), false))
+			require.True(t, resp.Allowed, resp.Result)
+			assert.Equal(t, map[string]string{"topology.kubernetes.io/zone": "us-central1-a"}, deliveredLabels(t, resp), "pod=%s", pod.Name)
+			assert.Empty(t, drainEvents(recorder))
+		}
+
+		resp := handler.Handle(ctx, newBindingRequest(t, newBinding(unrelated.Name, "node-a"), false))
+		require.True(t, resp.Allowed)
+		assert.Empty(t, resp.Patches)
+		assert.Zero(t, apiReader.gets)
+	})
+
+	t.Run("delivers labels for 49 to 53 char hash-truncated cluster names at hostIndex 0 and 4095", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+		clusterNames := []string{
+			"c" + strings.Repeat("a", 48),             // len 49
+			"c" + strings.Repeat("b", 49),             // len 50
+			"c" + strings.Repeat("d", 50),             // len 51
+			strings.Repeat("e", 44) + "------" + "fg", // len 52 with hyphens across index 45
+			"c" + strings.Repeat("h", 52),             // len 53
+		}
+		replicaName := "multi-host-worker-group-abcde"
+
+		for _, clusterName := range clusterNames {
+			t.Run(fmt.Sprintf("len-%d", len(clusterName)), func(t *testing.T) {
+				cluster := makeMultiHostCluster(clusterName, "multi-host-worker-group")
+				pod0Name := utils.DeterministicWorkerPodName(clusterName, replicaName, 0)
+				pod4095Name := utils.DeterministicWorkerPodName(clusterName, replicaName, 4095)
+				pod0 := makeMultiHostPod(clusterName, "multi-host-worker-group", pod0Name)
+				pod4095 := makeMultiHostPod(clusterName, "multi-host-worker-group", pod4095Name)
+
+				c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, pod0, pod4095, zoneNode).Build()
+				recorder := events.NewFakeRecorder(10)
+				handler := &PodBindingWebhook{
+					Client:            c,
+					APIReader:         &countingReader{Reader: c},
+					Recorder:          recorder,
+					Decoder:           admission.NewDecoder(scheme),
+					AllowedNodeLabels: sets.New("topology.kubernetes.io/zone"),
+				}
+
+				for _, podName := range []string{pod0Name, pod4095Name} {
+					resp := handler.Handle(ctx, newBindingRequest(t, newBinding(podName, "node-a"), false))
+					require.True(t, resp.Allowed, resp.Result)
+					assert.Equal(t, map[string]string{"topology.kubernetes.io/zone": "us-central1-a"}, deliveredLabels(t, resp), "cluster=%s pod=%s", clusterName, podName)
+					assert.Empty(t, drainEvents(recorder))
+				}
+			})
+		}
+	})
+
+	t.Run("continues delivering labels for legacy unlabeled multi-host fallback Pods", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+		cluster := makeMultiHostCluster("upgrade-cluster", "tpu-workers")
+		legacyPodName := utils.PodName(cluster.Name+"-tpu-workers", rayv1.WorkerNode, true) + "abcde"
+		legacyPod := makeMultiHostPod(cluster.Name, "tpu-workers", legacyPodName)
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, legacyPod, zoneNode).Build()
+		recorder := events.NewFakeRecorder(10)
+		handler := &PodBindingWebhook{
+			Client:            c,
+			APIReader:         &countingReader{Reader: c},
+			Recorder:          recorder,
+			Decoder:           admission.NewDecoder(scheme),
+			AllowedNodeLabels: sets.New("topology.kubernetes.io/zone"),
+		}
+
+		resp := handler.Handle(ctx, newBindingRequest(t, newBinding(legacyPod.Name, "node-a"), false))
+		require.True(t, resp.Allowed, resp.Result)
+		assert.Equal(t, map[string]string{"topology.kubernetes.io/zone": "us-central1-a"}, deliveredLabels(t, resp))
+		assert.Empty(t, drainEvents(recorder))
+	})
+
+	t.Run("does not match deterministic multi-host prefix when RayMultiHostIndexing is disabled", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, false)
+		cluster := makeMultiHostCluster("gated-cluster", "tpu-workers")
+		detPodName := utils.DeterministicWorkerPodName(cluster.Name, "tpu-workers-abcde", 0)
+		detPod := makeMultiHostPod(cluster.Name, "tpu-workers", detPodName)
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, detPod, zoneNode).Build()
+		recorder := events.NewFakeRecorder(10)
+		handler := &PodBindingWebhook{
+			Client:            c,
+			APIReader:         &countingReader{Reader: c},
+			Recorder:          recorder,
+			Decoder:           admission.NewDecoder(scheme),
+			AllowedNodeLabels: sets.New("topology.kubernetes.io/zone"),
+		}
+
+		resp := handler.Handle(ctx, newBindingRequest(t, newBinding(detPod.Name, "node-a"), false))
+		require.True(t, resp.Allowed, resp.Result)
+		assert.Empty(t, resp.Patches)
+		assert.Empty(t, drainEvents(recorder))
 	})
 }
 
