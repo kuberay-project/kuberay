@@ -110,50 +110,58 @@ metadata:
 spec:
   workerGroupSpecs:
   - groupName: training
-    template:
-      metadata:
-        annotations:
-          ray.io/topology-key: topology.kubernetes.io/zone
-  - groupName: data
+    numOfHosts: 4
     template:
       metadata:
         annotations:
           ray.io/topology-key: example.com/rack
+  - groupName: data
+    template:
+      metadata:
+        annotations:
+          ray.io/topology-key: topology.kubernetes.io/zone
+          ray.io/topology-scope: worker-group
 ```
 
-The value is a **node label key**, not a label value. All pods in that group must share one value of that key;
-Kubernetes chooses the domain. This is a hard placement constraint, not a preference. Different worker groups
-can use different keys and different domains. The annotation is not supported on the head Pod template.
+The value is a **node label key**, not a label value. The pods covered by the scope must share one value of that
+key; Kubernetes chooses the domain. This is a hard placement constraint, not a preference. Different worker groups
+can use different keys and different domains. The annotations are not supported on the head Pod template.
+
+The optional `ray.io/topology-scope` annotation sets which pods share a domain:
+
+- `replica` (default): each multi-host replica. Different replicas can use different domains. Requires
+  `numOfHosts` greater than 1.
+- `worker-group`: every pod in the worker group.
 
 KubeRay creates one Workload with this hierarchy:
 
 ```text
-<raycluster>-cluster          CompositePodGroup: admits all participating groups together
-  <raycluster>.head           PodGroup: one head pod, no topology constraint
-  <raycluster>.wg-training    PodGroup: training workers, same zone
-  <raycluster>.wg-data        PodGroup: data workers, same rack
+<raycluster>-cluster               CompositePodGroup: admits all participating groups together
+  <raycluster>.head                PodGroup: one head pod, no topology constraint
+  <raycluster>.wg-training         CompositePodGroup: admits the training replicas together
+    <raycluster>.wg-training.<id>  PodGroup: one training replica, same rack
+  <raycluster>.wg-data             PodGroup: data workers, same zone
 ```
 
-Every positive-floor worker group gets its own PodGroup, including groups without the annotation, which have
-no topology constraint. Pods reference their leaf PodGroup; neither the head nor the root constrains the whole
-RayCluster to one domain. Without the annotation on any worker group, the existing single-PodGroup behavior is
-unchanged.
+Every worker group gets its own PodGroup, including groups without the annotation, which have no topology
+constraint. A group with replica scope gets a CompositePodGroup instead, and KubeRay creates and deletes a
+PodGroup per replica as replicas are added and removed. Pods reference their leaf PodGroup; neither the head
+nor the root constrains the whole RayCluster to one domain. Without the annotation on any worker group, the
+existing single-PodGroup behavior is unchanged.
 
 ### Topology limitations
 
 - At most seven participating worker groups are supported, plus the head (the API allows eight child templates).
-- Participating worker group names must be lowercase DNS labels of at most 60 characters.
-- A worker group's gang floor is `replicas × numOfHosts`, or `minReplicas × numOfHosts` with autoscaling.
-  Zero-floor groups and groups suspended at creation are excluded and cannot request topology.
-- The participating groups, their order, and topology keys are fixed at creation. Recreate the RayCluster to
-  change them, switch between flat and composite layouts, move a group to or from a zero floor, or resume a
-  group that was suspended at creation.
-- Replica changes within that layout update each leaf's `minCount` in place. Additional pods remain constrained
-  to their group's domain and can stay `Pending` even if another domain has spare capacity.
+- Participating worker group names must be lowercase DNS labels of at most 60 characters, or 52 with replica scope.
+- A worker group's gang floor is `replicas × numOfHosts`, or `minReplicas × numOfHosts` with autoscaling. With
+  replica scope it is counted in replicas. Suspended and zero-floor groups keep their PodGroup but do not hold
+  back the rest of the RayCluster.
+- The worker groups, their order, topology keys, and scopes are fixed at creation. Recreate the RayCluster to
+  change them or switch between flat and composite layouts.
+- Replica changes within that layout update the gang sizes in place. With worker-group scope, additional pods
+  remain constrained to their group's domain and can stay `Pending` even if another domain has spare capacity.
 - Suspend/resume retains the hierarchy, as in flat mode, including for individual worker groups. Deleting the
   RayCluster garbage collects it.
-- While a worker group is suspended, new pods in the RayCluster stay `Pending` until it is resumed. Running pods
-  are unaffected.
 - Missing APIs, invalid annotations, and detected dropped topology constraints stop reconciliation rather than
   silently falling back to ordinary scheduling. KubeRay cannot discover kube-scheduler's feature gates;
   administrators must enable both gates there.
@@ -167,7 +175,7 @@ This is controlled through a Kubernetes `PriorityClass`: KubeRay copies the head
 Workload and PodGroup, along with an explicitly set `preemptionPolicy`. If the policy is omitted, Kubernetes admission
 resolves it on the PodGroup from the PriorityClass; the Workload template's policy remains unset. Kubernetes admission
 also resolves the PodGroup's numeric priority and validates any explicit policy against the class.
-In topology mode, the same settings apply to the root CompositePodGroup and every leaf PodGroup.
+In topology mode, the same settings apply to every CompositePodGroup and PodGroup in the hierarchy.
 To use it:
 
 1. Create a `PriorityClass` with the desired policy:
