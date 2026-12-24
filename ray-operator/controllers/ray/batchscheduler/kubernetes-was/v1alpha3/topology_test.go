@@ -2,6 +2,7 @@ package v1alpha3
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +11,7 @@ import (
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -97,8 +99,8 @@ func TestTopologyBuildLeavesOmitsGroupsSuspendedBeforeCreation(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, leaves, 3)
 	assert.Empty(t, leafPodGroupName(rayCluster, leaves, "plain"))
-	assert.Equal(t, "test-cluster-wg-training", leafPodGroupName(rayCluster, leaves, "training"))
-	assert.Equal(t, "test-cluster-head", leafPodGroupName(rayCluster, leaves, utils.RayNodeHeadGroupLabelValue))
+	assert.Equal(t, "test-cluster.wg-training", leafPodGroupName(rayCluster, leaves, "training"))
+	assert.Equal(t, "test-cluster.head", leafPodGroupName(rayCluster, leaves, utils.RayNodeHeadGroupLabelValue))
 }
 
 func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
@@ -121,6 +123,12 @@ func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
 		{name: "suspended before creation with topology", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs[0].Suspend = new(true)
 		}, wantErr: "suspended at creation"},
+		{name: "group name with a dot", mutate: func(rc *rayv1.RayCluster) {
+			rc.Spec.WorkerGroupSpecs[2].GroupName = "plain.cpu"
+		}, wantErr: `template name "wg-plain.cpu" is invalid`},
+		{name: "group name too long for a template name", mutate: func(rc *rayv1.RayCluster) {
+			rc.Spec.WorkerGroupSpecs[2].GroupName = strings.Repeat("a", 61)
+		}, wantErr: "template name"},
 		{name: "too many groups", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs = append(rc.Spec.WorkerGroupSpecs, newWorkerGroups(5)...)
 		}, wantErr: "at most 7 worker groups"},
@@ -134,6 +142,23 @@ func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+// TestTopologyLeafNamesDoNotCollideAcrossClusters covers names that collided with a "-" separator.
+func TestTopologyLeafNamesDoNotCollideAcrossClusters(t *testing.T) {
+	scheduler, cli := newTopologyScheduler(t)
+	for _, tc := range []struct{ cluster, group string }{{"train", "gpu-wg-small"}, {"train-wg-gpu", "small"}} {
+		rayCluster := newTestRayCluster(newWorkerGroupWithReplicas(tc.group, 1))
+		rayCluster.Name = tc.cluster
+		rayCluster.UID = types.UID(tc.cluster)
+		rayCluster.Annotations = map[string]string{utils.RayWorkerGroupTopologyAnnotation: `{"` + tc.group + `":"` + rackKey + `"}`}
+		require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster), tc.cluster)
+	}
+	names := []string{}
+	for _, podGroup := range listPodGroups(t, cli) {
+		names = append(names, podGroup.Name)
+	}
+	assert.ElementsMatch(t, []string{"train.head", "train.wg-gpu-wg-small", "train-wg-gpu.head", "train-wg-gpu.wg-small"}, names)
 }
 
 func TestTopologyNotRequestedKeepsFlatLayout(t *testing.T) {
@@ -179,7 +204,7 @@ func TestTopologyCreatesHierarchy(t *testing.T) {
 	assert.True(t, metav1.IsControlledBy(root, rayCluster))
 
 	for name, wantKey := range map[string]string{
-		"test-cluster-head": "", "test-cluster-wg-training": rackKey, "test-cluster-wg-data": zoneKey, "test-cluster-wg-plain": "",
+		"test-cluster.head": "", "test-cluster.wg-training": rackKey, "test-cluster.wg-data": zoneKey, "test-cluster.wg-plain": "",
 	} {
 		podGroup := getPodGroup(t, cli, name)
 		assert.Equal(t, "test-cluster-cluster", *podGroup.Spec.ParentCompositePodGroupName, name)
@@ -251,7 +276,7 @@ func TestTopologyCopiesPriorityToEveryGroup(t *testing.T) {
 			require.NoError(t, cli.Get(ctx, key, gotRoot))
 			assert.Equal(t, root.Spec, gotRoot.Spec)
 			for _, pg := range groups {
-				if pg.Name == rayCluster.Name+"-wg-training" {
+				if pg.Name == rayCluster.Name+".wg-training" {
 					pg.Spec.SchedulingPolicy.Gang.MinCount++
 				}
 				assert.Equal(t, pg.Spec, getPodGroup(t, cli, pg.Name).Spec)
@@ -304,21 +329,21 @@ func TestTopologyResizePatchesLeafMinCountInPlace(t *testing.T) {
 	scheduler, cli := newTopologyScheduler(t)
 	rayCluster := newTopologyRayCluster()
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
-	uid := getPodGroup(t, cli, "test-cluster-wg-training").UID
+	uid := getPodGroup(t, cli, "test-cluster.wg-training").UID
 	before := getWorkload(t, cli).UID
 
 	rayCluster.Spec.WorkerGroupSpecs[0] = newWorkerGroupWithReplicas("training", 6)
 	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
 
 	assert.Equal(t, before, getWorkload(t, cli).UID, "Workload must not be recreated")
-	assert.Equal(t, uid, getPodGroup(t, cli, "test-cluster-wg-training").UID, "PodGroup must not be recreated")
-	assert.Equal(t, int32(6), getPodGroup(t, cli, "test-cluster-wg-training").Spec.SchedulingPolicy.Gang.MinCount)
+	assert.Equal(t, uid, getPodGroup(t, cli, "test-cluster.wg-training").UID, "PodGroup must not be recreated")
+	assert.Equal(t, int32(6), getPodGroup(t, cli, "test-cluster.wg-training").Spec.SchedulingPolicy.Gang.MinCount)
 	for _, template := range getWorkload(t, cli).Spec.CompositePodGroupTemplates[0].PodGroupTemplates {
 		want := map[string]int32{"head": 1, "wg-training": 6, "wg-data": 4, "wg-plain": 1}[template.Name]
 		assert.Equal(t, want, template.SchedulingPolicy.Gang.MinCount, template.Name)
 	}
 	// Siblings and the root are untouched.
-	assert.Equal(t, int32(4), getPodGroup(t, cli, "test-cluster-wg-data").Spec.SchedulingPolicy.Gang.MinCount)
+	assert.Equal(t, int32(4), getPodGroup(t, cli, "test-cluster.wg-data").Spec.SchedulingPolicy.Gang.MinCount)
 	assert.Equal(t, int32(4), getWorkload(t, cli).Spec.CompositePodGroupTemplates[0].SchedulingPolicy.Gang.MinGroupCount)
 }
 
@@ -420,10 +445,10 @@ func TestTopologyRoutesPodsToTheirOwnPodGroup(t *testing.T) {
 	rayCluster := newTopologyRayCluster()
 
 	for groupName, want := range map[string]string{
-		utils.RayNodeHeadGroupLabelValue: "test-cluster-head",
-		"training":                       "test-cluster-wg-training",
-		"data":                           "test-cluster-wg-data",
-		"plain":                          "test-cluster-wg-plain",
+		utils.RayNodeHeadGroupLabelValue: "test-cluster.head",
+		"training":                       "test-cluster.wg-training",
+		"data":                           "test-cluster.wg-data",
+		"plain":                          "test-cluster.wg-plain",
 	} {
 		pod := &corev1.Pod{}
 		scheduler.AddMetadataToChildResource(context.Background(), rayCluster, pod, groupName)

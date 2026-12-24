@@ -25,8 +25,10 @@ import (
 // Workload with one root CompositePodGroup and a PodGroup leaf per participating member:
 //
 //	<raycluster>-cluster          CompositePodGroup, gang over every leaf, no topology
-//	  <raycluster>-head           PodGroup, minCount 1, no topology
-//	  <raycluster>-wg-<group>     PodGroup per worker group, minCount = gang floor, optional topology key
+//	  <raycluster>.head           PodGroup, minCount 1, no topology
+//	  <raycluster>.wg-<group>     PodGroup per worker group, minCount = gang floor, optional topology key
+//
+// Leaf names use "." because RayCluster names cannot contain one, so names never collide.
 //
 // The layout is fixed at creation. Only each leaf's gang minCount is updated in place; any other
 // change requires recreating the RayCluster. A suspended worker group keeps its leaf. The root's
@@ -48,7 +50,7 @@ type leaf struct {
 }
 
 func (l leaf) podGroupName(clusterName string) string {
-	return clusterName + "-" + l.templateName
+	return clusterName + "." + l.templateName
 }
 
 // topologyRequest parses the topology annotation. requested is false when it is absent.
@@ -125,6 +127,9 @@ func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists
 		return nil, fmt.Errorf("topology scheduling supports the head plus at most %d worker groups, found %d", maxLeafPodGroups-1, len(leaves)-1)
 	}
 	for _, l := range leaves {
+		if errs := validation.IsDNS1123Label(l.templateName); len(errs) > 0 {
+			return nil, fmt.Errorf("derived PodGroup template name %q is invalid: %s", l.templateName, strings.Join(errs, "; "))
+		}
 		if errs := validation.IsDNS1123Subdomain(l.podGroupName(rayCluster.Name)); len(errs) > 0 {
 			return nil, fmt.Errorf("derived PodGroup name %q is invalid: %s", l.podGroupName(rayCluster.Name), strings.Join(errs, "; "))
 		}

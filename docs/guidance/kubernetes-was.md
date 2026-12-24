@@ -118,9 +118,9 @@ KubeRay creates one Workload with this hierarchy:
 
 ```text
 <raycluster>-cluster          CompositePodGroup: admits all participating groups together
-  <raycluster>-head           PodGroup: one head pod, no topology constraint
-  <raycluster>-wg-training    PodGroup: training workers, same zone
-  <raycluster>-wg-data        PodGroup: data workers, same rack
+  <raycluster>.head           PodGroup: one head pod, no topology constraint
+  <raycluster>.wg-training    PodGroup: training workers, same zone
+  <raycluster>.wg-data        PodGroup: data workers, same rack
 ```
 
 Every positive-floor worker group gets its own PodGroup, including groups not named in the annotation.
@@ -131,6 +131,7 @@ behavior is unchanged.
 ### Topology limitations
 
 - At most seven participating worker groups are supported, plus the head (the API allows eight child templates).
+- Participating worker group names must be lowercase DNS labels of at most 60 characters.
 - A worker group's gang floor is `replicas × numOfHosts`, or `minReplicas × numOfHosts` with autoscaling.
   Zero-floor groups and groups suspended at creation are excluded and cannot request topology.
 - The participating groups, their order, and topology keys are fixed at creation. Recreate the RayCluster to

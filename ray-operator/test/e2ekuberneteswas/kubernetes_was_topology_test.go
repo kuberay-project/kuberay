@@ -227,7 +227,7 @@ func testTopologyHierarchy(t *testing.T, explicitPolicy bool) {
 	g.Expect(rootGroup.Spec.PreemptionPolicy).To(Equal(ptr.To(schedulingv1alpha3.PreemptNever)))
 
 	for leaf, wantKey := range map[string]string{"head": "", "wg-training": topologyKey, "wg-plain": ""} {
-		podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-"+leaf)
+		podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"."+leaf)
 		g.Expect(err).NotTo(HaveOccurred(), leaf)
 		g.Expect(podGroup.Spec.ParentCompositePodGroupName).NotTo(BeNil(), leaf)
 		g.Expect(*podGroup.Spec.ParentCompositePodGroupName).To(Equal(rootGroup.Name), leaf)
@@ -243,9 +243,9 @@ func testTopologyHierarchy(t *testing.T, explicitPolicy bool) {
 
 	LogWithTimestamp(test.T(), "Verifying every pod joins the PodGroup of its own group")
 	for group, want := range map[string]string{
-		utils.RayNodeHeadGroupLabelValue: rayCluster.Name + "-head",
-		"training":                       rayCluster.Name + "-wg-training",
-		"plain":                          rayCluster.Name + "-wg-plain",
+		utils.RayNodeHeadGroupLabelValue: rayCluster.Name + ".head",
+		"training":                       rayCluster.Name + ".wg-training",
+		"plain":                          rayCluster.Name + ".wg-plain",
 	} {
 		pods, err := GetGroupPods(test, rayCluster, group)
 		g.Expect(err).NotTo(HaveOccurred(), group)
@@ -293,7 +293,7 @@ func TestKubernetesWASTopology_UnsatisfiableTopologyHoldsWholeGang(t *testing.T)
 		}
 	}, 20*time.Second, 2*time.Second).Should(Succeed())
 	for _, leaf := range []string{"head", "wg-training", "wg-plain"} {
-		g.Consistently(PodGroup(test, namespace.Name, rayCluster.Name+"-"+leaf), 6*time.Second, 2*time.Second).
+		g.Consistently(PodGroup(test, namespace.Name, rayCluster.Name+"."+leaf), 6*time.Second, 2*time.Second).
 			Should(WithTransform(podGroupInitiallyScheduled, BeFalse()), leaf)
 	}
 
@@ -320,7 +320,7 @@ func TestKubernetesWASTopology_ResizePatchesLeafInPlace(t *testing.T) {
 
 	workload, err := GetWorkload(test, namespace.Name, rayCluster.Name)
 	g.Expect(err).NotTo(HaveOccurred())
-	trainingGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-wg-training")
+	trainingGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+".wg-training")
 	g.Expect(err).NotTo(HaveOccurred())
 	rootGroup, err := GetCompositePodGroup(test, namespace.Name, rayCluster.Name+"-cluster")
 	g.Expect(err).NotTo(HaveOccurred())
@@ -340,7 +340,7 @@ func TestKubernetesWASTopology_ResizePatchesLeafInPlace(t *testing.T) {
 		inner.Expect(topologyKeyOf(templates["wg-training"].SchedulingConstraints)).To(Equal(topologyKey))
 	}, TestTimeoutShort).Should(Succeed())
 	g.Eventually(func(inner Gomega) {
-		pg, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-wg-training")
+		pg, err := GetPodGroup(test, namespace.Name, rayCluster.Name+".wg-training")
 		inner.Expect(err).NotTo(HaveOccurred())
 		inner.Expect(pg.UID).To(Equal(trainingGroup.UID), "PodGroup must be patched in place")
 		inner.Expect(pg.Spec.SchedulingPolicy.Gang.MinCount).To(Equal(int32(2)))
@@ -394,7 +394,7 @@ func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
 	g.Expect(err).NotTo(HaveOccurred())
 	podGroupUIDs := map[string]types.UID{}
 	for _, leaf := range []string{"head", "wg-training", "wg-plain"} {
-		podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-"+leaf)
+		podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"."+leaf)
 		g.Expect(err).NotTo(HaveOccurred(), leaf)
 		podGroupUIDs[leaf] = podGroup.UID
 	}
@@ -409,7 +409,7 @@ func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
 		inner.Expect(templates["wg-training"].SchedulingPolicy.Gang.MinCount).To(Equal(int32(2)))
 		inner.Expect(templates["wg-plain"].SchedulingPolicy.Gang.MinCount).To(Equal(int32(1)))
 		for leaf, uid := range podGroupUIDs {
-			podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-"+leaf)
+			podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"."+leaf)
 			inner.Expect(err).NotTo(HaveOccurred(), leaf)
 			inner.Expect(podGroup.UID).To(Equal(uid), "PodGroup %s must not be recreated", leaf)
 			inner.Expect(podGroup.DeletionTimestamp).To(BeNil(), leaf)
@@ -449,7 +449,7 @@ func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
 			for _, pod := range pods {
 				inner.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning), pod.Name)
 				inner.Expect(pod.Spec.SchedulingGroup).NotTo(BeNil(), pod.Name)
-				inner.Expect(*pod.Spec.SchedulingGroup.PodGroupName).To(Equal(rayCluster.Name+"-wg-"+group), pod.Name)
+				inner.Expect(*pod.Spec.SchedulingGroup.PodGroupName).To(Equal(rayCluster.Name+".wg-"+group), pod.Name)
 			}
 		}
 	}, TestTimeoutMedium).Should(Succeed())
@@ -484,7 +484,7 @@ func TestKubernetesWASTopology_StructuralChangeIsRejected(t *testing.T) {
 		inner.Expect(err).NotTo(HaveOccurred())
 		inner.Expect(w.UID).To(Equal(workload.UID), "scheduling objects must not be recreated")
 		inner.Expect(topologyKeyOf(leafTemplates(w)["wg-training"].SchedulingConstraints)).To(Equal(topologyKey))
-		pg, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-wg-training")
+		pg, err := GetPodGroup(test, namespace.Name, rayCluster.Name+".wg-training")
 		inner.Expect(err).NotTo(HaveOccurred())
 		inner.Expect(topologyKeyOf(pg.Spec.SchedulingConstraints)).To(Equal(topologyKey))
 	}, 20*time.Second, 2*time.Second).Should(Succeed())
