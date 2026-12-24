@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,10 @@ import (
 
 const defaultDashboardAddress = "http://localhost:8265"
 
+func defaultEventDataDir() string {
+	return filepath.Join(utils.GetTmpRayRoot(), "event-data")
+}
+
 func main() {
 	role := ""
 	storageBackend := ""
@@ -42,7 +47,7 @@ func main() {
 	dashboardAddress := defaultDashboardAddress
 
 	// Event collector disk-first storage flags.
-	eventDataDir := "/tmp/ray/event-data"
+	eventDataDir := defaultEventDataDir()
 	eventRotationInterval := 5 * time.Minute
 	eventMaxFileSizeMB := 100
 	eventMaxDiskMB := 200
