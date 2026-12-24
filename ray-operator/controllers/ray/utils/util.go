@@ -757,13 +757,19 @@ func ManagedByExternalController(controllerName *string) *string {
 	return nil
 }
 
-// RequestsTopology reports whether any head or worker Pod template sets RayTopologyKeyAnnotation.
+// RequestsTopology reports whether any head or worker Pod template sets RayTopologyKeyAnnotation
+// or RayTopologyScopeAnnotation.
 func RequestsTopology(cluster *rayv1.RayCluster) bool {
-	if _, ok := cluster.Spec.HeadGroupSpec.Template.Annotations[RayTopologyKeyAnnotation]; ok {
+	hasTopologyAnnotation := func(annotations map[string]string) bool {
+		_, hasKey := annotations[RayTopologyKeyAnnotation]
+		_, hasScope := annotations[RayTopologyScopeAnnotation]
+		return hasKey || hasScope
+	}
+	if hasTopologyAnnotation(cluster.Spec.HeadGroupSpec.Template.Annotations) {
 		return true
 	}
 	for _, group := range cluster.Spec.WorkerGroupSpecs {
-		if _, ok := group.Template.Annotations[RayTopologyKeyAnnotation]; ok {
+		if hasTopologyAnnotation(group.Template.Annotations) {
 			return true
 		}
 	}

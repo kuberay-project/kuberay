@@ -3,9 +3,11 @@ package v1alpha3
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,18 +18,22 @@ import (
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
 
 // Alpha topology-aware scheduling.
 //
 // A RayCluster that requests topology (utils.RayTopologyKeyAnnotation on worker group Pod templates)
-// is mapped to a Workload with one root CompositePodGroup and a PodGroup leaf per participating member:
+// is mapped to a Workload with one root CompositePodGroup and a leaf per participating member:
 //
-//	<raycluster>-cluster          CompositePodGroup, gang over every leaf, no topology
-//	  <raycluster>.head           PodGroup, minCount 1, no topology
-//	  <raycluster>.wg-<group>     PodGroup per worker group, minCount = gang floor, optional topology key
+//	<raycluster>-cluster                 CompositePodGroup, gang over every leaf, no topology
+//	  <raycluster>.head                  PodGroup, minCount 1, no topology
+//	  <raycluster>.wg-<group>            PodGroup per worker group, minCount = gang floor, optional topology key
+//	  <raycluster>.wg-<group>            CompositePodGroup per worker group with replica scope, minGroupCount = replica floor
+//	    <raycluster>.wg-<group>.<id>     PodGroup per replica, minCount = numOfHosts, topology key
 //
-// Leaf names use "." because RayCluster names cannot contain one, so names never collide.
+// Leaf names use "." because RayCluster names cannot contain one, so names never collide. Replica
+// PodGroups follow the replica name label on the group's pods and are deleted once its pods are gone.
 //
 // Every worker group has a leaf. The root counts the head and each active worker group, one that
 // is not suspended and has a gang floor of at least one, so inactive groups do not block the gang.
@@ -35,9 +41,11 @@ import (
 // each leaf's minCount are updated in place; any other change requires recreating the RayCluster.
 const (
 	// maxLeafPodGroups is the upstream limit on child templates of one composite template.
-	maxLeafPodGroups         = 8
-	headTemplateName         = "head"
-	workerTemplateNamePrefix = "wg-"
+	maxLeafPodGroups           = 8
+	headTemplateName           = "head"
+	workerTemplateNamePrefix   = "wg-"
+	replicaTemplateNameSuffix  = "-replica"
+	replicaNameRandomSuffixLen = 5
 )
 
 // leaf is one member PodGroup of the composite hierarchy.
@@ -49,25 +57,69 @@ type leaf struct {
 	minCount    int32
 	// active reports whether the root counts this leaf toward its minGroupCount.
 	active bool
+	// hosts is set for a worker group with replica scope. The leaf is then a CompositePodGroup whose
+	// minGroupCount is minCount, with one PodGroup of hosts pods per replica.
+	hosts int32
 }
 
 func (l leaf) podGroupName(clusterName string) string {
 	return clusterName + "." + l.templateName
 }
 
-// topologyRequest maps worker group names to the topology key on their Pod template.
-// requested is false when no Pod template sets the annotation.
-func topologyRequest(rayCluster *rayv1.RayCluster) (request map[string]string, requested bool, err error) {
+func (l leaf) perReplica() bool { return l.hosts > 0 }
+
+func (l leaf) replicaTemplateName() string { return l.templateName + replicaTemplateNameSuffix }
+
+// replicaPodGroupName drops the group name prefix that KubeRay adds to every replica name.
+func (l leaf) replicaPodGroupName(clusterName, replicaName string) string {
+	return l.podGroupName(clusterName) + "." + strings.TrimPrefix(replicaName, l.groupName+"-")
+}
+
+// groupRequest is the topology requested by one worker group.
+type groupRequest struct {
+	key        string
+	perReplica bool
+}
+
+// topologyRequest maps worker group names to the topology requested on their Pod template.
+// requested is false when no Pod template sets a topology annotation.
+func topologyRequest(rayCluster *rayv1.RayCluster) (request map[string]groupRequest, requested bool, err error) {
 	if !utils.RequestsTopology(rayCluster) {
 		return nil, false, nil
 	}
-	if _, ok := rayCluster.Spec.HeadGroupSpec.Template.Annotations[utils.RayTopologyKeyAnnotation]; ok {
-		return nil, true, fmt.Errorf("annotation %s is only supported on worker group Pod templates, not the head", utils.RayTopologyKeyAnnotation)
+	headAnnotations := rayCluster.Spec.HeadGroupSpec.Template.Annotations
+	for _, annotation := range []string{utils.RayTopologyKeyAnnotation, utils.RayTopologyScopeAnnotation} {
+		if _, ok := headAnnotations[annotation]; ok {
+			return nil, true, fmt.Errorf("annotation %s is only supported on worker group Pod templates, not the head", annotation)
+		}
 	}
-	request = map[string]string{}
+	request = map[string]groupRequest{}
 	for _, group := range rayCluster.Spec.WorkerGroupSpecs {
-		if key, ok := group.Template.Annotations[utils.RayTopologyKeyAnnotation]; ok {
-			request[group.GroupName] = key
+		key, hasKey := group.Template.Annotations[utils.RayTopologyKeyAnnotation]
+		scope, hasScope := group.Template.Annotations[utils.RayTopologyScopeAnnotation]
+		if !hasKey {
+			if hasScope {
+				return nil, true, fmt.Errorf("worker group %q sets annotation %s without %s", group.GroupName, utils.RayTopologyScopeAnnotation, utils.RayTopologyKeyAnnotation)
+			}
+			continue
+		}
+		if !hasScope {
+			scope = utils.TopologyScopeReplica
+		}
+		switch scope {
+		case utils.TopologyScopeWorkerGroup:
+			request[group.GroupName] = groupRequest{key: key}
+		case utils.TopologyScopeReplica:
+			if group.NumOfHosts <= 1 {
+				return nil, true, fmt.Errorf("worker group %q has numOfHosts %d, so %s %q has no effect; set %s to %q to co-locate the whole group",
+					group.GroupName, group.NumOfHosts, utils.RayTopologyScopeAnnotation, utils.TopologyScopeReplica, utils.RayTopologyScopeAnnotation, utils.TopologyScopeWorkerGroup)
+			}
+			if !features.Enabled(features.RayMultiHostIndexing) {
+				return nil, true, fmt.Errorf("worker group %q uses %s %q, which requires the %s feature gate", group.GroupName, utils.RayTopologyScopeAnnotation, utils.TopologyScopeReplica, features.RayMultiHostIndexing)
+			}
+			request[group.GroupName] = groupRequest{key: key, perReplica: true}
+		default:
+			return nil, true, fmt.Errorf("worker group %q has invalid %s %q; use %q or %q", group.GroupName, utils.RayTopologyScopeAnnotation, scope, utils.TopologyScopeReplica, utils.TopologyScopeWorkerGroup)
 		}
 	}
 	return request, true, nil
@@ -86,27 +138,45 @@ func workerGroupGangFloor(rayCluster *rayv1.RayCluster, group rayv1.WorkerGroupS
 
 // buildLeaves validates the topology request and returns the head leaf followed by one leaf per
 // worker group. A leaf's minCount must be at least one, so a group with a gang floor of zero uses one.
-func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string) ([]leaf, error) {
+func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]groupRequest) ([]leaf, error) {
 	leaves := []leaf{{templateName: headTemplateName, groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1, active: true}}
 	for _, group := range rayCluster.Spec.WorkerGroupSpecs {
 		templateName := workerTemplateNamePrefix + group.GroupName
 		floor := workerGroupGangFloor(rayCluster, group)
-		key, hasKey := request[group.GroupName]
+		req, hasKey := request[group.GroupName]
 		if hasKey {
-			if errs := validation.IsQualifiedName(key); len(errs) > 0 {
-				return nil, fmt.Errorf("worker group %q has invalid topology key %q: %s", group.GroupName, key, strings.Join(errs, "; "))
+			if errs := validation.IsQualifiedName(req.key); len(errs) > 0 {
+				return nil, fmt.Errorf("worker group %q has invalid topology key %q: %s", group.GroupName, req.key, strings.Join(errs, "; "))
 			}
 		}
-		leaves = append(leaves, leaf{
+		l := leaf{
 			templateName: templateName,
 			groupName:    group.GroupName,
-			topologyKey:  key,
+			topologyKey:  req.key,
 			minCount:     max(floor, 1),
 			active:       floor > 0 && !ptr.Deref(group.Suspend, false),
-		})
+		}
+		if req.perReplica {
+			l.hosts = group.NumOfHosts
+			l.minCount = max(floor/group.NumOfHosts, 1)
+		}
+		leaves = append(leaves, l)
 	}
 	if len(leaves) > maxLeafPodGroups {
 		return nil, fmt.Errorf("topology scheduling supports the head plus at most %d worker groups, found %d", maxLeafPodGroups-1, len(leaves)-1)
+	}
+	templateNames := map[string]bool{}
+	for _, l := range leaves {
+		names := []string{l.templateName}
+		if l.perReplica() {
+			names = append(names, l.replicaTemplateName())
+		}
+		for _, name := range names {
+			if templateNames[name] {
+				return nil, fmt.Errorf("derived PodGroup template name %q is used twice; rename worker group %q", name, l.groupName)
+			}
+			templateNames[name] = true
+		}
 	}
 	for _, l := range leaves {
 		if errs := validation.IsDNS1123Label(l.templateName); len(errs) > 0 {
@@ -114,6 +184,16 @@ func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string) ([]lea
 		}
 		if errs := validation.IsDNS1123Subdomain(l.podGroupName(rayCluster.Name)); len(errs) > 0 {
 			return nil, fmt.Errorf("derived PodGroup name %q is invalid: %s", l.podGroupName(rayCluster.Name), strings.Join(errs, "; "))
+		}
+		if !l.perReplica() {
+			continue
+		}
+		if errs := validation.IsDNS1123Label(l.replicaTemplateName()); len(errs) > 0 {
+			return nil, fmt.Errorf("derived PodGroup template name %q is invalid: %s", l.replicaTemplateName(), strings.Join(errs, "; "))
+		}
+		sample := l.podGroupName(rayCluster.Name) + "." + strings.Repeat("x", replicaNameRandomSuffixLen)
+		if errs := validation.IsDNS1123Subdomain(sample); len(errs) > 0 {
+			return nil, fmt.Errorf("derived replica PodGroup name %q is invalid: %s", sample, strings.Join(errs, "; "))
 		}
 	}
 	return leaves, nil
@@ -140,50 +220,99 @@ func rootMinGroupCount(leaves []leaf) int32 {
 	return count
 }
 
-// leafPodGroupName returns the PodGroup that pods of groupName join, or "" when the group has no leaf.
-func leafPodGroupName(rayCluster *rayv1.RayCluster, leaves []leaf, groupName string) string {
+// leafPodGroupName returns the PodGroup that a pod of groupName with the given labels joins, or ""
+// when there is none. Pods of a group with replica scope join the PodGroup of their replica.
+func leafPodGroupName(rayCluster *rayv1.RayCluster, leaves []leaf, groupName string, podLabels map[string]string) string {
 	for _, l := range leaves {
-		if l.groupName == groupName {
+		if l.groupName != groupName {
+			continue
+		}
+		if !l.perReplica() {
 			return l.podGroupName(rayCluster.Name)
+		}
+		if replicaName := podLabels[utils.RayWorkerReplicaNameKey]; replicaName != "" {
+			return l.replicaPodGroupName(rayCluster.Name, replicaName)
 		}
 	}
 	return ""
 }
 
-func leafTemplate(l leaf, priorityClassName string, preemptionPolicy *schedulingv1alpha3.PreemptionPolicy) schedulingv1alpha3.PodGroupTemplate {
+func gangPodGroupTemplate(name string, minCount int32, topologyKey, priorityClassName string, preemptionPolicy *schedulingv1alpha3.PreemptionPolicy) schedulingv1alpha3.PodGroupTemplate {
 	t := schedulingv1alpha3.PodGroupTemplate{
-		Name:              l.templateName,
+		Name:              name,
 		PriorityClassName: priorityClassName,
 		PreemptionPolicy:  preemptionPolicy,
-		SchedulingPolicy:  schedulingv1alpha3.PodGroupSchedulingPolicy{Gang: &schedulingv1alpha3.GangSchedulingPolicy{MinCount: l.minCount}},
+		SchedulingPolicy:  schedulingv1alpha3.PodGroupSchedulingPolicy{Gang: &schedulingv1alpha3.GangSchedulingPolicy{MinCount: minCount}},
 	}
-	if l.topologyKey != "" {
+	if topologyKey != "" {
 		t.SchedulingConstraints = &schedulingv1alpha3.PodGroupSchedulingConstraints{
-			Topology: []schedulingv1alpha3.TopologyConstraint{{Key: l.topologyKey}},
+			Topology: []schedulingv1alpha3.TopologyConstraint{{Key: topologyKey}},
 		}
 	}
 	return t
 }
 
-// buildTopologyResources builds the Workload, root CompositePodGroup, and one PodGroup per leaf.
-func (k *KubernetesWASV1Alpha3Scheduler) buildTopologyResources(rayCluster *rayv1.RayCluster, leaves []leaf) (*schedulingv1alpha3.Workload, *schedulingv1alpha3.CompositePodGroup, []*schedulingv1alpha3.PodGroup, error) {
+func gangCompositePolicy(minGroupCount int32) schedulingv1alpha3.CompositePodGroupSchedulingPolicy {
+	return schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
+		Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: minGroupCount},
+	}
+}
+
+// topologyResources are the objects that make up the hierarchy, except the replica PodGroups,
+// which follow the pods.
+type topologyResources struct {
+	workload   *schedulingv1alpha3.Workload
+	root       *schedulingv1alpha3.CompositePodGroup
+	composites []*schedulingv1alpha3.CompositePodGroup
+	podGroups  []*schedulingv1alpha3.PodGroup
+}
+
+// buildTopologyResources builds the Workload, the root CompositePodGroup, a CompositePodGroup per
+// group with replica scope, and a PodGroup per other leaf.
+func (k *KubernetesWASV1Alpha3Scheduler) buildTopologyResources(rayCluster *rayv1.RayCluster, leaves []leaf) (*topologyResources, error) {
 	priorityClassName, preemptionPolicy := gangPriority(rayCluster)
 	labels := func() map[string]string { return map[string]string{utils.RayClusterLabelKey: rayCluster.Name} }
 	rootName := clusterPodGroupName(rayCluster.Name)
-	rootPolicy := schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-		Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: rootMinGroupCount(leaves)},
+	rootTemplate := schedulingv1alpha3.CompositePodGroupTemplate{
+		Name:              clusterPodGroupTemplateName,
+		SchedulingPolicy:  gangCompositePolicy(rootMinGroupCount(leaves)),
+		PriorityClassName: priorityClassName,
+		PreemptionPolicy:  preemptionPolicy,
 	}
-
-	templates := make([]schedulingv1alpha3.PodGroupTemplate, 0, len(leaves))
-	podGroups := make([]*schedulingv1alpha3.PodGroup, 0, len(leaves))
+	resources := &topologyResources{}
 	for _, l := range leaves {
-		template := leafTemplate(l, priorityClassName, preemptionPolicy)
-		templates = append(templates, template)
-		podGroups = append(podGroups, &schedulingv1alpha3.PodGroup{
-			ObjectMeta: metav1.ObjectMeta{Name: l.podGroupName(rayCluster.Name), Namespace: rayCluster.Namespace, Labels: labels()},
+		ref := &schedulingv1alpha3.WorkloadReference{WorkloadName: rayCluster.Name, TemplateName: l.templateName}
+		meta := metav1.ObjectMeta{Name: l.podGroupName(rayCluster.Name), Namespace: rayCluster.Namespace, Labels: labels()}
+		if l.perReplica() {
+			template := schedulingv1alpha3.CompositePodGroupTemplate{
+				Name:              l.templateName,
+				SchedulingPolicy:  gangCompositePolicy(l.minCount),
+				PriorityClassName: priorityClassName,
+				PreemptionPolicy:  preemptionPolicy,
+				PodGroupTemplates: []schedulingv1alpha3.PodGroupTemplate{
+					gangPodGroupTemplate(l.replicaTemplateName(), l.hosts, l.topologyKey, priorityClassName, preemptionPolicy),
+				},
+			}
+			rootTemplate.CompositePodGroupTemplates = append(rootTemplate.CompositePodGroupTemplates, template)
+			resources.composites = append(resources.composites, &schedulingv1alpha3.CompositePodGroup{
+				ObjectMeta: meta,
+				Spec: schedulingv1alpha3.CompositePodGroupSpec{
+					ParentCompositePodGroupName: new(rootName),
+					WorkloadRef:                 ref,
+					SchedulingPolicy:            template.SchedulingPolicy,
+					PriorityClassName:           priorityClassName,
+					PreemptionPolicy:            preemptionPolicy,
+				},
+			})
+			continue
+		}
+		template := gangPodGroupTemplate(l.templateName, l.minCount, l.topologyKey, priorityClassName, preemptionPolicy)
+		rootTemplate.PodGroupTemplates = append(rootTemplate.PodGroupTemplates, template)
+		resources.podGroups = append(resources.podGroups, &schedulingv1alpha3.PodGroup{
+			ObjectMeta: meta,
 			Spec: schedulingv1alpha3.PodGroupSpec{
 				ParentCompositePodGroupName: new(rootName),
-				WorkloadRef:                 &schedulingv1alpha3.WorkloadReference{WorkloadName: rayCluster.Name, TemplateName: l.templateName},
+				WorkloadRef:                 ref,
 				SchedulingPolicy:            template.SchedulingPolicy,
 				SchedulingConstraints:       template.SchedulingConstraints,
 				PriorityClassName:           priorityClassName,
@@ -192,7 +321,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) buildTopologyResources(rayCluster *rayv
 		})
 	}
 
-	workload := &schedulingv1alpha3.Workload{
+	resources.workload = &schedulingv1alpha3.Workload{
 		ObjectMeta: metav1.ObjectMeta{Name: rayCluster.Name, Namespace: rayCluster.Namespace, Labels: labels()},
 		Spec: schedulingv1alpha3.WorkloadSpec{
 			ControllerRef: &schedulingv1alpha3.TypedLocalObjectReference{
@@ -200,56 +329,132 @@ func (k *KubernetesWASV1Alpha3Scheduler) buildTopologyResources(rayCluster *rayv
 				Kind:     "RayCluster",
 				Name:     rayCluster.Name,
 			},
-			CompositePodGroupTemplates: []schedulingv1alpha3.CompositePodGroupTemplate{{
-				Name:              clusterPodGroupTemplateName,
-				SchedulingPolicy:  rootPolicy,
-				PriorityClassName: priorityClassName,
-				PreemptionPolicy:  preemptionPolicy,
-				PodGroupTemplates: templates,
-			}},
+			CompositePodGroupTemplates: []schedulingv1alpha3.CompositePodGroupTemplate{rootTemplate},
 		},
 	}
-	root := &schedulingv1alpha3.CompositePodGroup{
+	resources.root = &schedulingv1alpha3.CompositePodGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: rootName, Namespace: rayCluster.Namespace, Labels: labels()},
 		Spec: schedulingv1alpha3.CompositePodGroupSpec{
 			WorkloadRef:       &schedulingv1alpha3.WorkloadReference{WorkloadName: rayCluster.Name, TemplateName: clusterPodGroupTemplateName},
-			SchedulingPolicy:  rootPolicy,
+			SchedulingPolicy:  rootTemplate.SchedulingPolicy,
 			PriorityClassName: priorityClassName,
 			PreemptionPolicy:  preemptionPolicy,
 		},
 	}
 
-	objects := []client.Object{workload, root}
-	for _, pg := range podGroups {
+	objects := []client.Object{resources.workload, resources.root}
+	for _, composite := range resources.composites {
+		objects = append(objects, composite)
+	}
+	for _, pg := range resources.podGroups {
 		objects = append(objects, pg)
 	}
 	for _, object := range objects {
 		if err := ctrl.SetControllerReference(rayCluster, object, k.cli.Scheme()); err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 	}
-	return workload, root, podGroups, nil
+	return resources, nil
 }
 
-// syncTopologyResources creates the hierarchy parent first (Workload, root, leaves) and afterwards
-// only patches the root's minGroupCount and leaf minCount values in place.
+// buildReplicaPodGroup builds the PodGroup of one replica of a group with replica scope.
+func (k *KubernetesWASV1Alpha3Scheduler) buildReplicaPodGroup(rayCluster *rayv1.RayCluster, l leaf, replicaName string) (*schedulingv1alpha3.PodGroup, error) {
+	priorityClassName, preemptionPolicy := gangPriority(rayCluster)
+	template := gangPodGroupTemplate(l.replicaTemplateName(), l.hosts, l.topologyKey, priorityClassName, preemptionPolicy)
+	podGroup := &schedulingv1alpha3.PodGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      l.replicaPodGroupName(rayCluster.Name, replicaName),
+			Namespace: rayCluster.Namespace,
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:      rayCluster.Name,
+				utils.RayNodeGroupLabelKey:    l.groupName,
+				utils.RayWorkerReplicaNameKey: replicaName,
+			},
+		},
+		Spec: schedulingv1alpha3.PodGroupSpec{
+			ParentCompositePodGroupName: new(l.podGroupName(rayCluster.Name)),
+			WorkloadRef:                 &schedulingv1alpha3.WorkloadReference{WorkloadName: rayCluster.Name, TemplateName: template.Name},
+			SchedulingPolicy:            template.SchedulingPolicy,
+			SchedulingConstraints:       template.SchedulingConstraints,
+			PriorityClassName:           priorityClassName,
+			PreemptionPolicy:            preemptionPolicy,
+		},
+	}
+	if err := ctrl.SetControllerReference(rayCluster, podGroup, k.cli.Scheme()); err != nil {
+		return nil, err
+	}
+	return podGroup, nil
+}
+
+// syncTopologyResources creates the hierarchy parent first (Workload, root, then each child) and
+// afterwards only patches gang sizes in place. It then matches the replica PodGroups to the pods.
 func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyResources(ctx context.Context, rayCluster *rayv1.RayCluster, leaves []leaf) error {
 	if !k.compositeServed {
 		return fmt.Errorf("RayCluster %s/%s requests topology scheduling but the API server does not serve compositepodgroups.scheduling.k8s.io/v1alpha3; enable the CompositePodGroup and TopologyAwareWorkloadScheduling feature gates on kube-apiserver and kube-scheduler (Kubernetes 1.38+)", rayCluster.Namespace, rayCluster.Name)
 	}
-	workload, root, podGroups, err := k.buildTopologyResources(rayCluster, leaves)
+	resources, err := k.buildTopologyResources(rayCluster, leaves)
 	if err != nil {
 		return fmt.Errorf("failed to build topology scheduling resources for RayCluster %s/%s: %w", rayCluster.Namespace, rayCluster.Name, err)
 	}
-	if err := k.syncTopologyWorkload(ctx, rayCluster, workload); err != nil {
+	if err := k.syncTopologyWorkload(ctx, rayCluster, resources.workload); err != nil {
 		return err
 	}
-	if err := k.syncRoot(ctx, rayCluster, root); err != nil {
-		return err
+	for _, composite := range append([]*schedulingv1alpha3.CompositePodGroup{resources.root}, resources.composites...) {
+		if err := k.syncCompositePodGroup(ctx, rayCluster, composite); err != nil {
+			return err
+		}
 	}
-	for _, pg := range podGroups {
+	for _, pg := range resources.podGroups {
 		if err := k.syncLeafPodGroup(ctx, rayCluster, pg); err != nil {
 			return err
+		}
+	}
+	for _, l := range leaves {
+		if l.perReplica() {
+			if err := k.syncReplicaPodGroups(ctx, rayCluster, l); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// syncReplicaPodGroups creates a PodGroup for each replica that has pods and deletes the PodGroups
+// of replicas whose pods are gone. A PodGroup that pods still reference is kept until they are
+// deleted by its protection finalizer, so a stale pod list cannot remove one in use.
+func (k *KubernetesWASV1Alpha3Scheduler) syncReplicaPodGroups(ctx context.Context, rayCluster *rayv1.RayCluster, l leaf) error {
+	groupSelector := client.MatchingLabels{utils.RayClusterLabelKey: rayCluster.Name, utils.RayNodeGroupLabelKey: l.groupName}
+	pods := &corev1.PodList{}
+	if err := k.cli.List(ctx, pods, client.InNamespace(rayCluster.Namespace), groupSelector); err != nil {
+		return fmt.Errorf("failed to list pods of worker group %q: %w", l.groupName, err)
+	}
+	replicas := map[string]bool{}
+	for _, pod := range pods.Items {
+		if name := pod.Labels[utils.RayWorkerReplicaNameKey]; name != "" {
+			replicas[name] = true
+		}
+	}
+	for _, replicaName := range slices.Sorted(maps.Keys(replicas)) {
+		podGroup, err := k.buildReplicaPodGroup(rayCluster, l, replicaName)
+		if err != nil {
+			return fmt.Errorf("failed to build replica PodGroup for RayCluster %s/%s: %w", rayCluster.Namespace, rayCluster.Name, err)
+		}
+		if err := k.syncLeafPodGroup(ctx, rayCluster, podGroup); err != nil {
+			return err
+		}
+	}
+
+	podGroups := &schedulingv1alpha3.PodGroupList{}
+	if err := k.cli.List(ctx, podGroups, client.InNamespace(rayCluster.Namespace), groupSelector, client.HasLabels{utils.RayWorkerReplicaNameKey}); err != nil {
+		return fmt.Errorf("failed to list replica PodGroups of worker group %q: %w", l.groupName, err)
+	}
+	for i := range podGroups.Items {
+		pg := &podGroups.Items[i]
+		if replicas[pg.Labels[utils.RayWorkerReplicaNameKey]] || pg.DeletionTimestamp != nil || !metav1.IsControlledBy(pg, rayCluster) {
+			continue
+		}
+		if err := k.deleteWithUIDPrecondition(ctx, pg); err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete PodGroup %s/%s of a removed replica: %w", pg.Namespace, pg.Name, err)
 		}
 	}
 	return nil
@@ -266,6 +471,11 @@ func workloadLayout(workload *schedulingv1alpha3.Workload) []string {
 	layout := []string{root.Name}
 	for _, t := range root.PodGroupTemplates {
 		layout = append(layout, fmt.Sprintf("%s topology=%q", t.Name, templateTopologyKey(t.SchedulingConstraints)))
+	}
+	for _, composite := range root.CompositePodGroupTemplates {
+		for _, t := range composite.PodGroupTemplates {
+			layout = append(layout, fmt.Sprintf("%s/%s topology=%q", composite.Name, t.Name, templateTopologyKey(t.SchedulingConstraints)))
+		}
 	}
 	return layout
 }
@@ -285,8 +495,8 @@ func templateTopologyKey(constraints *schedulingv1alpha3.PodGroupSchedulingConst
 }
 
 func errLayoutMismatch(kind string, key client.ObjectKey, want, got []string) error {
-	return fmt.Errorf("%s %s does not match the requested topology layout (want %v, found %v). Either the worker groups or their %s annotations changed after creation, which is not supported (recreate the RayCluster), or the API server dropped the topology constraint (enable TopologyAwareWorkloadScheduling and CompositePodGroup on kube-apiserver)",
-		kind, key, want, got, utils.RayTopologyKeyAnnotation)
+	return fmt.Errorf("%s %s does not match the requested topology layout (want %v, found %v). Either the worker groups or their %s or %s annotations changed after creation, which is not supported (recreate the RayCluster), or the API server dropped the topology constraint (enable TopologyAwareWorkloadScheduling and CompositePodGroup on kube-apiserver)",
+		kind, key, want, got, utils.RayTopologyKeyAnnotation, utils.RayTopologyScopeAnnotation)
 }
 
 func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Context, rayCluster *rayv1.RayCluster, desired *schedulingv1alpha3.Workload) error {
@@ -317,7 +527,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Contex
 		return errLayoutMismatch("Workload", key, want, got)
 	}
 
-	// Patch the root's minGroupCount and leaf minCount values in place; they are the only mutable fields.
+	// Patch minGroupCount and minCount values in place; they are the only mutable fields.
 	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	changed := false
 	existingRoot, desiredRoot := &existing.Spec.CompositePodGroupTemplates[0], desired.Spec.CompositePodGroupTemplates[0]
@@ -325,14 +535,24 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Contex
 		gang.MinGroupCount = minGroupCount(desiredRoot.SchedulingPolicy)
 		changed = true
 	}
-	desiredTemplates := desiredRoot.PodGroupTemplates
-	for i, t := range existingRoot.PodGroupTemplates {
-		gang := t.SchedulingPolicy.Gang
-		want := desiredTemplates[i].SchedulingPolicy.Gang.MinCount
-		if gang != nil && gang.MinCount != want {
-			gang.MinCount = want
+	patchMinCounts := func(existingTemplates, desiredTemplates []schedulingv1alpha3.PodGroupTemplate) {
+		for i, t := range existingTemplates {
+			gang := t.SchedulingPolicy.Gang
+			want := desiredTemplates[i].SchedulingPolicy.Gang.MinCount
+			if gang != nil && gang.MinCount != want {
+				gang.MinCount = want
+				changed = true
+			}
+		}
+	}
+	patchMinCounts(existingRoot.PodGroupTemplates, desiredRoot.PodGroupTemplates)
+	for i := range existingRoot.CompositePodGroupTemplates {
+		existingComposite, desiredComposite := &existingRoot.CompositePodGroupTemplates[i], desiredRoot.CompositePodGroupTemplates[i]
+		if gang := existingComposite.SchedulingPolicy.Gang; gang != nil && gang.MinGroupCount != minGroupCount(desiredComposite.SchedulingPolicy) {
+			gang.MinGroupCount = minGroupCount(desiredComposite.SchedulingPolicy)
 			changed = true
 		}
+		patchMinCounts(existingComposite.PodGroupTemplates, desiredComposite.PodGroupTemplates)
 	}
 	if !changed {
 		return nil
@@ -343,7 +563,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Contex
 	return nil
 }
 
-func (k *KubernetesWASV1Alpha3Scheduler) syncRoot(ctx context.Context, rayCluster *rayv1.RayCluster, desired *schedulingv1alpha3.CompositePodGroup) error {
+func (k *KubernetesWASV1Alpha3Scheduler) syncCompositePodGroup(ctx context.Context, rayCluster *rayv1.RayCluster, desired *schedulingv1alpha3.CompositePodGroup) error {
 	key := client.ObjectKeyFromObject(desired)
 	existing := &schedulingv1alpha3.CompositePodGroup{}
 	found, err := k.getSchedulingResource(ctx, "CompositePodGroup", key, existing)
@@ -413,7 +633,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncLeafMinCount(ctx context.Context, e
 	return nil
 }
 
-// deleteTopologyResources removes the leaf PodGroups, then the root CompositePodGroup. It reports
+// deleteTopologyResources removes the PodGroups, then the CompositePodGroups. It reports
 // whether anything is still being torn down so the caller can requeue before deleting the Workload.
 func (k *KubernetesWASV1Alpha3Scheduler) deleteTopologyResources(ctx context.Context, rayCluster *rayv1.RayCluster) (didDelete, pending bool, err error) {
 	selector := client.MatchingLabels{utils.RayClusterLabelKey: rayCluster.Name}

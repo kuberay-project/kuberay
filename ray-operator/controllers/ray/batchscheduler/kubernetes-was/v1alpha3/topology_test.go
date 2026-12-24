@@ -19,6 +19,7 @@ import (
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
 
 const (
@@ -46,24 +47,31 @@ func newTopologyRayCluster() *rayv1.RayCluster {
 	return rayCluster
 }
 
-// setTopologyKey sets the topology key annotation on a worker group's Pod template.
+// setTopologyKey sets the topology key annotation with worker-group scope on a worker group's Pod template.
 func setTopologyKey(rayCluster *rayv1.RayCluster, groupName, key string) {
+	setTopologyAnnotation(rayCluster, groupName, utils.RayTopologyKeyAnnotation, key)
+	setTopologyAnnotation(rayCluster, groupName, utils.RayTopologyScopeAnnotation, utils.TopologyScopeWorkerGroup)
+}
+
+func setTopologyAnnotation(rayCluster *rayv1.RayCluster, groupName, annotation, value string) {
 	for i := range rayCluster.Spec.WorkerGroupSpecs {
 		template := &rayCluster.Spec.WorkerGroupSpecs[i].Template
 		if rayCluster.Spec.WorkerGroupSpecs[i].GroupName == groupName {
 			if template.Annotations == nil {
 				template.Annotations = map[string]string{}
 			}
-			template.Annotations[utils.RayTopologyKeyAnnotation] = key
+			template.Annotations[annotation] = value
 		}
 	}
 }
 
-// removeTopologyKeys removes the topology key annotation from every Pod template.
+// removeTopologyKeys removes the topology annotations from every Pod template.
 func removeTopologyKeys(rayCluster *rayv1.RayCluster) {
-	delete(rayCluster.Spec.HeadGroupSpec.Template.Annotations, utils.RayTopologyKeyAnnotation)
-	for i := range rayCluster.Spec.WorkerGroupSpecs {
-		delete(rayCluster.Spec.WorkerGroupSpecs[i].Template.Annotations, utils.RayTopologyKeyAnnotation)
+	for _, annotation := range []string{utils.RayTopologyKeyAnnotation, utils.RayTopologyScopeAnnotation} {
+		delete(rayCluster.Spec.HeadGroupSpec.Template.Annotations, annotation)
+		for i := range rayCluster.Spec.WorkerGroupSpecs {
+			delete(rayCluster.Spec.WorkerGroupSpecs[i].Template.Annotations, annotation)
+		}
 	}
 }
 
@@ -136,7 +144,7 @@ func TestTopologyInactiveGroupsKeepLeavesButAreNotCounted(t *testing.T) {
 			assert.False(t, leaves[1].active)
 			assert.Positive(t, leaves[1].minCount)
 			assert.Equal(t, int32(3), rootMinGroupCount(leaves))
-			assert.Equal(t, "test-cluster.wg-training", leafPodGroupName(rayCluster, leaves, "training"))
+			assert.Equal(t, "test-cluster.wg-training", leafPodGroupName(rayCluster, leaves, "training", nil))
 		})
 	}
 }
@@ -405,6 +413,10 @@ func TestTopologyStructuralChangesAreRejected(t *testing.T) {
 		}},
 		{name: "topology removed from a group", mutate: func(rc *rayv1.RayCluster) {
 			delete(rc.Spec.WorkerGroupSpecs[1].Template.Annotations, utils.RayTopologyKeyAnnotation)
+			delete(rc.Spec.WorkerGroupSpecs[1].Template.Annotations, utils.RayTopologyScopeAnnotation)
+		}},
+		{name: "topology scope changed", mutate: func(rc *rayv1.RayCluster) {
+			setTopologyAnnotation(rc, "data", utils.RayTopologyScopeAnnotation, utils.TopologyScopeReplica)
 		}},
 		{name: "worker group added", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs = append(rc.Spec.WorkerGroupSpecs, newWorkerGroupWithReplicas("extra", 1))
@@ -591,4 +603,182 @@ func TestTopologySuspendPreservesSchedulingResources(t *testing.T) {
 	gotRoot := &schedulingv1alpha3.CompositePodGroup{}
 	require.NoError(t, cli.Get(context.Background(), key, gotRoot))
 	assert.Equal(t, root, gotRoot)
+}
+
+// newReplicaScopeRayCluster is newTopologyRayCluster with "data" (2 replicas x 2 hosts) using replica scope.
+func newReplicaScopeRayCluster() *rayv1.RayCluster {
+	rayCluster := newTopologyRayCluster()
+	setTopologyAnnotation(rayCluster, "data", utils.RayTopologyScopeAnnotation, utils.TopologyScopeReplica)
+	return rayCluster
+}
+
+// newReplicaPod is a pod of a "data" replica.
+func newReplicaPod(name, replicaName string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      name,
+		Namespace: "default",
+		Labels: map[string]string{
+			utils.RayClusterLabelKey:      "test-cluster",
+			utils.RayNodeGroupLabelKey:    "data",
+			utils.RayWorkerReplicaNameKey: replicaName,
+		},
+	}}
+}
+
+func TestTopologyScopeValidation(t *testing.T) {
+	tests := []struct {
+		mutate  func(*rayv1.RayCluster)
+		name    string
+		wantErr string
+	}{
+		{name: "scope without key", mutate: func(rc *rayv1.RayCluster) {
+			setTopologyAnnotation(rc, "plain", utils.RayTopologyScopeAnnotation, utils.TopologyScopeWorkerGroup)
+		}, wantErr: "without ray.io/topology-key"},
+		{name: "invalid scope", mutate: func(rc *rayv1.RayCluster) {
+			setTopologyAnnotation(rc, "data", utils.RayTopologyScopeAnnotation, "rack")
+		}, wantErr: `invalid ray.io/topology-scope "rack"`},
+		{name: "default replica scope with one host", mutate: func(rc *rayv1.RayCluster) {
+			delete(rc.Spec.WorkerGroupSpecs[0].Template.Annotations, utils.RayTopologyScopeAnnotation)
+		}, wantErr: `set ray.io/topology-scope to "worker-group"`},
+		{name: "replica template name used by another group", mutate: func(rc *rayv1.RayCluster) {
+			setTopologyAnnotation(rc, "data", utils.RayTopologyScopeAnnotation, utils.TopologyScopeReplica)
+			rc.Spec.WorkerGroupSpecs[2].GroupName = "data-replica"
+		}, wantErr: `"wg-data-replica" is used twice`},
+		{name: "scope on the head", mutate: func(rc *rayv1.RayCluster) {
+			rc.Spec.HeadGroupSpec.Template.Annotations = map[string]string{utils.RayTopologyScopeAnnotation: utils.TopologyScopeReplica}
+		}, wantErr: "not the head"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rayCluster := newTopologyRayCluster()
+			tt.mutate(rayCluster)
+			_, _, err := topologyLeaves(rayCluster)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestTopologyReplicaScopeRequiresMultiHostIndexing(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, false)
+	_, _, err := topologyLeaves(newReplicaScopeRayCluster())
+	require.ErrorContains(t, err, string(features.RayMultiHostIndexing))
+}
+
+func TestTopologyReplicaScopeBuildsAGroupCompositePodGroup(t *testing.T) {
+	scheduler, cli := newTopologyScheduler(t)
+	rayCluster := newReplicaScopeRayCluster()
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+
+	root := getWorkload(t, cli).Spec.CompositePodGroupTemplates[0]
+	require.Len(t, root.CompositePodGroupTemplates, 1)
+	group := root.CompositePodGroupTemplates[0]
+	assert.Equal(t, "wg-data", group.Name)
+	assert.Equal(t, int32(2), group.SchedulingPolicy.Gang.MinGroupCount)
+	require.Len(t, group.PodGroupTemplates, 1)
+	assert.Equal(t, "wg-data-replica", group.PodGroupTemplates[0].Name)
+	assert.Equal(t, int32(2), group.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount)
+	assert.Equal(t, zoneKey, templateTopologyKey(group.PodGroupTemplates[0].SchedulingConstraints))
+
+	composite := &schedulingv1alpha3.CompositePodGroup{}
+	require.NoError(t, cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-cluster.wg-data"}, composite))
+	assert.Equal(t, "test-cluster-cluster", ptr.Deref(composite.Spec.ParentCompositePodGroupName, ""))
+	assert.Equal(t, int32(2), composite.Spec.SchedulingPolicy.Gang.MinGroupCount)
+	assert.Equal(t, int32(4), getRoot(t, cli).Spec.SchedulingPolicy.Gang.MinGroupCount, "head + training + data + plain")
+	for _, pg := range listPodGroups(t, cli) {
+		assert.NotEqual(t, "test-cluster.wg-data", pg.Name, "a group with replica scope has no group PodGroup")
+	}
+}
+
+func TestTopologyReplicaPodGroupsFollowThePods(t *testing.T) {
+	podA1 := newReplicaPod("a1", "data-aaaaa")
+	podA2 := newReplicaPod("a2", "data-aaaaa")
+	podB1 := newReplicaPod("b1", "data-bbbbb")
+	scheduler, cli := newTopologyScheduler(t, podA1, podA2, podB1)
+	rayCluster := newReplicaScopeRayCluster()
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+
+	for _, name := range []string{"test-cluster.wg-data.aaaaa", "test-cluster.wg-data.bbbbb"} {
+		pg := getPodGroup(t, cli, name)
+		assert.Equal(t, "test-cluster.wg-data", ptr.Deref(pg.Spec.ParentCompositePodGroupName, ""), name)
+		assert.Equal(t, "wg-data-replica", pg.Spec.WorkloadRef.TemplateName, name)
+		assert.Equal(t, int32(2), pg.Spec.SchedulingPolicy.Gang.MinCount, name)
+		assert.Equal(t, zoneKey, templateTopologyKey(pg.Spec.SchedulingConstraints), name)
+	}
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{utils.RayWorkerReplicaNameKey: "data-aaaaa"}}}
+	scheduler.AddMetadataToChildResource(context.Background(), rayCluster, pod, "data")
+	require.NotNil(t, pod.Spec.SchedulingGroup)
+	assert.Equal(t, "test-cluster.wg-data.aaaaa", *pod.Spec.SchedulingGroup.PodGroupName)
+
+	require.NoError(t, cli.Delete(context.Background(), podB1))
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+
+	getPodGroup(t, cli, "test-cluster.wg-data.aaaaa")
+	err := cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-cluster.wg-data.bbbbb"}, &schedulingv1alpha3.PodGroup{})
+	assert.True(t, apierrors.IsNotFound(err), "PodGroup of a removed replica must be deleted, got %v", err)
+}
+
+func TestTopologyReplicaScopeUpdatesGroupMinGroupCount(t *testing.T) {
+	scheduler, cli := newTopologyScheduler(t)
+	rayCluster := newReplicaScopeRayCluster()
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+
+	rayCluster.Spec.WorkerGroupSpecs[1].Replicas = ptr.To[int32](3)
+	rayCluster.Spec.WorkerGroupSpecs[1].MaxReplicas = ptr.To[int32](3)
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+
+	composite := &schedulingv1alpha3.CompositePodGroup{}
+	require.NoError(t, cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-cluster.wg-data"}, composite))
+	assert.Equal(t, int32(3), composite.Spec.SchedulingPolicy.Gang.MinGroupCount)
+	assert.Equal(t, int32(3), getWorkload(t, cli).Spec.CompositePodGroupTemplates[0].CompositePodGroupTemplates[0].SchedulingPolicy.Gang.MinGroupCount)
+}
+
+func TestTopologyInactiveReplicaScopeGroupKeepsItsCompositeButIsNotCounted(t *testing.T) {
+	tests := map[string]struct {
+		mutate        func(*rayv1.RayCluster)
+		minGroupCount int32
+	}{
+		// A suspended group keeps its size for when it is resumed.
+		"suspended": {mutate: func(rc *rayv1.RayCluster) { rc.Spec.WorkerGroupSpecs[1].Suspend = new(true) }, minGroupCount: 2},
+		"autoscaling with minReplicas 0": {mutate: func(rc *rayv1.RayCluster) {
+			withAutoscaling(rc)
+			rc.Spec.WorkerGroupSpecs[1].MinReplicas = new(int32(0))
+		}, minGroupCount: 1},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			scheduler, cli := newTopologyScheduler(t)
+			rayCluster := newReplicaScopeRayCluster()
+			tt.mutate(rayCluster)
+			require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+
+			composite := &schedulingv1alpha3.CompositePodGroup{}
+			require.NoError(t, cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-cluster.wg-data"}, composite))
+			assert.Equal(t, tt.minGroupCount, composite.Spec.SchedulingPolicy.Gang.MinGroupCount)
+			assert.Equal(t, int32(3), getRoot(t, cli).Spec.SchedulingPolicy.Gang.MinGroupCount, "head + training + plain")
+		})
+	}
+}
+
+func TestTopologyCleanupDeletesReplicaScopeResources(t *testing.T) {
+	scheduler, cli := newTopologyScheduler(t, newReplicaPod("a1", "data-aaaaa"), newReplicaPod("a2", "data-aaaaa"))
+	rayCluster := newReplicaScopeRayCluster()
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+	getPodGroup(t, cli, "test-cluster.wg-data.aaaaa")
+	composites := &schedulingv1alpha3.CompositePodGroupList{}
+	require.NoError(t, cli.List(context.Background(), composites))
+	require.Len(t, composites.Items, 2)
+
+	delete(rayCluster.Labels, utils.RayGangSchedulingEnabled)
+	removeTopologyKeys(rayCluster)
+	require.ErrorContains(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster), "waiting for")
+	assert.Empty(t, listPodGroups(t, cli), "replica PodGroups are deleted with the other PodGroups")
+
+	require.ErrorContains(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster), "waiting for")
+	require.NoError(t, cli.List(context.Background(), composites))
+	assert.Empty(t, composites.Items, "the group CompositePodGroup is deleted with the root")
+
+	require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
+	err := cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-cluster"}, &schedulingv1alpha3.Workload{})
+	assert.True(t, apierrors.IsNotFound(err))
 }

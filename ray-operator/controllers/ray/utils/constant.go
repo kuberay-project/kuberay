@@ -59,6 +59,12 @@ const (
 	// The group is co-located in one value of that key through Kubernetes topology-aware workload
 	// scheduling. Requires the KubernetesWAS feature gate and RayGangSchedulingEnabled.
 	RayTopologyKeyAnnotation = "ray.io/topology-key"
+	// RayTopologyScopeAnnotation (alpha) is set with RayTopologyKeyAnnotation on a worker group's Pod
+	// template. TopologyScopeReplica, the default, co-locates each multi-host replica on its own;
+	// TopologyScopeWorkerGroup co-locates the whole group.
+	RayTopologyScopeAnnotation = "ray.io/topology-scope"
+	TopologyScopeReplica       = "replica"
+	TopologyScopeWorkerGroup   = "worker-group"
 
 	// Ray GCS FT related annotations
 	RayFTEnabledAnnotationKey         = "ray.io/ft-enabled"

@@ -84,7 +84,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) AddMetadataToChildResource(ctx context.
 			ctrl.LoggerFrom(ctx).Error(err, "Invalid topology request while assigning pod group", "RayCluster", client.ObjectKeyFromObject(rayCluster))
 			return
 		}
-		if name := leafPodGroupName(rayCluster, leaves, groupName); name != "" {
+		if name := leafPodGroupName(rayCluster, leaves, groupName, child.GetLabels()); name != "" {
 			setSchedulingGroup(child, name)
 		}
 		return
