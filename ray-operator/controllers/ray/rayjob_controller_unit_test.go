@@ -1500,7 +1500,6 @@ func TestRayJobValidationErrorPreservesStartedStatus(t *testing.T) {
 		rayv1.JobDeploymentStatusSuspending,
 		rayv1.JobDeploymentStatusSuspended,
 		rayv1.JobDeploymentStatusRetrying,
-		rayv1.JobDeploymentStatusValidationFailed,
 	}
 	for _, status := range statuses {
 		t.Run(string(status), func(t *testing.T) {
@@ -1593,6 +1592,90 @@ func TestRayJobValidationFailureOnNewJobStillSetsValidationFailed(t *testing.T) 
 	assert.Equal(t, rayv1.JobDeploymentStatusValidationFailed, updated.Status.JobDeploymentStatus)
 	assert.Equal(t, rayv1.ValidationFailed, updated.Status.Reason)
 	assert.Contains(t, updated.Status.Message, "activeDeadlineSeconds must be a positive integer")
+}
+
+func TestRayJobValidationFailureUpdatesAnExistingValidationFailedStatus(t *testing.T) {
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rayjob", Namespace: "default"},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint:            "echo hello",
+			SubmissionMode:        rayv1.InteractiveMode,
+			ClusterSelector:       map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+			ActiveDeadlineSeconds: ptr.To[int32](-1),
+		},
+		Status: rayv1.RayJobStatus{
+			JobDeploymentStatus: rayv1.JobDeploymentStatusValidationFailed,
+			Reason:              rayv1.ValidationFailed,
+			Message:             "previous validation error",
+		},
+	}
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(rayJob).
+		WithStatusSubresource(rayJob).
+		Build()
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+
+	_, err := reconciler.Reconcile(ctx, reconcile.Request{
+		NamespacedName: types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace},
+	})
+	require.NoError(t, err)
+
+	updated := &rayv1.RayJob{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace}, updated))
+	assert.Equal(t, rayv1.JobDeploymentStatusValidationFailed, updated.Status.JobDeploymentStatus)
+	assert.Equal(t, rayv1.ValidationFailed, updated.Status.Reason)
+	assert.Contains(t, updated.Status.Message, "activeDeadlineSeconds must be a positive integer")
+	assert.NotEqual(t, "previous validation error", updated.Status.Message)
+}
+
+func TestRayJobValidationFailedRecoversWhenSpecIsCorrected(t *testing.T) {
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rayjob", Namespace: "default"},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint:      "echo hello",
+			SubmissionMode:  rayv1.InteractiveMode,
+			ClusterSelector: map[string]string{utils.RayJobClusterSelectorKey: "test-raycluster"},
+		},
+		Status: rayv1.RayJobStatus{
+			JobDeploymentStatus: rayv1.JobDeploymentStatusValidationFailed,
+			Reason:              rayv1.ValidationFailed,
+			Message:             "previous validation error",
+		},
+	}
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(rayJob).
+		WithStatusSubresource(rayJob).
+		Build()
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+
+	_, err := reconciler.Reconcile(ctx, reconcile.Request{
+		NamespacedName: types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace},
+	})
+	require.NoError(t, err)
+
+	updated := &rayv1.RayJob{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace}, updated))
+	assert.Equal(t, rayv1.JobDeploymentStatusNew, updated.Status.JobDeploymentStatus)
+	assert.Empty(t, updated.Status.Reason)
+	assert.Empty(t, updated.Status.Message)
 }
 
 func TestRayJobRecoversAfterRefusedEditOnRunningJob(t *testing.T) {
