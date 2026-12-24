@@ -38,6 +38,25 @@ func TestBuildRoleBindingSubjectAndRoleRefName(t *testing.T) {
 			want: []string{"my-service-account", "raycluster-sample"},
 		},
 		{
+			name: "Ray cluster with numeric head group service account",
+			input: &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "raycluster-sample",
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								ServiceAccountName: "123-example",
+							},
+						},
+					},
+				},
+			},
+			want: []string{"123-example", "raycluster-sample"},
+		},
+		{
 			name: "Ray cluster without head group service account",
 			input: &rayv1.RayCluster{
 				ObjectMeta: metav1.ObjectMeta{

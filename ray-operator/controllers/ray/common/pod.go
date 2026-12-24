@@ -272,8 +272,13 @@ func DefaultHeadPodTemplate(ctx context.Context, instance rayv1.RayCluster, head
 		// the monitor process by default and inject a KubeRay autoscaler side container into the head pod.
 		headSpec.RayStartParams["no-monitor"] = "true"
 		// set custom service account with proper roles bound.
-		// utils.CheckName clips the name to match the behavior of reconcileAutoscalerServiceAccount
-		podTemplate.Spec.ServiceAccountName = utils.CheckName(utils.GetHeadGroupServiceAccountName(&instance))
+		// User-provided ServiceAccount names are valid Kubernetes names and must be used verbatim.
+		// Generated names are clipped to match the behavior of reconcileAutoscalerServiceAccount.
+		serviceAccountName := utils.GetHeadGroupServiceAccountName(&instance)
+		if instance.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName == "" {
+			serviceAccountName = utils.CheckName(serviceAccountName)
+		}
+		podTemplate.Spec.ServiceAccountName = serviceAccountName
 		// Use the same image as Ray head container by default.
 		autoscalerImage := podTemplate.Spec.Containers[utils.RayContainerIndex].Image
 		// inject autoscaler container into head pod
