@@ -141,22 +141,25 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	// Please do NOT modify `originalRayJobInstance` in the following code.
 	originalRayJobInstance := rayJobInstance.DeepCopy()
 
-	// Perform all validations and directly fail the RayJob if any of the validation fails
+	// Perform all validations and directly fail the RayJob if any of the validation fails.
+	// For a RayJob that has already started, a refused edit must not overwrite the state
+	// machine's current position: otherwise a later revert of the edit cannot resume the job.
 	errType, err := validateRayJob(ctx, rayJobInstance)
-	// Immediately update the status after validation
 	if err != nil {
 		r.Recorder.Eventf(rayJobInstance, nil, corev1.EventTypeWarning, string(errType), string(utils.ValidateAction),
 			"%s/%s: %v", rayJobInstance.Namespace, rayJobInstance.Name, err)
 
-		rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusValidationFailed
-		rayJobInstance.Status.Reason = rayv1.ValidationFailed
-		rayJobInstance.Status.Message = err.Error()
+		if rayJobInstance.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusNew {
+			rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusValidationFailed
+			rayJobInstance.Status.Reason = rayv1.ValidationFailed
+			rayJobInstance.Status.Message = err.Error()
 
-		// This is one of the only 2 places where we update the RayJob status. This will directly
-		// update the JobDeploymentStatus to ValidationFailed if there's validation error.
-		if err = r.updateRayJobStatus(ctx, originalRayJobInstance, rayJobInstance); err != nil {
-			logger.Info("Failed to update RayJob status", "error", err)
-			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+			// This is one of the only 2 places where we update the RayJob status. This will directly
+			// update the JobDeploymentStatus to ValidationFailed if there's validation error.
+			if err = r.updateRayJobStatus(ctx, originalRayJobInstance, rayJobInstance); err != nil {
+				logger.Info("Failed to update RayJob status", "error", err)
+				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+			}
 		}
 		return ctrl.Result{}, nil
 	}
