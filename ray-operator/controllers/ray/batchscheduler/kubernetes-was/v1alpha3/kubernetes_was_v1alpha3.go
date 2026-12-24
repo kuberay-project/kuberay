@@ -77,7 +77,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) AddMetadataToChildResource(ctx context.
 		return
 	}
 	batchschedulerutils.AddSchedulerNameToObject(child, corev1.DefaultSchedulerName)
-	if leaves, requested, err := topologyLeaves(rayCluster); requested {
+	if leaves, requested, err := topologyLeaves(rayCluster, anyExistingLeaf); requested {
 		// With topology, every pod joins the PodGroup of its own group. A request that fails
 		// validation is rejected in DoBatchSchedulingOnSubmission before any pod is created.
 		if err != nil {
@@ -143,7 +143,15 @@ func (p *Provider) ConfigureReconciler(b *builder.Builder) *builder.Builder {
 // syncSchedulingResources creates the Workload and PodGroup on the first reconcile and
 // patches gang.minCount in place on later reconciles (v1alpha3 minCount is mutable).
 func (k *KubernetesWASV1Alpha3Scheduler) syncSchedulingResources(ctx context.Context, rayCluster *rayv1.RayCluster) error {
-	if leaves, requested, err := topologyLeaves(rayCluster); requested {
+	if request, requested, err := topologyRequest(rayCluster); requested {
+		if err != nil {
+			return fmt.Errorf("invalid topology request on RayCluster %s/%s: %w", rayCluster.Namespace, rayCluster.Name, err)
+		}
+		exists, err := k.existingLeaves(ctx, rayCluster)
+		if err != nil {
+			return err
+		}
+		leaves, err := buildLeaves(rayCluster, request, exists)
 		if err != nil {
 			return fmt.Errorf("invalid topology request on RayCluster %s/%s: %w", rayCluster.Namespace, rayCluster.Name, err)
 		}

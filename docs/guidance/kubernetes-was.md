@@ -132,12 +132,16 @@ behavior is unchanged.
 
 - At most seven participating worker groups are supported, plus the head (the API allows eight child templates).
 - A worker group's gang floor is `replicas × numOfHosts`, or `minReplicas × numOfHosts` with autoscaling.
-  Suspended and zero-floor groups are excluded and cannot request topology.
+  Zero-floor groups and groups suspended at creation are excluded and cannot request topology.
 - The participating groups, their order, and topology keys are fixed at creation. Recreate the RayCluster to
-  change them, switch between flat and composite layouts, or move a group to or from a zero floor.
+  change them, switch between flat and composite layouts, move a group to or from a zero floor, or resume a
+  group that was suspended at creation.
 - Replica changes within that layout update each leaf's `minCount` in place. Additional pods remain constrained
   to their group's domain and can stay `Pending` even if another domain has spare capacity.
-- Suspend/resume retains the hierarchy, as in flat mode. Deleting the RayCluster garbage collects it.
+- Suspend/resume retains the hierarchy, as in flat mode, including for individual worker groups. Deleting the
+  RayCluster garbage collects it.
+- While a worker group is suspended, new pods in the RayCluster stay `Pending` until it is resumed. Running pods
+  are unaffected.
 - Missing APIs, invalid annotations, and detected dropped topology constraints stop reconciliation rather than
   silently falling back to ordinary scheduling. KubeRay cannot discover kube-scheduler's feature gates;
   administrators must enable both gates there.

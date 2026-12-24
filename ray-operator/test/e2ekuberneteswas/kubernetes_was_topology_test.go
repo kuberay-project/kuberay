@@ -2,6 +2,7 @@ package e2ekuberneteswas
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -356,6 +357,105 @@ func TestKubernetesWASTopology_ResizePatchesLeafInPlace(t *testing.T) {
 		inner.Expect(RayClusterState(rc)).To(Equal(rayv1.Ready))
 		inner.Expect(RayClusterDesiredWorkerReplicas(rc)).To(Equal(int32(3)))
 	}, TestTimeoutMedium).Should(Succeed())
+}
+
+// TestKubernetesWASTopology_SuspendingWorkerGroupsDeletesTheirPods verifies that suspending worker
+// groups deletes their pods without changing the hierarchy, and that resuming them recreates the
+// pods in their own PodGroups.
+func TestKubernetesWASTopology_SuspendingWorkerGroupsDeletesTheirPods(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		groups []string
+	}{
+		{name: "group with topology", groups: []string{"training"}},
+		{name: "group without topology", groups: []string{"plain"}},
+		{name: "every worker group", groups: []string{"training", "plain"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSuspendingTopologyWorkerGroups(t, tc.groups)
+		})
+	}
+}
+
+func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
+	t.Helper()
+	test := With(t)
+	g := NewWithT(t)
+	namespace := test.NewTestNamespace()
+	labelNodes(test, topologyKey)
+
+	rayClusterAC := newTopologyRayClusterAC("topo-suspend", namespace.Name, true, map[string]string{"training": topologyKey}, 2)
+	rayCluster, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Eventually(RayCluster(test, namespace.Name, rayCluster.Name), TestTimeoutMedium).
+		Should(WithTransform(RayClusterState, Equal(rayv1.Ready)))
+
+	workload, err := GetWorkload(test, namespace.Name, rayCluster.Name)
+	g.Expect(err).NotTo(HaveOccurred())
+	podGroupUIDs := map[string]types.UID{}
+	for _, leaf := range []string{"head", "wg-training", "wg-plain"} {
+		podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-"+leaf)
+		g.Expect(err).NotTo(HaveOccurred(), leaf)
+		podGroupUIDs[leaf] = podGroup.UID
+	}
+	expectHierarchyUnchanged := func(inner Gomega) {
+		w, err := GetWorkload(test, namespace.Name, rayCluster.Name)
+		inner.Expect(err).NotTo(HaveOccurred())
+		inner.Expect(w.UID).To(Equal(workload.UID), "Workload must not be recreated")
+		inner.Expect(w.Spec.CompositePodGroupTemplates[0].SchedulingPolicy.Gang.MinGroupCount).To(Equal(int32(3)))
+		templates := leafTemplates(w)
+		inner.Expect(templates).To(HaveLen(3))
+		inner.Expect(topologyKeyOf(templates["wg-training"].SchedulingConstraints)).To(Equal(topologyKey))
+		inner.Expect(templates["wg-training"].SchedulingPolicy.Gang.MinCount).To(Equal(int32(2)))
+		inner.Expect(templates["wg-plain"].SchedulingPolicy.Gang.MinCount).To(Equal(int32(1)))
+		for leaf, uid := range podGroupUIDs {
+			podGroup, err := GetPodGroup(test, namespace.Name, rayCluster.Name+"-"+leaf)
+			inner.Expect(err).NotTo(HaveOccurred(), leaf)
+			inner.Expect(podGroup.UID).To(Equal(uid), "PodGroup %s must not be recreated", leaf)
+			inner.Expect(podGroup.DeletionTimestamp).To(BeNil(), leaf)
+		}
+	}
+	setSuspend := func(suspend bool) {
+		for i := range rayClusterAC.Spec.WorkerGroupSpecs {
+			if slices.Contains(suspended, *rayClusterAC.Spec.WorkerGroupSpecs[i].GroupName) {
+				rayClusterAC.Spec.WorkerGroupSpecs[i].WithSuspend(suspend)
+			}
+		}
+		_, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+
+	LogWithTimestamp(test.T(), "Suspending worker groups %v", suspended)
+	setSuspend(true)
+	g.Eventually(func(inner Gomega) {
+		for _, group := range suspended {
+			pods, err := GetGroupPods(test, rayCluster, group)
+			inner.Expect(err).NotTo(HaveOccurred())
+			inner.Expect(pods).To(BeEmpty(), "pods of suspended group %s must be deleted", group)
+		}
+	}, TestTimeoutShort).Should(Succeed())
+	g.Consistently(expectHierarchyUnchanged, 10*time.Second, 2*time.Second).Should(Succeed())
+	headPod, err := GetHeadPod(test, rayCluster)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(headPod.Status.Phase).To(Equal(corev1.PodRunning))
+
+	LogWithTimestamp(test.T(), "Resuming worker groups %v", suspended)
+	setSuspend(false)
+	g.Eventually(func(inner Gomega) {
+		for _, group := range suspended {
+			pods, err := GetGroupPods(test, rayCluster, group)
+			inner.Expect(err).NotTo(HaveOccurred())
+			inner.Expect(pods).NotTo(BeEmpty(), group)
+			for _, pod := range pods {
+				inner.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning), pod.Name)
+				inner.Expect(pod.Spec.SchedulingGroup).NotTo(BeNil(), pod.Name)
+				inner.Expect(*pod.Spec.SchedulingGroup.PodGroupName).To(Equal(rayCluster.Name+"-wg-"+group), pod.Name)
+			}
+		}
+	}, TestTimeoutMedium).Should(Succeed())
+	g.Eventually(RayCluster(test, namespace.Name, rayCluster.Name), TestTimeoutMedium).
+		Should(WithTransform(RayClusterState, Equal(rayv1.Ready)))
+	expectHierarchyUnchanged(g)
 }
 
 // TestKubernetesWASTopology_StructuralChangeIsRejected verifies that changing the topology request

@@ -29,7 +29,8 @@ import (
 //	  <raycluster>-wg-<group>     PodGroup per worker group, minCount = gang floor, optional topology key
 //
 // The layout is fixed at creation. Only each leaf's gang minCount is updated in place; any other
-// change requires recreating the RayCluster.
+// change requires recreating the RayCluster. A suspended worker group keeps its leaf. The root's
+// minGroupCount is immutable, so new pods wait until the group is resumed.
 const (
 	// maxLeafPodGroups is the upstream limit on child templates of one composite template.
 	maxLeafPodGroups         = 8
@@ -67,34 +68,46 @@ func topologyRequest(rayCluster *rayv1.RayCluster) (request map[string]string, r
 
 // workerGroupGangFloor is the number of pods of a worker group that must be admitted together.
 // With the Ray autoscaler it is the group's minReplicas, matching the whole-cluster floor.
+// It ignores suspension, so a suspended group keeps its leaf.
 func workerGroupGangFloor(rayCluster *rayv1.RayCluster, group rayv1.WorkerGroupSpec) int32 {
-	if group.Suspend != nil && *group.Suspend {
-		return 0
-	}
 	if utils.IsAutoscalingEnabled(&rayCluster.Spec) {
 		return ptr.Deref(group.MinReplicas, 0) * group.NumOfHosts
 	}
+	group.Suspend = nil
 	return utils.GetWorkerGroupDesiredReplicas(group)
 }
 
+// existingLeaf reports whether the live Workload has a leaf template with the given name.
+type existingLeaf func(templateName string) bool
+
+// anyExistingLeaf is for pod routing only. Suspended groups have no pods to route.
+func anyExistingLeaf(string) bool { return true }
+
 // buildLeaves validates the topology request and returns the head leaf followed by one leaf per
 // worker group with a gang floor of at least one. Groups with a floor of zero are not in the gang
-// and cannot request topology.
-func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string) ([]leaf, error) {
+// and cannot request topology. A suspended group keeps its existing leaf; a group suspended at
+// creation has none and cannot request topology.
+func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists existingLeaf) ([]leaf, error) {
 	leaves := []leaf{{templateName: headTemplateName, groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1}}
 	known := map[string]bool{}
 	for _, group := range rayCluster.Spec.WorkerGroupSpecs {
 		known[group.GroupName] = true
+		templateName := workerTemplateNamePrefix + group.GroupName
 		floor := workerGroupGangFloor(rayCluster, group)
 		key := request[group.GroupName]
-		if floor == 0 {
+		suspendedWithoutLeaf := ptr.Deref(group.Suspend, false) && !exists(templateName)
+		if floor == 0 || suspendedWithoutLeaf {
 			if key != "" {
-				return nil, fmt.Errorf("worker group %q requests topology but has a gang floor of zero (suspended, zero replicas, or minReplicas 0); topology is not supported for it", group.GroupName)
+				reason := "has a gang floor of zero (zero replicas or minReplicas 0)"
+				if floor > 0 {
+					reason = "was suspended at creation"
+				}
+				return nil, fmt.Errorf("worker group %q requests topology but %s; topology is not supported for it", group.GroupName, reason)
 			}
 			continue
 		}
 		leaves = append(leaves, leaf{
-			templateName: workerTemplateNamePrefix + group.GroupName,
+			templateName: templateName,
 			groupName:    group.GroupName,
 			topologyKey:  key,
 			minCount:     floor,
@@ -120,13 +133,32 @@ func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string) ([]lea
 }
 
 // topologyLeaves returns the leaves for a RayCluster that requests topology.
-func topologyLeaves(rayCluster *rayv1.RayCluster) ([]leaf, bool, error) {
+func topologyLeaves(rayCluster *rayv1.RayCluster, exists existingLeaf) ([]leaf, bool, error) {
 	request, requested, err := topologyRequest(rayCluster)
 	if !requested || err != nil {
 		return nil, requested, err
 	}
-	leaves, err := buildLeaves(rayCluster, request)
+	leaves, err := buildLeaves(rayCluster, request, exists)
 	return leaves, true, err
+}
+
+// existingLeaves returns the leaf templates of the live Workload, if any.
+func (k *KubernetesWASV1Alpha3Scheduler) existingLeaves(ctx context.Context, rayCluster *rayv1.RayCluster) (existingLeaf, error) {
+	workload := &schedulingv1alpha3.Workload{}
+	key := client.ObjectKey{Namespace: rayCluster.Namespace, Name: rayCluster.Name}
+	found, err := k.getSchedulingResource(ctx, "Workload", key, workload)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	if found && metav1.IsControlledBy(workload, rayCluster) {
+		for _, root := range workload.Spec.CompositePodGroupTemplates {
+			for _, template := range root.PodGroupTemplates {
+				names[template.Name] = true
+			}
+		}
+	}
+	return func(templateName string) bool { return names[templateName] }, nil
 }
 
 // leafPodGroupName returns the PodGroup that pods of groupName join, or "" when the group has no leaf.
