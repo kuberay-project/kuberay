@@ -29,9 +29,10 @@ import (
 //
 // Leaf names use "." because RayCluster names cannot contain one, so names never collide.
 //
-// The layout is fixed at creation. Only each leaf's gang minCount is updated in place; any other
-// change requires recreating the RayCluster. A suspended worker group keeps its leaf. The root's
-// minGroupCount is immutable, so new pods wait until the group is resumed.
+// Every worker group has a leaf. The root counts the head and each active worker group, one that
+// is not suspended and has a gang floor of at least one, so inactive groups do not block the gang.
+// The set of leaves and their topology keys are fixed at creation. The root's minGroupCount and
+// each leaf's minCount are updated in place; any other change requires recreating the RayCluster.
 const (
 	// maxLeafPodGroups is the upstream limit on child templates of one composite template.
 	maxLeafPodGroups         = 8
@@ -46,6 +47,8 @@ type leaf struct {
 	groupName   string
 	topologyKey string
 	minCount    int32
+	// active reports whether the root counts this leaf toward its minGroupCount.
+	active bool
 }
 
 func (l leaf) podGroupName(clusterName string) string {
@@ -72,7 +75,7 @@ func topologyRequest(rayCluster *rayv1.RayCluster) (request map[string]string, r
 
 // workerGroupGangFloor is the number of pods of a worker group that must be admitted together.
 // With the Ray autoscaler it is the group's minReplicas, matching the whole-cluster floor.
-// It ignores suspension, so a suspended group keeps its leaf.
+// It ignores suspension, so a suspended group keeps its minCount for when it is resumed.
 func workerGroupGangFloor(rayCluster *rayv1.RayCluster, group rayv1.WorkerGroupSpec) int32 {
 	if utils.IsAutoscalingEnabled(&rayCluster.Spec) {
 		return ptr.Deref(group.MinReplicas, 0) * group.NumOfHosts
@@ -81,18 +84,10 @@ func workerGroupGangFloor(rayCluster *rayv1.RayCluster, group rayv1.WorkerGroupS
 	return utils.GetWorkerGroupDesiredReplicas(group)
 }
 
-// existingLeaf reports whether the live Workload has a leaf template with the given name.
-type existingLeaf func(templateName string) bool
-
-// anyExistingLeaf is for pod routing only. Suspended groups have no pods to route.
-func anyExistingLeaf(string) bool { return true }
-
 // buildLeaves validates the topology request and returns the head leaf followed by one leaf per
-// worker group with a gang floor of at least one. Groups with a floor of zero are not in the gang
-// and cannot request topology. A suspended group keeps its existing leaf; a group suspended at
-// creation has none and cannot request topology.
-func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists existingLeaf) ([]leaf, error) {
-	leaves := []leaf{{templateName: headTemplateName, groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1}}
+// worker group. A leaf's minCount must be at least one, so a group with a gang floor of zero uses one.
+func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string) ([]leaf, error) {
+	leaves := []leaf{{templateName: headTemplateName, groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1, active: true}}
 	for _, group := range rayCluster.Spec.WorkerGroupSpecs {
 		templateName := workerTemplateNamePrefix + group.GroupName
 		floor := workerGroupGangFloor(rayCluster, group)
@@ -102,22 +97,12 @@ func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists
 				return nil, fmt.Errorf("worker group %q has invalid topology key %q: %s", group.GroupName, key, strings.Join(errs, "; "))
 			}
 		}
-		suspendedWithoutLeaf := ptr.Deref(group.Suspend, false) && !exists(templateName)
-		if floor == 0 || suspendedWithoutLeaf {
-			if hasKey {
-				reason := "has a gang floor of zero (zero replicas or minReplicas 0)"
-				if floor > 0 {
-					reason = "was suspended at creation"
-				}
-				return nil, fmt.Errorf("worker group %q requests topology but %s; topology is not supported for it", group.GroupName, reason)
-			}
-			continue
-		}
 		leaves = append(leaves, leaf{
 			templateName: templateName,
 			groupName:    group.GroupName,
 			topologyKey:  key,
-			minCount:     floor,
+			minCount:     max(floor, 1),
+			active:       floor > 0 && !ptr.Deref(group.Suspend, false),
 		})
 	}
 	if len(leaves) > maxLeafPodGroups {
@@ -135,32 +120,24 @@ func buildLeaves(rayCluster *rayv1.RayCluster, request map[string]string, exists
 }
 
 // topologyLeaves returns the leaves for a RayCluster that requests topology.
-func topologyLeaves(rayCluster *rayv1.RayCluster, exists existingLeaf) ([]leaf, bool, error) {
+func topologyLeaves(rayCluster *rayv1.RayCluster) ([]leaf, bool, error) {
 	request, requested, err := topologyRequest(rayCluster)
 	if !requested || err != nil {
 		return nil, requested, err
 	}
-	leaves, err := buildLeaves(rayCluster, request, exists)
+	leaves, err := buildLeaves(rayCluster, request)
 	return leaves, true, err
 }
 
-// existingLeaves returns the leaf templates of the live Workload, if any.
-func (k *KubernetesWASV1Alpha3Scheduler) existingLeaves(ctx context.Context, rayCluster *rayv1.RayCluster) (existingLeaf, error) {
-	workload := &schedulingv1alpha3.Workload{}
-	key := client.ObjectKey{Namespace: rayCluster.Namespace, Name: rayCluster.Name}
-	found, err := k.getSchedulingResource(ctx, "Workload", key, workload)
-	if err != nil {
-		return nil, err
-	}
-	names := map[string]bool{}
-	if found && metav1.IsControlledBy(workload, rayCluster) {
-		for _, root := range workload.Spec.CompositePodGroupTemplates {
-			for _, template := range root.PodGroupTemplates {
-				names[template.Name] = true
-			}
+// rootMinGroupCount is the number of active leaves. The head is always active.
+func rootMinGroupCount(leaves []leaf) int32 {
+	var count int32
+	for _, l := range leaves {
+		if l.active {
+			count++
 		}
 	}
-	return func(templateName string) bool { return names[templateName] }, nil
+	return count
 }
 
 // leafPodGroupName returns the PodGroup that pods of groupName join, or "" when the group has no leaf.
@@ -194,7 +171,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) buildTopologyResources(rayCluster *rayv
 	labels := func() map[string]string { return map[string]string{utils.RayClusterLabelKey: rayCluster.Name} }
 	rootName := clusterPodGroupName(rayCluster.Name)
 	rootPolicy := schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-		Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: int32(len(leaves))}, //nolint:gosec // buildLeaves caps the hierarchy at eight leaves.
+		Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: rootMinGroupCount(leaves)},
 	}
 
 	templates := make([]schedulingv1alpha3.PodGroupTemplate, 0, len(leaves))
@@ -255,7 +232,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) buildTopologyResources(rayCluster *rayv
 }
 
 // syncTopologyResources creates the hierarchy parent first (Workload, root, leaves) and afterwards
-// only patches leaf minCount values in place.
+// only patches the root's minGroupCount and leaf minCount values in place.
 func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyResources(ctx context.Context, rayCluster *rayv1.RayCluster, leaves []leaf) error {
 	if !k.compositeServed {
 		return fmt.Errorf("RayCluster %s/%s requests topology scheduling but the API server does not serve compositepodgroups.scheduling.k8s.io/v1alpha3; enable the CompositePodGroup and TopologyAwareWorkloadScheduling feature gates on kube-apiserver and kube-scheduler (Kubernetes 1.38+)", rayCluster.Namespace, rayCluster.Name)
@@ -286,7 +263,7 @@ func workloadLayout(workload *schedulingv1alpha3.Workload) []string {
 		return []string{"not a topology layout"}
 	}
 	root := workload.Spec.CompositePodGroupTemplates[0]
-	layout := []string{fmt.Sprintf("%s minGroupCount=%d", root.Name, minGroupCount(root.SchedulingPolicy))}
+	layout := []string{root.Name}
 	for _, t := range root.PodGroupTemplates {
 		layout = append(layout, fmt.Sprintf("%s topology=%q", t.Name, templateTopologyKey(t.SchedulingConstraints)))
 	}
@@ -340,11 +317,16 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Contex
 		return errLayoutMismatch("Workload", key, want, got)
 	}
 
-	// Patch leaf minCount values in place; they are the only mutable fields.
+	// Patch the root's minGroupCount and leaf minCount values in place; they are the only mutable fields.
 	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	changed := false
-	desiredTemplates := desired.Spec.CompositePodGroupTemplates[0].PodGroupTemplates
-	for i, t := range existing.Spec.CompositePodGroupTemplates[0].PodGroupTemplates {
+	existingRoot, desiredRoot := &existing.Spec.CompositePodGroupTemplates[0], desired.Spec.CompositePodGroupTemplates[0]
+	if gang := existingRoot.SchedulingPolicy.Gang; gang != nil && gang.MinGroupCount != minGroupCount(desiredRoot.SchedulingPolicy) {
+		gang.MinGroupCount = minGroupCount(desiredRoot.SchedulingPolicy)
+		changed = true
+	}
+	desiredTemplates := desiredRoot.PodGroupTemplates
+	for i, t := range existingRoot.PodGroupTemplates {
 		gang := t.SchedulingPolicy.Gang
 		want := desiredTemplates[i].SchedulingPolicy.Gang.MinCount
 		if gang != nil && gang.MinCount != want {
@@ -356,7 +338,7 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncTopologyWorkload(ctx context.Contex
 		return nil
 	}
 	if err := k.cli.Patch(ctx, existing, patch); err != nil {
-		return fmt.Errorf("failed to patch Workload %s leaf minCount: %w", key, err)
+		return fmt.Errorf("failed to patch Workload %s gang sizes: %w", key, err)
 	}
 	return nil
 }
@@ -377,7 +359,16 @@ func (k *KubernetesWASV1Alpha3Scheduler) syncRoot(ctx context.Context, rayCluste
 	if !metav1.IsControlledBy(existing, rayCluster) {
 		return fmt.Errorf("CompositePodGroup %s already exists and is not owned by this RayCluster; rename it or use a different RayCluster name to avoid the collision", key)
 	}
-	// This integration keeps the root's gang size fixed; the Workload check guards the leaf set.
+	gang := existing.Spec.SchedulingPolicy.Gang
+	want := minGroupCount(desired.Spec.SchedulingPolicy)
+	if gang == nil || gang.MinGroupCount == want {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	gang.MinGroupCount = want
+	if err := k.cli.Patch(ctx, existing, patch); err != nil {
+		return fmt.Errorf("failed to patch CompositePodGroup %s minGroupCount: %w", key, err)
+	}
 	return nil
 }
 

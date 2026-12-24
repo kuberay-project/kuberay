@@ -67,9 +67,6 @@ func removeTopologyKeys(rayCluster *rayv1.RayCluster) {
 	}
 }
 
-// noExistingLeaf is a RayCluster whose hierarchy has not been created.
-func noExistingLeaf(string) bool { return false }
-
 func getWorkload(t *testing.T, cli client.Client) *schedulingv1alpha3.Workload {
 	t.Helper()
 	workload := &schedulingv1alpha3.Workload{}
@@ -86,14 +83,14 @@ func getPodGroup(t *testing.T, cli client.Client, name string) *schedulingv1alph
 
 func TestTopologyBuildLeaves(t *testing.T) {
 	rayCluster := newTopologyRayCluster()
-	leaves, requested, err := topologyLeaves(rayCluster, noExistingLeaf)
+	leaves, requested, err := topologyLeaves(rayCluster)
 	require.NoError(t, err)
 	require.True(t, requested)
 	assert.Equal(t, []leaf{
-		{templateName: "head", groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1},
-		{templateName: "wg-training", groupName: "training", topologyKey: rackKey, minCount: 4},
-		{templateName: "wg-data", groupName: "data", topologyKey: zoneKey, minCount: 4},
-		{templateName: "wg-plain", groupName: "plain", minCount: 1},
+		{templateName: "head", groupName: utils.RayNodeHeadGroupLabelValue, minCount: 1, active: true},
+		{templateName: "wg-training", groupName: "training", topologyKey: rackKey, minCount: 4, active: true},
+		{templateName: "wg-data", groupName: "data", topologyKey: zoneKey, minCount: 4, active: true},
+		{templateName: "wg-plain", groupName: "plain", minCount: 1, active: true},
 	}, leaves)
 }
 
@@ -106,23 +103,42 @@ func TestTopologyBuildLeavesUsesAutoscalingFloor(t *testing.T) {
 	setTopologyKey(rayCluster, "training", rackKey)
 	setTopologyKey(rayCluster, "data", zoneKey)
 
-	leaves, _, err := topologyLeaves(rayCluster, noExistingLeaf)
+	leaves, _, err := topologyLeaves(rayCluster)
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), leaves[1].minCount)
 	assert.Equal(t, int32(2), leaves[2].minCount)
 	assert.Equal(t, int32(1), leaves[3].minCount)
 }
 
-func TestTopologyBuildLeavesOmitsGroupsSuspendedBeforeCreation(t *testing.T) {
-	rayCluster := newTopologyRayCluster()
-	rayCluster.Spec.WorkerGroupSpecs[2].Suspend = new(true)
+// TestTopologyInactiveGroupsKeepLeavesButAreNotCounted covers groups that are suspended or have a
+// gang floor of zero, with and without topology.
+func TestTopologyInactiveGroupsKeepLeavesButAreNotCounted(t *testing.T) {
+	tests := map[string]func(*rayv1.RayCluster){
+		"suspended": func(rc *rayv1.RayCluster) { rc.Spec.WorkerGroupSpecs[0].Suspend = new(true) },
+		"zero replicas": func(rc *rayv1.RayCluster) {
+			rc.Spec.WorkerGroupSpecs[0] = newWorkerGroupWithReplicas("training", 0)
+			setTopologyKey(rc, "training", rackKey)
+		},
+		"autoscaling with minReplicas 0": func(rc *rayv1.RayCluster) {
+			withAutoscaling(rc)
+			rc.Spec.WorkerGroupSpecs[0].MinReplicas = new(int32(0))
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			rayCluster := newTopologyRayCluster()
+			mutate(rayCluster)
 
-	leaves, _, err := topologyLeaves(rayCluster, noExistingLeaf)
-	require.NoError(t, err)
-	require.Len(t, leaves, 3)
-	assert.Empty(t, leafPodGroupName(rayCluster, leaves, "plain"))
-	assert.Equal(t, "test-cluster.wg-training", leafPodGroupName(rayCluster, leaves, "training"))
-	assert.Equal(t, "test-cluster.head", leafPodGroupName(rayCluster, leaves, utils.RayNodeHeadGroupLabelValue))
+			leaves, _, err := topologyLeaves(rayCluster)
+			require.NoError(t, err)
+			require.Len(t, leaves, 4)
+			assert.Equal(t, rackKey, leaves[1].topologyKey)
+			assert.False(t, leaves[1].active)
+			assert.Positive(t, leaves[1].minCount)
+			assert.Equal(t, int32(3), rootMinGroupCount(leaves))
+			assert.Equal(t, "test-cluster.wg-training", leafPodGroupName(rayCluster, leaves, "training"))
+		})
+	}
 }
 
 func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
@@ -136,13 +152,6 @@ func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
 		}, wantErr: "not the head"},
 		{name: "empty key", mutate: func(rc *rayv1.RayCluster) { setTopologyKey(rc, "plain", "") }, wantErr: "invalid topology key"},
 		{name: "invalid key", mutate: func(rc *rayv1.RayCluster) { setTopologyKey(rc, "training", "Not A Key!") }, wantErr: "invalid topology key"},
-		{name: "floor zero with topology", mutate: func(rc *rayv1.RayCluster) {
-			rc.Spec.WorkerGroupSpecs[0] = newWorkerGroupWithReplicas("training", 0)
-			setTopologyKey(rc, "training", rackKey)
-		}, wantErr: "gang floor of zero"},
-		{name: "suspended before creation with topology", mutate: func(rc *rayv1.RayCluster) {
-			rc.Spec.WorkerGroupSpecs[0].Suspend = new(true)
-		}, wantErr: "suspended at creation"},
 		{name: "group name with a dot", mutate: func(rc *rayv1.RayCluster) {
 			rc.Spec.WorkerGroupSpecs[2].GroupName = "plain.cpu"
 		}, wantErr: `template name "wg-plain.cpu" is invalid`},
@@ -157,7 +166,7 @@ func TestTopologyBuildLeavesRejectsInvalidRequests(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rayCluster := newTopologyRayCluster()
 			tt.mutate(rayCluster)
-			_, requested, err := topologyLeaves(rayCluster, noExistingLeaf)
+			_, requested, err := topologyLeaves(rayCluster)
 			require.True(t, requested)
 			require.ErrorContains(t, err, tt.wantErr)
 		})
@@ -183,7 +192,7 @@ func TestTopologyLeafNamesDoNotCollideAcrossClusters(t *testing.T) {
 
 func TestTopologyNotRequestedKeepsFlatLayout(t *testing.T) {
 	rayCluster := newTestRayCluster(newWorkerGroup())
-	_, requested, err := topologyLeaves(rayCluster, noExistingLeaf)
+	_, requested, err := topologyLeaves(rayCluster)
 	require.NoError(t, err)
 	assert.False(t, requested)
 }
@@ -234,6 +243,13 @@ func TestTopologyCreatesHierarchy(t *testing.T) {
 	}
 	// No flat PodGroup is created for a topology layout.
 	assert.Len(t, listPodGroups(t, cli), 4)
+}
+
+func getRoot(t *testing.T, cli client.Client) *schedulingv1alpha3.CompositePodGroup {
+	t.Helper()
+	root := &schedulingv1alpha3.CompositePodGroup{}
+	require.NoError(t, cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-cluster-cluster"}, root))
+	return root
 }
 
 func listPodGroups(t *testing.T, cli client.Client) []schedulingv1alpha3.PodGroup {
@@ -410,9 +426,10 @@ func TestTopologyStructuralChangesAreRejected(t *testing.T) {
 	}
 }
 
-// TestTopologySuspendingWorkerGroupsKeepsTheHierarchy verifies that suspending and resuming worker
-// groups leaves the hierarchy unchanged. RayJob's DeleteWorkers policy suspends every group.
-func TestTopologySuspendingWorkerGroupsKeepsTheHierarchy(t *testing.T) {
+// TestTopologySuspendingWorkerGroupsUpdatesTheRootInPlace verifies that suspending and resuming
+// worker groups keeps every PodGroup and only changes the root's minGroupCount. RayJob's
+// DeleteWorkers policy suspends every group.
+func TestTopologySuspendingWorkerGroupsUpdatesTheRootInPlace(t *testing.T) {
 	for name, suspended := range map[string][]int{
 		"group with topology":    {0},
 		"group without topology": {2},
@@ -422,15 +439,24 @@ func TestTopologySuspendingWorkerGroupsKeepsTheHierarchy(t *testing.T) {
 			scheduler, cli := newTopologyScheduler(t)
 			rayCluster := newTopologyRayCluster()
 			require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster))
-			workload := getWorkload(t, cli)
+			workloadUID := getWorkload(t, cli).UID
 			podGroups := listPodGroups(t, cli)
 
 			for _, suspend := range []bool{true, false} {
 				for _, i := range suspended {
 					rayCluster.Spec.WorkerGroupSpecs[i].Suspend = new(suspend)
 				}
+				want := int32(4)
+				if suspend {
+					for range suspended {
+						want--
+					}
+				}
 				require.NoError(t, scheduler.DoBatchSchedulingOnSubmission(context.Background(), rayCluster), "suspend=%t", suspend)
-				assert.Equal(t, workload, getWorkload(t, cli), "suspend=%t", suspend)
+				workload := getWorkload(t, cli)
+				assert.Equal(t, workloadUID, workload.UID, "suspend=%t", suspend)
+				assert.Equal(t, want, workload.Spec.CompositePodGroupTemplates[0].SchedulingPolicy.Gang.MinGroupCount, "suspend=%t", suspend)
+				assert.Equal(t, want, getRoot(t, cli).Spec.SchedulingPolicy.Gang.MinGroupCount, "suspend=%t", suspend)
 				assert.Equal(t, podGroups, listPodGroups(t, cli), "suspend=%t", suspend)
 			}
 		})
@@ -479,7 +505,7 @@ func TestTopologyRoutesPodsToTheirOwnPodGroup(t *testing.T) {
 	}
 }
 
-func TestTopologyPodsOfGroupsWithoutLeafAreNotInAGang(t *testing.T) {
+func TestTopologyRoutesPodsOfZeroFloorGroupsToTheirPodGroup(t *testing.T) {
 	scheduler, _ := newTopologyScheduler(t)
 	rayCluster := withAutoscaling(newTopologyRayCluster())
 	rayCluster.Spec.WorkerGroupSpecs[2] = newAutoscalingWorkerGroup("plain", 0, 2)
@@ -487,8 +513,8 @@ func TestTopologyPodsOfGroupsWithoutLeafAreNotInAGang(t *testing.T) {
 	pod := &corev1.Pod{}
 	scheduler.AddMetadataToChildResource(context.Background(), rayCluster, pod, "plain")
 
-	assert.Nil(t, pod.Spec.SchedulingGroup)
-	assert.Equal(t, corev1.DefaultSchedulerName, pod.Spec.SchedulerName)
+	require.NotNil(t, pod.Spec.SchedulingGroup)
+	assert.Equal(t, "test-cluster.wg-plain", *pod.Spec.SchedulingGroup.PodGroupName)
 }
 
 func TestTopologyDoesNotChangeFlatRouting(t *testing.T) {

@@ -363,8 +363,8 @@ func TestKubernetesWASTopology_ResizePatchesLeafInPlace(t *testing.T) {
 }
 
 // TestKubernetesWASTopology_SuspendingWorkerGroupsDeletesTheirPods verifies that suspending worker
-// groups deletes their pods without changing the hierarchy, and that resuming them recreates the
-// pods in their own PodGroups.
+// groups deletes their pods and only lowers the root's minGroupCount, that a new head pod is still
+// scheduled while they are suspended, and that resuming them recreates the pods in their own PodGroups.
 func TestKubernetesWASTopology_SuspendingWorkerGroupsDeletesTheirPods(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -401,11 +401,11 @@ func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
 		g.Expect(err).NotTo(HaveOccurred(), leaf)
 		podGroupUIDs[leaf] = podGroup.UID
 	}
-	expectHierarchyUnchanged := func(inner Gomega) {
+	expectHierarchy := func(inner Gomega, rootMinGroupCount int32) {
 		w, err := GetWorkload(test, namespace.Name, rayCluster.Name)
 		inner.Expect(err).NotTo(HaveOccurred())
 		inner.Expect(w.UID).To(Equal(workload.UID), "Workload must not be recreated")
-		inner.Expect(w.Spec.CompositePodGroupTemplates[0].SchedulingPolicy.Gang.MinGroupCount).To(Equal(int32(3)))
+		inner.Expect(w.Spec.CompositePodGroupTemplates[0].SchedulingPolicy.Gang.MinGroupCount).To(Equal(rootMinGroupCount))
 		templates := leafTemplates(w)
 		inner.Expect(templates).To(HaveLen(3))
 		inner.Expect(topologyKeyOf(templates["wg-training"].SchedulingConstraints)).To(Equal(topologyKey))
@@ -437,10 +437,22 @@ func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
 			inner.Expect(pods).To(BeEmpty(), "pods of suspended group %s must be deleted", group)
 		}
 	}, TestTimeoutShort).Should(Succeed())
-	g.Consistently(expectHierarchyUnchanged, 10*time.Second, 2*time.Second).Should(Succeed())
+	suspendedMinGroupCount := int32(3)
+	for range suspended {
+		suspendedMinGroupCount--
+	}
+	g.Eventually(func(inner Gomega) { expectHierarchy(inner, suspendedMinGroupCount) }, TestTimeoutShort).Should(Succeed())
+
+	LogWithTimestamp(test.T(), "Deleting the head pod while worker groups %v are suspended", suspended)
 	headPod, err := GetHeadPod(test, rayCluster)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(headPod.Status.Phase).To(Equal(corev1.PodRunning))
+	g.Expect(test.Client().Core().CoreV1().Pods(namespace.Name).Delete(test.Ctx(), headPod.Name, metav1.DeleteOptions{})).To(Succeed())
+	g.Eventually(func(inner Gomega) {
+		newHead, err := GetHeadPod(test, rayCluster)
+		inner.Expect(err).NotTo(HaveOccurred())
+		inner.Expect(newHead.UID).NotTo(Equal(headPod.UID))
+		inner.Expect(newHead.Status.Phase).To(Equal(corev1.PodRunning))
+	}, TestTimeoutMedium).Should(Succeed())
 
 	LogWithTimestamp(test.T(), "Resuming worker groups %v", suspended)
 	setSuspend(false)
@@ -458,7 +470,7 @@ func testSuspendingTopologyWorkerGroups(t *testing.T, suspended []string) {
 	}, TestTimeoutMedium).Should(Succeed())
 	g.Eventually(RayCluster(test, namespace.Name, rayCluster.Name), TestTimeoutMedium).
 		Should(WithTransform(RayClusterState, Equal(rayv1.Ready)))
-	expectHierarchyUnchanged(g)
+	expectHierarchy(g, 3)
 }
 
 // TestKubernetesWASTopology_StructuralChangeIsRejected verifies that changing the topology request
