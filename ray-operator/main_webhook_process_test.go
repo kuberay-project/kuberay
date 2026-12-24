@@ -116,6 +116,14 @@ func TestWebhookOnlyProcess(t *testing.T) {
 		t.Log(string(logs))
 	}
 	require.True(t, ready)
+
+	webhookCheck, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+probeAddr+"/readyz/webhook", nil)
+	require.NoError(t, err)
+	response, err := httpClient.Do(webhookCheck)
+	require.NoError(t, err)
+	response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
 	rootCAs := x509.NewCertPool()
 	require.True(t, rootCAs.AppendCertsFromPEM(certPEM))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12}}

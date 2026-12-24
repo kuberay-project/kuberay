@@ -441,16 +441,16 @@ func main() {
 			"unable to create webhook", "webhook", "Pod")
 		exitOnError(webhooks.SetupPodBindingWebhookWithManager(mgr, config),
 			"unable to create webhook", "webhook", "PodBinding")
+		exitOnError(
+			mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()),
+			"unable to set up webhook readiness check",
+		)
 	}
 
 	// +kubebuilder:scaffold:builder
 
 	exitOnError(mgr.AddHealthzCheck("healthz", healthz.Ping), "unable to set up health check")
-	readyz := healthz.Ping
-	if enableWebhooks {
-		readyz = mgr.GetWebhookServer().StartedChecker()
-	}
-	exitOnError(mgr.AddReadyzCheck("readyz", readyz), "unable to set up ready check")
+	exitOnError(mgr.AddReadyzCheck("readyz", healthz.Ping), "unable to set up ready check")
 
 	setupLog.Info("starting manager")
 	exitOnError(mgr.Start(ctx), "problem running manager")

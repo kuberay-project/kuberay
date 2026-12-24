@@ -1,0 +1,29 @@
+# Only needed when the NodeLabelDelivery feature gate is enabled.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kuberay-webhook-node-label-delivery
+rules:
+- apiGroups: [""]
+  resources: ["nodes", "pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["ray.io"]
+  resources: ["rayclusters"]
+  verbs: ["get", "list", "watch"]
+# The pod binding webhook emits a warning if it cannot deliver labels.
+- apiGroups: ["events.k8s.io"]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kuberay-webhook-node-label-delivery
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kuberay-webhook-node-label-delivery
+subjects:
+- kind: ServiceAccount
+  # Kustomize follows the ServiceAccount rename and sets its namespace.
+  name: kuberay-operator

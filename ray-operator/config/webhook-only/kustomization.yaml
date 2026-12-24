@@ -2,14 +2,10 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
 - ../default-with-webhooks
+# Include only when enabling NodeLabelDelivery and configuring --allowed-node-labels.
+# - node_label_delivery_rbac.yaml
 patches:
-- target:
-    kind: ClusterRoleBinding
-    name: kuberay-operator
-  patch: |-
-    - op: replace
-      path: /metadata/name
-      value: kuberay-webhook
+- path: remove_operator_rbac.yaml
 - target:
     kind: Deployment
     name: kuberay-operator
@@ -18,9 +14,12 @@ patches:
     kind: Deployment
     metadata:
       name: kuberay-operator
-      labels:
-        app.kubernetes.io/component: kuberay-webhook
     spec:
+      strategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxUnavailable: 0
+          maxSurge: 1
       selector:
         matchLabels:
           app.kubernetes.io/component: kuberay-webhook
@@ -44,39 +43,18 @@ patches:
                 port: 8082
 - target:
     kind: Service
-    name: kuberay-operator
+    name: kuberay-operator|kuberay-webhook-service
   patch: |-
-    apiVersion: v1
-    kind: Service
-    metadata:
-      name: kuberay-operator
-      labels:
-        app.kubernetes.io/component: kuberay-webhook
-    spec:
-      selector:
-        app.kubernetes.io/component: kuberay-webhook
+    - op: replace
+      path: /spec/selector/app.kubernetes.io~1component
+      value: kuberay-webhook
 - target:
-    kind: Deployment
+    kind: Deployment|Service|ServiceAccount
     name: kuberay-operator
   patch: |-
     - op: replace
       path: /metadata/name
       value: kuberay-webhook
-- target:
-    kind: Service
-    name: kuberay-operator
-  patch: |-
     - op: replace
-      path: /metadata/name
+      path: /metadata/labels/app.kubernetes.io~1component
       value: kuberay-webhook
-- target:
-    kind: Service
-    name: kuberay-webhook-service
-  patch: |-
-    apiVersion: v1
-    kind: Service
-    metadata:
-      name: kuberay-webhook-service
-    spec:
-      selector:
-        app.kubernetes.io/component: kuberay-webhook
