@@ -2,11 +2,13 @@ package e2ekuberneteswas
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -264,4 +266,85 @@ func TestKubernetesWASTopology_GrowthStaysInTheDomain(t *testing.T) {
 	g.Expect(racks).To(HaveLen(1))
 	g.Expect(nodesAfter).To(HaveLen(1))
 	g.Expect(nodesAfter).To(HaveKey(home))
+}
+
+// replicaPodGroups returns the replica PodGroups of a worker group.
+func replicaPodGroups(test Test, g Gomega, rayCluster *rayv1.RayCluster, group string) []schedulingv1alpha3.PodGroup {
+	var replicas []schedulingv1alpha3.PodGroup
+	for _, pg := range PodGroups(test, rayCluster.Namespace)(g) {
+		if pg.Labels[utils.RayNodeGroupLabelKey] == group && pg.Labels[utils.RayWorkerReplicaNameKey] != "" {
+			replicas = append(replicas, pg)
+		}
+	}
+	return replicas
+}
+
+// TestKubernetesWASTopology_PlacesEachReplicaInItsOwnDomain verifies replica scope: each multi-host
+// replica gets its own PodGroup and is placed within one rack, while different replicas may use
+// different racks. Each node has two slots, so the group fits only when its two replicas are split
+// across the racks. It also verifies that replica PodGroups follow scale down and scale up.
+func TestKubernetesWASTopology_PlacesEachReplicaInItsOwnDomain(t *testing.T) {
+	test := With(t)
+	g := NewWithT(t)
+	namespace := test.NewTestNamespace()
+	first, second := requireTwoDomains(test)
+	setNodeSlots(test, first, 2)
+	setNodeSlots(test, second, 2)
+
+	data := slotWorkerGroupAC("data", 2).WithNumOfHosts(2)
+	rayClusterAC := newPlacementRayClusterAC("topo-replica", namespace.Name, map[string]string{"data": rackKey}, data)
+	data.Template.WithAnnotations(map[string]string{utils.RayTopologyScopeAnnotation: utils.TopologyScopeReplica})
+	rayCluster, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Eventually(RayCluster(test, namespace.Name, rayCluster.Name), TestTimeoutMedium).
+		Should(WithTransform(RayClusterState, Equal(rayv1.Ready)))
+
+	pods, err := GetGroupPods(test, rayCluster, "data")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pods).To(HaveLen(4))
+	replicaNodes := map[string]map[string]bool{}
+	for _, pod := range pods {
+		replica := pod.Labels[utils.RayWorkerReplicaNameKey]
+		g.Expect(replica).NotTo(BeEmpty())
+		g.Expect(pod.Spec.SchedulingGroup).NotTo(BeNil())
+		g.Expect(*pod.Spec.SchedulingGroup.PodGroupName).To(Equal(rayCluster.Name + ".wg-data." + strings.TrimPrefix(replica, "data-")))
+		if replicaNodes[replica] == nil {
+			replicaNodes[replica] = map[string]bool{}
+		}
+		replicaNodes[replica][pod.Spec.NodeName] = true
+	}
+	LogWithTimestamp(test.T(), "replica nodes %v", replicaNodes)
+	g.Expect(replicaNodes).To(HaveLen(2))
+	for replica, nodes := range replicaNodes {
+		g.Expect(nodes).To(HaveLen(1), "replica %s must stay in one rack", replica)
+	}
+	g.Expect(replicaPodGroups(test, g, rayCluster, "data")).To(HaveLen(2))
+	composite, err := GetCompositePodGroup(test, namespace.Name, rayCluster.Name+".wg-data")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(composite.Spec.SchedulingPolicy.Gang.MinGroupCount).To(Equal(int32(2)))
+
+	LogWithTimestamp(test.T(), "Scaling the data group down to one replica")
+	rayClusterAC.Spec.WorkerGroupSpecs[0].WithReplicas(1).WithMinReplicas(1).WithMaxReplicas(1)
+	_, err = test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Eventually(func(inner Gomega) {
+		inner.Expect(replicaPodGroups(test, inner, rayCluster, "data")).To(HaveLen(1))
+		composite, err := GetCompositePodGroup(test, namespace.Name, rayCluster.Name+".wg-data")
+		inner.Expect(err).NotTo(HaveOccurred())
+		inner.Expect(composite.Spec.SchedulingPolicy.Gang.MinGroupCount).To(Equal(int32(1)))
+	}, TestTimeoutMedium).Should(Succeed())
+
+	LogWithTimestamp(test.T(), "Scaling the data group back up to two replicas")
+	rayClusterAC.Spec.WorkerGroupSpecs[0].WithReplicas(2).WithMinReplicas(2).WithMaxReplicas(2)
+	_, err = test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Eventually(func(inner Gomega) {
+		inner.Expect(replicaPodGroups(test, inner, rayCluster, "data")).To(HaveLen(2))
+		pods, err := GetGroupPods(test, rayCluster, "data")
+		inner.Expect(err).NotTo(HaveOccurred())
+		inner.Expect(pods).To(HaveLen(4))
+		for _, pod := range pods {
+			inner.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning))
+		}
+	}, TestTimeoutLong).Should(Succeed())
 }

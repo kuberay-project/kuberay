@@ -94,11 +94,15 @@ func newTopologyRayClusterAC(name, namespace string, gang bool, topology map[str
 	return ac
 }
 
-// withTopologyKeys sets the topology key annotation on the Pod template of each group named in topology.
+// withTopologyKeys sets the topology key annotation with worker-group scope on the Pod template of
+// each group named in topology.
 func withTopologyKeys(topology map[string]string, groups ...*rayv1ac.WorkerGroupSpecApplyConfiguration) []*rayv1ac.WorkerGroupSpecApplyConfiguration {
 	for _, group := range groups {
 		if key, ok := topology[*group.GroupName]; ok {
-			group.Template.WithAnnotations(map[string]string{utils.RayTopologyKeyAnnotation: key})
+			group.Template.WithAnnotations(map[string]string{
+				utils.RayTopologyKeyAnnotation:   key,
+				utils.RayTopologyScopeAnnotation: utils.TopologyScopeWorkerGroup,
+			})
 		}
 	}
 	return groups
@@ -520,16 +524,31 @@ func TestKubernetesWASTopology_RequestWithoutGangLabelCreatesNothing(t *testing.
 	expectNoSchedulingObjects(test, g, rayCluster)
 }
 
-// TestKubernetesWASTopology_InvalidRequestCreatesNothing verifies that an invalid request (an invalid
-// topology key) is rejected before any scheduling object or pod is created.
+// TestKubernetesWASTopology_InvalidRequestCreatesNothing verifies that an invalid request is rejected
+// before any scheduling object or pod is created.
 func TestKubernetesWASTopology_InvalidRequestCreatesNothing(t *testing.T) {
-	test := With(t)
-	g := NewWithT(t)
-	namespace := test.NewTestNamespace()
+	for _, tc := range []struct {
+		mutate func(*rayv1ac.RayClusterApplyConfiguration)
+		name   string
+	}{
+		{name: "invalid topology key", mutate: func(ac *rayv1ac.RayClusterApplyConfiguration) {
+			ac.Spec.WorkerGroupSpecs[0].Template.Annotations[utils.RayTopologyKeyAnnotation] = "Not A Key!"
+		}},
+		{name: "replica scope with one host", mutate: func(ac *rayv1ac.RayClusterApplyConfiguration) {
+			delete(ac.Spec.WorkerGroupSpecs[0].Template.Annotations, utils.RayTopologyScopeAnnotation)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := With(t)
+			g := NewWithT(t)
+			namespace := test.NewTestNamespace()
 
-	rayClusterAC := newTopologyRayClusterAC("topo-invalid", namespace.Name, true, map[string]string{"training": "Not A Key!"}, 1)
-	rayCluster, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
-	g.Expect(err).NotTo(HaveOccurred())
+			rayClusterAC := newTopologyRayClusterAC("topo-invalid", namespace.Name, true, map[string]string{"training": topologyKey}, 1)
+			tc.mutate(rayClusterAC)
+			rayCluster, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+			g.Expect(err).NotTo(HaveOccurred())
 
-	expectNoSchedulingObjects(test, g, rayCluster)
+			expectNoSchedulingObjects(test, g, rayCluster)
+		})
+	}
 }
