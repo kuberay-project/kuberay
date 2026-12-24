@@ -32,6 +32,7 @@ import (
 	schedulerinterface "github.com/ray-project/kuberay/ray-operator/controllers/ray/batchscheduler/interface"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/metrics/mocks"
 	utils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils/dashboardclient"
 	"github.com/ray-project/kuberay/ray-operator/pkg/client/clientset/versioned/scheme"
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
@@ -1843,4 +1844,136 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRayJobSanitizesEmbeddedRayClusterStatus(t *testing.T) {
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	t0 := metav1.NewTime(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	replicaStatuses := []rayv1.MultiHostReplicaStatus{
+		{
+			GroupName:     "tpu-group",
+			ReplicaName:   "tpu-group-abcde",
+			ReplicaIndex:  0,
+			Phase:         rayv1.MultiHostReplicaProvisioning,
+			ExpectedHosts: 4,
+			StartTime:     &t0,
+		},
+	}
+
+	t.Run("initializing rayjob omits multiHostReplicaStatuses when cluster is not ready", func(t *testing.T) {
+		cluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "shared-cluster",
+				Namespace: "default",
+			},
+			Status: rayv1.RayClusterStatus{
+				DesiredWorkerReplicas:    4,
+				MultiHostReplicaStatuses: replicaStatuses,
+			},
+		}
+		rayJob := &rayv1.RayJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-rayjob-init",
+				Namespace: "default",
+			},
+			Spec: rayv1.RayJobSpec{
+				Entrypoint:      "echo hello",
+				SubmissionMode:  rayv1.HTTPMode,
+				ClusterSelector: map[string]string{utils.RayJobClusterSelectorKey: cluster.Name},
+			},
+			Status: rayv1.RayJobStatus{
+				JobId:               "test-job-id",
+				JobStatus:           rayv1.JobStatusNew,
+				JobDeploymentStatus: rayv1.JobDeploymentStatusInitializing,
+				RayClusterName:      cluster.Name,
+			},
+		}
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(rayJob, cluster).
+			WithStatusSubresource(rayJob, cluster).
+			Build()
+		reconciler := &RayJobReconciler{
+			Client:   fakeClient,
+			Scheme:   newScheme,
+			Recorder: events.NewFakeRecorder(10),
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rayJob)})
+		require.NoError(t, err)
+
+		gotJob := &rayv1.RayJob{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(rayJob), gotJob))
+		assert.Nil(t, gotJob.Status.RayClusterStatus.MultiHostReplicaStatuses)
+		assert.Equal(t, int32(4), gotJob.Status.RayClusterStatus.DesiredWorkerReplicas)
+
+		gotCluster := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), gotCluster))
+		assert.Len(t, gotCluster.Status.MultiHostReplicaStatuses, 1)
+	})
+
+	t.Run("running rayjob omits multiHostReplicaStatuses when mirroring cluster status", func(t *testing.T) {
+		cluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "shared-cluster",
+				Namespace: "default",
+			},
+			Status: rayv1.RayClusterStatus{
+				State:                    rayv1.Ready,
+				DesiredWorkerReplicas:    4,
+				MultiHostReplicaStatuses: replicaStatuses,
+			},
+		}
+		rayJob := &rayv1.RayJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-rayjob-running",
+				Namespace: "default",
+			},
+			Spec: rayv1.RayJobSpec{
+				Entrypoint:      "echo hello",
+				SubmissionMode:  rayv1.HTTPMode,
+				ClusterSelector: map[string]string{utils.RayJobClusterSelectorKey: cluster.Name},
+			},
+			Status: rayv1.RayJobStatus{
+				JobId:               "test-job-id",
+				JobStatus:           rayv1.JobStatusNew,
+				JobDeploymentStatus: rayv1.JobDeploymentStatusRunning,
+				RayClusterName:      cluster.Name,
+				DashboardURL:        "127.0.0.1:8265",
+			},
+		}
+
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(rayJob, cluster).
+			WithStatusSubresource(rayJob, cluster).
+			Build()
+		reconciler := &RayJobReconciler{
+			Client:   fakeClient,
+			Scheme:   newScheme,
+			Recorder: events.NewFakeRecorder(10),
+			dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+				return &utils.FakeRayDashboardClient{}, nil
+			},
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rayJob)})
+		require.NoError(t, err)
+
+		gotJob := &rayv1.RayJob{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(rayJob), gotJob))
+		assert.Nil(t, gotJob.Status.RayClusterStatus.MultiHostReplicaStatuses)
+		assert.Equal(t, rayv1.Ready, gotJob.Status.RayClusterStatus.State)
+		assert.Equal(t, int32(4), gotJob.Status.RayClusterStatus.DesiredWorkerReplicas)
+		assert.Equal(t, rayv1.JobStatusRunning, gotJob.Status.JobStatus)
+
+		gotCluster := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(cluster), gotCluster))
+		assert.Len(t, gotCluster.Status.MultiHostReplicaStatuses, 1)
+	})
 }

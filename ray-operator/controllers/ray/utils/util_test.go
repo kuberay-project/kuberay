@@ -2,8 +2,12 @@ package utils
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -2640,4 +2645,153 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+func TestGenerateRayWorkerReplicaGroupName(t *testing.T) {
+	lowerHex8 := regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+	t.Run("lengths 50 and 57 stay unsalted", func(t *testing.T) {
+		for _, n := range []int{50, 57} {
+			groupName := strings.Repeat("a", n)
+			got := GenerateRayWorkerReplicaGroupName(groupName)
+			assert.Len(t, got, n+1+5)
+			assert.LessOrEqual(t, len(got), 63)
+			assert.Empty(t, validation.IsDNS1123Label(got), "invalid DNS-1123 label: %s", got)
+			assert.True(t, strings.HasPrefix(got, groupName+"-"), "got %q", got)
+		}
+	})
+
+	t.Run("lengths 58, 63, and 100 hash raw groupName with lowercase sha256 hex", func(t *testing.T) {
+		for _, n := range []int{58, 63, 100} {
+			groupName := strings.Repeat("a", n-1) + "b"
+			got := GenerateRayWorkerReplicaGroupName(groupName)
+			assert.LessOrEqual(t, len(got), 63)
+			assert.Empty(t, validation.IsDNS1123Label(got), "invalid DNS-1123 label: %s", got)
+
+			sum := sha256.Sum256([]byte(groupName))
+			wantHash := hex.EncodeToString(sum[:4])
+			assert.Regexp(t, lowerHex8, wantHash)
+
+			wantPrefix := strings.Repeat("a", 48) + "-" + wantHash + "-"
+			assert.True(t, strings.HasPrefix(got, wantPrefix), "got %q, want prefix %q", got, wantPrefix)
+			assert.Len(t, got, len(wantPrefix)+5)
+		}
+	})
+
+	t.Run("mixed-case, invalid chars, empty, and trailing hyphens", func(t *testing.T) {
+		got := GenerateRayWorkerReplicaGroupName("--My_Worker.Group/01--")
+		assert.Empty(t, validation.IsDNS1123Label(got), "got %q", got)
+		assert.True(t, strings.HasPrefix(got, "my-worker-group-01-"), "got %q", got)
+
+		for _, emptyLike := range []string{"", "---", "___"} {
+			got := GenerateRayWorkerReplicaGroupName(emptyLike)
+			assert.Empty(t, validation.IsDNS1123Label(got), "got %q", got)
+			assert.True(t, strings.HasPrefix(got, "g-"), "got %q", got)
+		}
+
+		// Trailing dashes inside the 48-char prefix are trimmed before appending -<hash8>-<rand5>.
+		dashGroup := "a" + strings.Repeat("-", 47) + strings.Repeat("b", 12)
+		gotDash := GenerateRayWorkerReplicaGroupName(dashGroup)
+		sum := sha256.Sum256([]byte(dashGroup))
+		wantHash := hex.EncodeToString(sum[:4])
+		assert.Empty(t, validation.IsDNS1123Label(gotDash), "got %q", gotDash)
+		assert.True(t, strings.HasPrefix(gotDash, "a-"+wantHash+"-"), "got %q", gotDash)
+
+		// Hashing raw groupName distinguishes inputs that sanitize identically when len(sanitized) > 57.
+		rawA := "A" + strings.Repeat("x", 59)
+		rawB := "a" + strings.Repeat("x", 59)
+		gotA := GenerateRayWorkerReplicaGroupName(rawA)
+		gotB := GenerateRayWorkerReplicaGroupName(rawB)
+		sumA := sha256.Sum256([]byte(rawA))
+		sumB := sha256.Sum256([]byte(rawB))
+		assert.NotEqual(t, hex.EncodeToString(sumA[:4]), hex.EncodeToString(sumB[:4]))
+		assert.Contains(t, gotA, "-"+hex.EncodeToString(sumA[:4])+"-")
+		assert.Contains(t, gotB, "-"+hex.EncodeToString(sumB[:4])+"-")
+	})
+}
+
+func TestDeterministicWorkerPodNameAndClusterPrefix(t *testing.T) {
+	lowerHex8 := regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+	t.Run("short cluster and replica use direct format", func(t *testing.T) {
+		got := DeterministicWorkerPodName("my-cluster", "grp-abcde", 7)
+		assert.Equal(t, "my-cluster-grp-abcde-7", got)
+		assert.Empty(t, validation.IsDNS1123Label(got))
+		assert.Equal(t, "my-cluster-", DeterministicWorkerPodClusterPrefix("my-cluster"))
+		assert.True(t, strings.HasPrefix(got, DeterministicWorkerPodClusterPrefix("my-cluster")))
+	})
+
+	t.Run("long names hash clusterName/replicaName with lowercase sha256 hex", func(t *testing.T) {
+		clusterName := "c" + strings.Repeat("a", 52) // len 53
+		replicaName := "worker-group-abcde"
+		got := DeterministicWorkerPodName(clusterName, replicaName, 4095)
+		assert.LessOrEqual(t, len(got), 63)
+		assert.Empty(t, validation.IsDNS1123Label(got), "got %q", got)
+
+		sum := sha256.Sum256([]byte(clusterName + "/" + replicaName))
+		wantHash := hex.EncodeToString(sum[:4])
+		assert.Regexp(t, lowerHex8, wantHash)
+		assert.True(t, strings.HasSuffix(got, "-"+wantHash+"-4095"), "got %q", got)
+		assert.True(t, strings.HasPrefix(got, DeterministicWorkerPodClusterPrefix(clusterName)), "got %q", got)
+	})
+
+	t.Run("empty or punctuation-only inputs fall back to valid DNS-1123 label", func(t *testing.T) {
+		got := DeterministicWorkerPodName("---", "___", 0)
+		assert.Equal(t, "w-0", got)
+		assert.Empty(t, validation.IsDNS1123Label(got))
+		assert.Empty(t, DeterministicWorkerPodClusterPrefix("---"))
+	})
+
+	t.Run("negative hostIndex is clamped to 0", func(t *testing.T) {
+		got := DeterministicWorkerPodName("my-cluster", "grp-abcde", -5)
+		assert.Equal(t, "my-cluster-grp-abcde-0", got)
+		assert.Empty(t, validation.IsDNS1123Label(got))
+	})
+
+	t.Run("cluster names with hyphens around index 45 preserve prefix match", func(t *testing.T) {
+		clusterNames := []string{
+			strings.Repeat("a", 40) + "------" + "bcdef", // len 51, hyphens across 40..45
+			strings.Repeat("a", 44) + "------" + "b",     // len 51, hyphens across 44..49
+			"a" + strings.Repeat("-", 44) + "bcdefgh",    // len 52, hyphens across 1..44
+			strings.Repeat("a", 45) + "-bcdefg",          // len 53, hyphen at 45
+		}
+		replicaName := "multi-host-worker-group-abcde"
+		for _, clusterName := range clusterNames {
+			prefix := DeterministicWorkerPodClusterPrefix(clusterName)
+			require.NotEmpty(t, prefix, "clusterName=%q", clusterName)
+			for _, hostIdx := range []int{0, 1, 99, 4095} {
+				podName := DeterministicWorkerPodName(clusterName, replicaName, hostIdx)
+				assert.LessOrEqual(t, len(podName), 63)
+				assert.Empty(t, validation.IsDNS1123Label(podName), "podName=%q", podName)
+				assert.True(t, strings.HasPrefix(podName, prefix), "podName=%q does not start with prefix=%q", podName, prefix)
+			}
+		}
+	})
+
+	t.Run("exhaustive prefix match for cluster length 1..53 and hostIndex 0..4095", func(t *testing.T) {
+		replicaName := GenerateRayWorkerReplicaGroupName(strings.Repeat("g", 60))
+		for clusterLen := 1; clusterLen <= MaxRayClusterNameLength; clusterLen++ {
+			clusterName := "c" + strings.Repeat("a", clusterLen-1)
+			prefix := DeterministicWorkerPodClusterPrefix(clusterName)
+			require.NotEmpty(t, prefix, "clusterLen=%d", clusterLen)
+			if clusterLen <= 45 {
+				require.Equal(t, clusterName+"-", prefix)
+			} else {
+				require.Equal(t, clusterName[:45], prefix)
+			}
+
+			for hostIdx := 0; hostIdx <= 4095; hostIdx++ {
+				podName := DeterministicWorkerPodName(clusterName, replicaName, hostIdx)
+				if len(podName) > 63 {
+					t.Fatalf("podName too long (%d): %q (clusterLen=%d, hostIdx=%d)", len(podName), podName, clusterLen, hostIdx)
+				}
+				if !strings.HasPrefix(podName, prefix) {
+					t.Fatalf("podName %q does not have prefix %q (clusterLen=%d, hostIdx=%d)", podName, prefix, clusterLen, hostIdx)
+				}
+				if hostIdx == 0 || hostIdx == 9 || hostIdx == 10 || hostIdx == 99 || hostIdx == 100 || hostIdx == 999 || hostIdx == 1000 || hostIdx == 4095 {
+					assert.Empty(t, validation.IsDNS1123Label(podName), "invalid DNS-1123 label %q", podName)
+				}
+			}
+		}
+	})
 }
