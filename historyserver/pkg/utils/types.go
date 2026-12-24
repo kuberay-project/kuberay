@@ -1,6 +1,8 @@
 package utils
 
 type ClusterInfo struct {
+	// Source identifies the configured archive subdirectory. The base directory has no label.
+	Source          string `json:"source,omitempty"`
 	Name            string `json:"name"`
 	Namespace       string `json:"namespace"`
 	SessionName     string `json:"sessionName"`
@@ -8,6 +10,15 @@ type ClusterInfo struct {
 	CreateTimeStamp int64  `json:"createTimeStamp"`
 	OwnerKind       string `json:"ownerKind,omitempty"`
 	OwnerName       string `json:"ownerName,omitempty"`
+}
+
+// SessionKey identifies a snapshot and its in-flight loads across all configured archives.
+func (c ClusterInfo) SessionKey() string {
+	key := BuildClusterSessionKey(c.Name, c.Namespace, c.SessionName)
+	if c.Source == "" {
+		return key
+	}
+	return c.Source + "/" + key
 }
 
 type ClusterInfoList []ClusterInfo

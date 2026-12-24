@@ -2,6 +2,7 @@ package gcs
 
 import (
 	"io"
+	"path"
 	"sort"
 	"strings"
 	"testing"
@@ -10,7 +11,10 @@ import (
 	gstorage "cloud.google.com/go/storage"
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 
+	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/multiroot"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
 
@@ -353,4 +357,44 @@ func TestGetContent(t *testing.T) {
 	if string(content) != fileContent {
 		t.Errorf("GetContent(%q, %q) content mismatch: got %q, want %q", prefix, fileName, string(content), fileContent)
 	}
+}
+
+func TestReadSameClusterFromDifferentArchiveRoots(t *testing.T) {
+	const (
+		prefix  = "cluster-history/rayjob/default/train/train-abc"
+		session = "session_2026-01-10_10-00-00_000001_1"
+		logFile = session + "/node/logs/driver.log"
+	)
+	server, client, bucket := setupFakeGCS(t)
+	for _, source := range []string{"", "team-a", "team-b", "unconfigured"} {
+		root := path.Join("events", source)
+		for _, key := range []string{"cluster-metadata/rayjob/default_train_train-abc/" + session, path.Join(prefix, logFile)} {
+			server.CreateObject(fakestorage.Object{
+				ObjectAttrs: fakestorage.ObjectAttrs{BucketName: bucket, Name: path.Join(root, key)},
+				Content:     []byte(root),
+			})
+		}
+	}
+	// A missing file in the original root must not resolve to a nested archive.
+	server.CreateObject(fakestorage.Object{
+		ObjectAttrs: fakestorage.ObjectAttrs{BucketName: bucket, Name: path.Join("events/team-a", prefix, logFile+".missing")},
+		Content:     []byte("only in team-a"),
+	})
+	r, err := multiroot.New("events", "team-a,team-b", func(dir string) (storage.StorageReader, error) {
+		return &RayLogsHandler{StorageClient: client, GCSBucket: bucket, RootDir: dir}, nil
+	})
+	require.NoError(t, err)
+	list := r.List()
+	require.Len(t, list, 3)
+	for _, info := range list {
+		require.Equal(t, session, info.SessionName)
+		require.Equal(t, "train", info.OwnerName)
+		content := r.GetContent(path.Join(info.Source, prefix), logFile)
+		require.NotNil(t, content)
+		b, err := io.ReadAll(content)
+		require.NoError(t, err)
+		require.Equal(t, path.Join("events", info.Source), string(b))
+	}
+	require.Nil(t, r.GetContent(prefix, logFile+".missing"))
+	require.NotNil(t, r.GetContent(path.Join("team-a", prefix), logFile+".missing"))
 }
