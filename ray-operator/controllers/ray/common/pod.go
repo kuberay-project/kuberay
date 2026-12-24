@@ -1643,7 +1643,7 @@ func shareRaySessionVolume(ctx context.Context, pod *corev1.Pod, sidecarIndex in
 	for i := range rayContainer.VolumeMounts {
 		m := &rayContainer.VolumeMounts[i]
 		mountPath := path.Clean(m.MountPath)
-		if mountPath == "/" {
+		if mountPath == "/" || !checkIfVolumeExists(pod, m.Name) {
 			continue
 		}
 		if root == mountPath || strings.HasPrefix(root, mountPath+"/") {
@@ -1661,12 +1661,24 @@ func shareRaySessionVolume(ctx context.Context, pod *corev1.Pod, sidecarIndex in
 		return
 	}
 
-	volumeName := RayLogVolumeName
-	if checkIfVolumeExists(pod, volumeName) {
-		volumeName = RayHistorySessionVolumeName
-	}
+	volumeName := nonCollidingHistoryVolumeName(pod)
 	addEmptyDir(ctx, rayContainer, pod, volumeName, root, corev1.StorageMediumDefault)
 	addEmptyDir(ctx, &pod.Spec.Containers[sidecarIndex], pod, volumeName, root, corev1.StorageMediumDefault)
+}
+
+func nonCollidingHistoryVolumeName(pod *corev1.Pod) string {
+	if !checkIfVolumeExists(pod, RayLogVolumeName) {
+		return RayLogVolumeName
+	}
+	if !checkIfVolumeExists(pod, RayHistorySessionVolumeName) {
+		return RayHistorySessionVolumeName
+	}
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s-%d", RayHistorySessionVolumeName, i)
+		if !checkIfVolumeExists(pod, candidate) {
+			return candidate
+		}
+	}
 }
 
 // addEmptyDir adds an emptyDir volume to the pod and a corresponding volume mount to the container

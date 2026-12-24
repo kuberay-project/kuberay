@@ -3400,6 +3400,51 @@ func TestCollectorInjectionCustomTempDir(t *testing.T) {
 		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
 		assert.True(t, checkIfVolumeMounted(&pod.Spec.Containers[utils.RayContainerIndex], "/mnt/ray"))
 	})
+
+	t.Run("in-tree autoscaling enabled with custom temp-dir does not collide with ray-logs", func(t *testing.T) {
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray"}, nil, nil, nil)
+		cluster.Spec.EnableInTreeAutoscaling = new(true)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", true, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		collectorIdx := getCollectorContainerIndex(pod)
+		require.NotEqual(t, -1, collectorIdx)
+		assert.True(t, checkIfVolumeMounted(&pod.Spec.Containers[utils.RayContainerIndex], RayLogVolumeMountPath))
+		assert.True(t, checkIfVolumeMounted(&pod.Spec.Containers[utils.RayContainerIndex], "/mnt/ray"))
+		assert.Equal(t, RayHistorySessionVolumeName, pod.Spec.Containers[collectorIdx].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[collectorIdx].VolumeMounts[0].MountPath)
+		rayTmpEnv, ok := utils.EnvVarByName(RayTmpRootEnvVar, pod.Spec.Containers[collectorIdx].Env)
+		require.True(t, ok)
+		assert.Equal(t, "/mnt/ray", rayTmpEnv.Value)
+	})
+
+	t.Run("dangling Ray volumeMount without backing Volume falls back to emptyDir", func(t *testing.T) {
+		mounts := []corev1.VolumeMount{
+			{Name: "missing-volume", MountPath: "/mnt"},
+		}
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray"}, nil, mounts, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		assert.Equal(t, RayLogVolumeName, pod.Spec.Containers[1].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+		assert.True(t, utils.VolumeExists(RayLogVolumeName, pod.Spec.Volumes))
+	})
+
+	t.Run("existing ray-logs and ray-history-session volumes get suffixed volume name", func(t *testing.T) {
+		volumes := []corev1.Volume{
+			{Name: RayLogVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: RayHistorySessionVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		}
+		cluster := newCluster(map[string]string{TempDirParamKey: "/mnt/ray"}, volumes, nil, nil)
+		tpl := DefaultHeadPodTemplate(ctx, *cluster, cluster.Spec.HeadGroupSpec, "pod-head", "6379")
+		pod := BuildPod(ctx, tpl, rayv1.HeadNode, cluster.Spec.HeadGroupSpec.RayStartParams, "6379", false, utils.RayClusterCRD, fqdnRayIP, nil, "")
+
+		wantVol := RayHistorySessionVolumeName + "-2"
+		assert.True(t, utils.VolumeExists(wantVol, pod.Spec.Volumes))
+		assert.Equal(t, wantVol, pod.Spec.Containers[1].VolumeMounts[0].Name)
+		assert.Equal(t, "/mnt/ray", pod.Spec.Containers[1].VolumeMounts[0].MountPath)
+	})
 }
 
 func TestBuildCollectorContainerSecurityContext(t *testing.T) {

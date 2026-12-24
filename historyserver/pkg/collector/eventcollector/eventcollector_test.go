@@ -691,9 +691,24 @@ func TestAtomicInt64Type(t *testing.T) {
 }
 
 func TestNewEventCollectorDefaultDataDirUsesRayTmpRoot(t *testing.T) {
-	customRoot := filepath.Join(t.TempDir(), "custom-ray")
-	t.Setenv("RAY_TMP_ROOT", customRoot)
+	t.Run("default RAY_TMP_ROOT", func(t *testing.T) {
+		t.Setenv("RAY_TMP_ROOT", "")
+		ec := NewEventCollector(&mockWriter{}, "history", "/tmp/ray/session_latest", "node-1", "cluster", "ns", "session_abc", "", "", Options{})
+		assert.Equal(t, filepath.Join("/tmp/ray", "event-data"), ec.dataDir)
+	})
 
-	ec := NewEventCollector(&mockWriter{}, "history", filepath.Join(customRoot, "session_latest"), "node-1", "cluster", "ns", "session_abc", "", "", Options{})
-	assert.Equal(t, filepath.Join(customRoot, "event-data"), ec.dataDir)
+	t.Run("custom RAY_TMP_ROOT", func(t *testing.T) {
+		customRoot := filepath.Join(t.TempDir(), "custom-ray")
+		t.Setenv("RAY_TMP_ROOT", customRoot)
+		ec := NewEventCollector(&mockWriter{}, "history", filepath.Join(customRoot, "session_latest"), "node-1", "cluster", "ns", "session_abc", "", "", Options{})
+		assert.Equal(t, filepath.Join(customRoot, "event-data"), ec.dataDir)
+	})
+
+	t.Run("explicit DataDir overrides RAY_TMP_ROOT", func(t *testing.T) {
+		customRoot := filepath.Join(t.TempDir(), "custom-ray")
+		explicitDir := filepath.Join(t.TempDir(), "explicit-events")
+		t.Setenv("RAY_TMP_ROOT", customRoot)
+		ec := NewEventCollector(&mockWriter{}, "history", filepath.Join(customRoot, "session_latest"), "node-1", "cluster", "ns", "session_abc", "", "", Options{DataDir: explicitDir})
+		assert.Equal(t, explicitDir, ec.dataDir)
+	})
 }
