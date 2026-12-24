@@ -275,3 +275,34 @@ func TestIsPodScaledTimeout(t *testing.T) {
 	result = exp.isPodScaled(ctx, rp)
 	assert.True(t, result)
 }
+
+func TestDeleteStartedObservesCacheWithoutWaitingForFinalizers(t *testing.T) {
+	ctx := context.Background()
+	pod := getTestPod()[0]
+	pod.Finalizers = []string{"test.example/hold-deletion"}
+	fakeClient := clientFake.NewClientBuilder().WithObjects(&pod).Build()
+	exp := NewRayClusterScaleExpectation(fakeClient)
+	exp.ExpectScalePod(pod.Namespace, "cluster", "workers", pod.Name, DeleteStarted)
+	assert.False(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", "workers"), "a stale pre-deletion cache must block reconciliation")
+	require.NoError(t, fakeClient.Delete(ctx, &pod))
+	assert.True(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", "workers"), "observing Terminating allows capacity accounting to resume")
+
+	// Existing Delete expectations still wait for the object to disappear.
+	exp.ExpectScalePod(pod.Namespace, "cluster", HeadGroup, pod.Name, Delete)
+	assert.False(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", HeadGroup))
+
+	// A pending Create expectation must still block the worker group.
+	exp.ExpectScalePod(pod.Namespace, "cluster", "workers", pod.Name, DeleteStarted)
+	exp.ExpectScalePod(pod.Namespace, "cluster", "workers", "new-worker", Create)
+	assert.False(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", "workers"))
+	newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new-worker", Namespace: pod.Namespace}}
+	require.NoError(t, fakeClient.Create(ctx, newPod))
+	assert.True(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", "workers"))
+
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(&pod), &pod))
+	pod.Finalizers = nil
+	require.NoError(t, fakeClient.Update(ctx, &pod))
+	assert.True(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", HeadGroup))
+	exp.ExpectScalePod(pod.Namespace, "cluster", "workers", pod.Name, DeleteStarted)
+	assert.True(t, exp.IsSatisfied(ctx, pod.Namespace, "cluster", "workers"), "NotFound also satisfies DeleteStarted")
+}
