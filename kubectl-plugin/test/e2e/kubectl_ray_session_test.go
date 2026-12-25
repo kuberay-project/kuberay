@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gbytes"
 )
 
 var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
@@ -45,9 +47,9 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 
 		// Send a request to localhost:8265, it should succeed
 		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
+			_, err := exec.CommandContext(ctx, "curl", "--fail", "http://localhost:8265").CombinedOutput()
 			return err
-		}, 3*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+		}, 30*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
 		pgid, err := syscall.Getpgid(cmd.Process.Pid)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -88,9 +90,9 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 
 		// Send a request to localhost:8265, it should succeed
 		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
+			_, err := exec.CommandContext(ctx, "curl", "--fail", "http://localhost:8265").CombinedOutput()
 			return err
-		}, 3*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+		}, 30*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
 
 		// Get the current head pod name
 		cmd := exec.Command("kubectl", "get", "--namespace", namespace, "raycluster/raycluster-kuberay", "-o", "jsonpath={.status.head.podName}")
@@ -132,9 +134,40 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 
 		// Send a request to localhost:8265, it should succeed
 		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
+			_, err := exec.CommandContext(ctx, "curl", "--fail", "http://localhost:8265").CombinedOutput()
 			return err
 		}, 60*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+	})
+
+	It("should only accept requests for its own Ray cluster, and fail when the port is taken", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, "kubectl", "ray", "session", "--namespace", namespace, "raycluster-kuberay")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		output := gbytes.NewBuffer()
+		cmd.Stdout = output
+		Expect(cmd.Start()).To(Succeed())
+		defer cleanUpCmdProcessAndCheckPortForwarding(cmd)
+
+		Eventually(output, 30*time.Second).Should(gbytes.Say("Port forwarding is ready"))
+		url := regexp.MustCompile(`http://\S+\.localhost:8265`).FindString(string(output.Contents()))
+		curlStatus := func(args ...string) string {
+			args = append([]string{"-s", "-o", "/dev/null", "-w", "%{http_code}"}, args...)
+			status, err := exec.CommandContext(ctx, "curl", args...).Output()
+			Expect(err).NotTo(HaveOccurred())
+			return string(status)
+		}
+
+		Expect(curlStatus(url)).To(Equal("200"))
+		Expect(curlStatus("http://localhost:8265")).To(Equal("200"), "command-line tools can use localhost")
+		Expect(curlStatus("-H", "Cookie: ray-authentication-token=other", "http://localhost:8265")).To(Equal("421"))
+		Expect(curlStatus("-H", "Sec-Fetch-Mode: navigate", "http://localhost:8265")).To(Equal("421"))
+		Expect(curlStatus("http://other.ns.0123456789.localhost:8265")).To(Equal("421"))
+
+		secondOutput, err := exec.CommandContext(ctx, "kubectl", "ray", "session", "--namespace", namespace, "raycluster-kuberay").CombinedOutput()
+		Expect(err).To(HaveOccurred())
+		Expect(string(secondOutput)).To(ContainSubstring("address already in use"))
 	})
 
 	It("should not succeed", func() {
@@ -167,7 +200,7 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 		}()
 
 		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
+			_, err := exec.CommandContext(ctx, "curl", "--fail", "http://localhost:8265").CombinedOutput()
 			return err
 		}, 30*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
 
