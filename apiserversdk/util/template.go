@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"strings"
 
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
@@ -24,6 +24,13 @@ func NewComputeTemplateMiddleware(clientManager manager.ClientManagerInterface) 
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			namespace := r.PathValue("namespace")
 
+			mediaType, err := parseSupportedMediaType(r.Header.Values("Content-Type"))
+			if err != nil {
+				klog.Errorf("Unsupported Content-Type: %v", err)
+				http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+				return
+			}
+
 			// Read request body
 			bodyBytes, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -33,8 +40,7 @@ func NewComputeTemplateMiddleware(clientManager manager.ClientManagerInterface) 
 			defer r.Body.Close()
 
 			// Convert request body to Golang Map object
-			contentType := r.Header.Get("Content-Type")
-			requestMap, err := convertRequestBodyToMap(bodyBytes, contentType)
+			requestMap, err := convertRequestBodyToMap(bodyBytes, mediaType)
 			if err != nil {
 				klog.Errorf("Failed to convert request body to map: %v", err)
 				http.Error(w, "Failed to convert request body to Golang map object", http.StatusBadRequest)
@@ -128,21 +134,39 @@ func NewComputeTemplateMiddleware(clientManager manager.ClientManagerInterface) 
 	}
 }
 
+func parseSupportedMediaType(contentTypes []string) (string, error) {
+	if len(contentTypes) != 1 {
+		return "", fmt.Errorf("Content-Type header must be application/json or application/yaml")
+	}
+
+	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
+	if err != nil {
+		return "", fmt.Errorf("invalid Content-Type header %q: %w", contentTypes[0], err)
+	}
+
+	switch mediaType {
+	case "application/json", "application/yaml":
+		return mediaType, nil
+	default:
+		return "", fmt.Errorf("unsupported Content-Type %q: expected application/json or application/yaml", mediaType)
+	}
+}
+
 // Convert the request body to map, handling both JSON and YAML formats
-func convertRequestBodyToMap(requestBody []byte, contentType string) (map[string]any, error) {
+func convertRequestBodyToMap(requestBody []byte, mediaType string) (map[string]any, error) {
 	var requestMap map[string]any
 
-	// Check content type to determine format
-	if strings.Contains(contentType, "application/json") {
+	switch mediaType {
+	case "application/json":
 		if err := json.Unmarshal(requestBody, &requestMap); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal JSON: %w", err)
 		}
-	} else if strings.Contains(contentType, "application/yaml") {
+	case "application/yaml":
 		if err := yaml.Unmarshal(requestBody, &requestMap); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal YAML: %w", err)
 		}
-	} else {
-		return nil, fmt.Errorf("Cannot unmarshal content type that's not JSON or YAML: %s", contentType)
+	default:
+		return nil, fmt.Errorf("cannot unmarshal content type that's not JSON or YAML: %s", mediaType)
 	}
 
 	return requestMap, nil
