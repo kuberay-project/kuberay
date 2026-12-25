@@ -75,6 +75,7 @@ const (
 	JobDeploymentStatusTransitionGracePeriodExceeded JobFailedReason = "JobDeploymentStatusTransitionGracePeriodExceeded"
 	JobStatusCheckTimeoutExceeded                    JobFailedReason = "JobStatusCheckTimeoutExceeded"
 	ValidationFailed                                 JobFailedReason = "ValidationFailed"
+	SelectedRayClusterSuspended                      JobFailedReason = "SelectedRayClusterSuspended"
 	// HeadPodFailed is set when the associated RayCluster reports the HeadPodFailed condition.
 	HeadPodFailed JobFailedReason = "HeadPodFailed"
 )
@@ -390,6 +391,7 @@ type RayJob struct {
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
 	Spec RayJobSpec `json:"spec,omitempty"`
+	// Status is the most recently observed state of the RayJob.
 	// +optional
 	Status RayJobStatus `json:"status,omitempty"`
 }

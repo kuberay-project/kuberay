@@ -1,0 +1,25 @@
+# Configuration for Gemini Code Assist pull request reviews.
+# Reference: https://docs.cloud.google.com/gemini/docs/code-review/customize-repo-review
+have_fun: false
+code_review:
+  disable: false
+  comment_severity_threshold: MEDIUM
+  max_review_comments: -1
+  pull_request_opened:
+    help: false
+    summary: false
+    code_review: true
+    include_drafts: true
+# Generated files. Review the sources they are generated from instead.
+ignore_patterns:
+- "**/go.sum"
+- "**/zz_generated.*.go"
+- "**/*.pb.go"
+- "**/*.pb.gw.go"
+- "proto/swagger/**"
+- "apiserver/pkg/swagger/datafile.go"
+- "third_party/**"
+- "ray-operator/pkg/client/**"
+- "ray-operator/config/crd/bases/**"
+- "helm-chart/kuberay-operator/crds/**"
+- "docs/reference/api.md"
