@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
@@ -24,6 +25,8 @@ type Client interface {
 	RayClient() rayclient.Interface
 	// GetRayHeadSvcName retrieves the name of RayHead service for the given RayCluster, RayJob, or RayService.
 	GetRayHeadSvcName(ctx context.Context, namespace string, resourceType util.ResourceType, name string) (string, error)
+	// GetRayResourceUID retrieves the UID of the given RayCluster, RayJob, or RayService.
+	GetRayResourceUID(ctx context.Context, namespace string, resourceType util.ResourceType, name string) (types.UID, error)
 	GetKubeRayOperatorVersion(ctx context.Context) (string, error)
 	WaitRayClusterProvisioned(ctx context.Context, namespace, name string, timeout time.Duration) error
 }
@@ -112,6 +115,25 @@ func (c *k8sClient) GetRayHeadSvcName(ctx context.Context, namespace string, res
 	default:
 		return "", fmt.Errorf("unsupported resource type: %s", resourceType)
 	}
+}
+
+func (c *k8sClient) GetRayResourceUID(ctx context.Context, namespace string, resourceType util.ResourceType, name string) (types.UID, error) {
+	var obj metav1.Object
+	var err error
+	switch resourceType {
+	case util.RayCluster:
+		obj, err = c.RayClient().RayV1().RayClusters(namespace).Get(ctx, name, metav1.GetOptions{})
+	case util.RayJob:
+		obj, err = c.RayClient().RayV1().RayJobs(namespace).Get(ctx, name, metav1.GetOptions{})
+	case util.RayService:
+		obj, err = c.RayClient().RayV1().RayServices(namespace).Get(ctx, name, metav1.GetOptions{})
+	default:
+		return "", fmt.Errorf("unsupported resource type: %s", resourceType)
+	}
+	if err != nil {
+		return "", fmt.Errorf("unable to find %s %s: %w", resourceType, name, err)
+	}
+	return obj.GetUID(), nil
 }
 
 // WaitRayClusterProvisioned blocks until the RayCluster has a status condition with type=RayClusterProvisioned and status=true.
