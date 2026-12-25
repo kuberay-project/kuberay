@@ -114,6 +114,7 @@ func BuildJobSubmitCommand(rayJobInstance *rayv1.RayJob, submissionMode rayv1.Jo
 	entrypoint := strings.TrimSpace(rayJobInstance.Spec.Entrypoint)
 	entrypointNumCpus := rayJobInstance.Spec.EntrypointNumCpus
 	entrypointNumGpus := rayJobInstance.Spec.EntrypointNumGpus
+	entrypointMemory := rayJobInstance.Spec.EntrypointMemory
 	entrypointResources := rayJobInstance.Spec.EntrypointResources
 
 	// In K8sJobMode, we need to avoid submitting the job twice, since the job submitter might retry.
@@ -200,6 +201,10 @@ func BuildJobSubmitCommand(rayJobInstance *rayv1.RayJob, submissionMode rayv1.Jo
 
 	if entrypointNumGpus > 0 {
 		cmd = append(cmd, "--entrypoint-num-gpus", fmt.Sprintf("%f", entrypointNumGpus))
+	}
+
+	if entrypointMemory > 0 {
+		cmd = append(cmd, "--entrypoint-memory", strconv.FormatInt(entrypointMemory, 10))
 	}
 
 	if len(entrypointResources) > 0 {

@@ -12,6 +12,7 @@ spec:
       counter_name: "test_counter"
   entrypointNumCpus: 2
   entrypointNumGpus: 0.5
+  entrypointMemory: 1073741824 # 1 GiB, in bytes
   entrypointResources: "{\"resource1\": 1, \"resource2\": 2}"
 
   # Suspend specifies whether the RayJob controller should create a RayCluster instance.
@@ -106,5 +107,6 @@ data:
 
     assert total['CPU'] - available['CPU'] == 2, "Incorrect CPU assignment"
     assert total['GPU'] - available['GPU'] == 0.5, "Incorrect GPU assignment"
+    assert total['memory'] - available['memory'] == 1073741824, "Incorrect memory assignment"
     assert total['resource1'] - available['resource1'] == 1.0, "Incorrect Resource1 assignment"
     assert total['resource2'] - available['resource2'] == 2.0, "Incorrect Resource2 assignment"

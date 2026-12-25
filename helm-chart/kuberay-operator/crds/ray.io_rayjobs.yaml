@@ -131,6 +131,10 @@ spec:
                   rule: ((has(self.onSuccess) && has(self.onFailure)) || has(self.deletionRules))
               entrypoint:
                 type: string
+              entrypointMemory:
+                format: int64
+                minimum: 0
+                type: integer
               entrypointNumCpus:
                 type: number
               entrypointNumGpus:

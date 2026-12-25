@@ -276,6 +276,10 @@ type RayJobSpec struct {
 	// EntrypointNumGpus specifies the number of gpus to reserve for the entrypoint command.
 	// +optional
 	EntrypointNumGpus float32 `json:"entrypointNumGpus,omitempty"`
+	// EntrypointMemory specifies the amount of memory, in bytes, to reserve for the entrypoint command.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	EntrypointMemory int64 `json:"entrypointMemory,omitempty"`
 	// TTLSecondsAfterFinished is the TTL to clean up RayCluster.
 	// It's only working when ShutdownAfterJobFinishes set to true.
 	// +kubebuilder:default:=0
