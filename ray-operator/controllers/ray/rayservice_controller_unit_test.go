@@ -3256,6 +3256,56 @@ func TestReconcileServe_SkipConfigUpdateDuringRollback(t *testing.T) {
 		},
 	}
 
+	activeHeadPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "active-cluster-head-xyz",
+			Namespace: namespace,
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "active-cluster",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "ray-head",
+					Ports: []corev1.ContainerPort{
+						{Name: utils.DashboardPortName, ContainerPort: 8265},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.1",
+		},
+	}
+
+	pendingHeadPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pending-cluster-head-xyz",
+			Namespace: namespace,
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "pending-cluster",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "ray-head",
+					Ports: []corev1.ContainerPort{
+						{Name: utils.DashboardPortName, ContainerPort: 8265},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.2",
+		},
+	}
+
 	activeServiceName, _ := utils.GenerateHeadServiceName(utils.RayClusterCRD, rayv1.RayClusterSpec{}, "active-cluster")
 	activeService := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: activeServiceName, Namespace: namespace},
@@ -3310,7 +3360,7 @@ func TestReconcileServe_SkipConfigUpdateDuringRollback(t *testing.T) {
 
 			fakeClient := clientFake.NewClientBuilder().
 				WithScheme(newScheme).
-				WithRuntimeObjects(activeCluster, pendingCluster, activeService, pendingService).
+				WithRuntimeObjects(activeCluster, pendingCluster, activeHeadPod, pendingHeadPod, activeService, pendingService).
 				Build()
 
 			fakeDashboardClient := &utils.FakeRayDashboardClient{}
@@ -3539,4 +3589,122 @@ func TestHandleSuspendObservedGeneration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(4), rayService.Status.ObservedGeneration)
 	})
+}
+
+func TestRayServiceIgnoresExternalNameHeadService(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	cluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a",
+			Namespace: "tenant-ray",
+			UID:       types.UID("cluster-a-uid"),
+		},
+		Status: rayv1.RayClusterStatus{
+			State: rayv1.Ready,
+			Conditions: []metav1.Condition{
+				{
+					Type:   string(rayv1.HeadPodReady),
+					Status: metav1.ConditionTrue,
+				},
+			},
+		},
+	}
+
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a-head-xyz",
+			Namespace: "tenant-ray",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "a",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: rayv1.GroupVersion.String(),
+					Kind:       "RayCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: ptr.To(true),
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "ray-head",
+					Ports: []corev1.ContainerPort{
+						{Name: utils.DashboardPortName, ContainerPort: 8265},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.244.0.36",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	externalNameSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a-head-svc",
+			Namespace: "tenant-ray",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "a",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: "v-head-svc.victim-ray.svc.cluster.local",
+			Ports: []corev1.ServicePort{
+				{Name: utils.DashboardPortName, Port: 8265},
+			},
+		},
+	}
+
+	rayService := &rayv1.RayService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cross-svc",
+			Namespace: "tenant-ray",
+		},
+		Spec: rayv1.RayServiceSpec{
+			ServeConfigV2: "applications: []",
+		},
+		Status: rayv1.RayServiceStatuses{
+			ActiveServiceStatus: rayv1.RayServiceStatus{
+				RayClusterName: cluster.Name,
+			},
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(cluster, headPod, externalNameSvc, rayService).
+		Build()
+
+	var dialedURL string
+	fakeDashboard := &utils.FakeRayDashboardClient{}
+	fakeDashboard.SetMultiApplicationStatuses(map[string]*utiltypes.ServeApplicationStatus{
+		"app1": {Status: rayv1.ApplicationStatusEnum.RUNNING},
+	})
+	reconciler := &RayServiceReconciler{
+		Client:       fakeClient,
+		Scheme:       newScheme,
+		Recorder:     &events.FakeRecorder{},
+		ServeConfigs: lru.New(10),
+		dashboardClientFunc: func(_ *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
+			dialedURL = url
+			return fakeDashboard, nil
+		},
+	}
+
+	_, _, err := reconciler.reconcileServe(context.Background(), rayService, cluster)
+	require.NoError(t, err)
+	assert.Equal(t, "10.244.0.36:8265", dialedURL, "operator must dial the head Pod IP, not the head Service DNS name")
 }

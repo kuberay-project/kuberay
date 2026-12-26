@@ -32,6 +32,7 @@ import (
 	schedulerinterface "github.com/ray-project/kuberay/ray-operator/controllers/ray/batchscheduler/interface"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/metrics/mocks"
 	utils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils/dashboardclient"
 	"github.com/ray-project/kuberay/ray-operator/pkg/client/clientset/versioned/scheme"
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
@@ -1841,6 +1842,347 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 			} else {
 				assert.True(t, ptr.Deref(gotCluster.Spec.WorkerGroupSpecs[0].Suspend, false))
 			}
+		})
+	}
+}
+
+func TestRayJobIgnoresExternalNameHeadService(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	cluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a",
+			Namespace: "tenant-ray",
+			UID:       types.UID("cluster-a-uid"),
+		},
+		Status: rayv1.RayClusterStatus{
+			State: rayv1.Ready,
+			Conditions: []metav1.Condition{
+				{
+					Type:   string(rayv1.HeadPodReady),
+					Status: metav1.ConditionTrue,
+				},
+			},
+		},
+	}
+
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a-head-xyz",
+			Namespace: "tenant-ray",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "a",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: rayv1.GroupVersion.String(),
+					Kind:       "RayCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: ptr.To(true),
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "ray-head",
+					Ports: []corev1.ContainerPort{
+						{Name: utils.DashboardPortName, ContainerPort: 8265},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.244.0.36",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	externalNameSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a-head-svc",
+			Namespace: "tenant-ray",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "a",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: "v-head-svc.victim-ray.svc.cluster.local",
+			Ports: []corev1.ServicePort{
+				{Name: utils.DashboardPortName, Port: 8265},
+			},
+		},
+	}
+
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "cross",
+			Namespace:  "tenant-ray",
+			Finalizers: []string{utils.RayJobStopJobFinalizer},
+		},
+		Spec: rayv1.RayJobSpec{
+			SubmissionMode:  rayv1.HTTPMode,
+			Entrypoint:      "echo hello",
+			ClusterSelector: map[string]string{utils.RayClusterLabelKey: "a"},
+		},
+		Status: rayv1.RayJobStatus{
+			JobId:               "cross-xh96g",
+			RayClusterName:      "a",
+			JobDeploymentStatus: rayv1.JobDeploymentStatusInitializing,
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithStatusSubresource(rayJob, cluster).
+		WithObjects(cluster, headPod, externalNameSvc, rayJob).
+		Build()
+
+	var dialedURL string
+	fakeDashboard := &utils.FakeRayDashboardClient{}
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+		dashboardClientFunc: func(_ *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
+			dialedURL = url
+			return fakeDashboard, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace}}
+
+	// First reconcile transitions Initializing -> Running.
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	// Second reconcile in Running contacts the dashboard to check/submit the job.
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	assert.Equal(t, "10.244.0.36:8265", dialedURL, "operator must dial the head Pod IP, not the head Service DNS name")
+}
+
+func TestRayJobDeletionStopJobUsesLiveHeadPodIP(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	cluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a",
+			Namespace: "tenant-ray",
+			UID:       types.UID("cluster-a-uid"),
+		},
+	}
+
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "a-head-xyz",
+			Namespace: "tenant-ray",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:  "a",
+				utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: rayv1.GroupVersion.String(),
+					Kind:       "RayCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: ptr.To(true),
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "ray-head",
+					Ports: []corev1.ContainerPort{
+						{Name: utils.DashboardPortName, ContainerPort: 8265},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.244.0.42",
+		},
+	}
+
+	now := metav1.Now()
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "deleting-job",
+			Namespace:         "tenant-ray",
+			Finalizers:        []string{utils.RayJobStopJobFinalizer},
+			DeletionTimestamp: &now,
+		},
+		Spec: rayv1.RayJobSpec{
+			SubmissionMode:  rayv1.HTTPMode,
+			Entrypoint:      "echo hello",
+			ClusterSelector: map[string]string{utils.RayClusterLabelKey: "a"},
+		},
+		Status: rayv1.RayJobStatus{
+			JobId:               "deleting-job-1",
+			JobStatus:           rayv1.JobStatusRunning,
+			RayClusterName:      "a",
+			DashboardURL:        "v-head-svc.victim-ray.svc.cluster.local:8265",
+			JobDeploymentStatus: rayv1.JobDeploymentStatusRunning,
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithStatusSubresource(rayJob, cluster).
+		WithObjects(cluster, headPod, rayJob).
+		Build()
+
+	var dialedURL string
+	fakeDashboard := &utils.FakeRayDashboardClient{}
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+		dashboardClientFunc: func(_ *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
+			dialedURL = url
+			return fakeDashboard, nil
+		},
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace}}
+	_, err := reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	assert.Equal(t, "10.244.0.42:8265", dialedURL, "StopJob during deletion must dial the live head Pod IP, not Status.DashboardURL")
+}
+
+func TestRayJobStatusCheckTimeoutWhenHeadPodMissingOrNoIP(t *testing.T) {
+	t.Setenv(utils.RAYJOB_STATUS_CHECK_TIMEOUT_SECONDS, "1")
+
+	tests := []struct {
+		name    string
+		headPod *corev1.Pod
+	}{
+		{
+			name:    "missing head pod",
+			headPod: nil,
+		},
+		{
+			name: "pending head pod without PodIP",
+			headPod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "a-head-pending",
+					Namespace: "tenant-ray",
+					Labels: map[string]string{
+						utils.RayClusterLabelKey:  "a",
+						utils.RayNodeTypeLabelKey: string(rayv1.HeadNode),
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: rayv1.GroupVersion.String(),
+							Kind:       "RayCluster",
+							Name:       "a",
+							UID:        types.UID("cluster-a-uid"),
+							Controller: ptr.To(true),
+						},
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "ray-head"}},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending,
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			newScheme := runtime.NewScheme()
+			require.NoError(t, rayv1.AddToScheme(newScheme))
+			require.NoError(t, corev1.AddToScheme(newScheme))
+
+			cluster := &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "a",
+					Namespace: "tenant-ray",
+					UID:       types.UID("cluster-a-uid"),
+				},
+				Status: rayv1.RayClusterStatus{
+					State: rayv1.Ready,
+				},
+			}
+			rayJob := &rayv1.RayJob{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "running-job",
+					Namespace:  "tenant-ray",
+					Finalizers: []string{utils.RayJobStopJobFinalizer},
+				},
+				Spec: rayv1.RayJobSpec{
+					SubmissionMode:  rayv1.HTTPMode,
+					Entrypoint:      "echo hello",
+					ClusterSelector: map[string]string{utils.RayClusterLabelKey: "a"},
+				},
+				Status: rayv1.RayJobStatus{
+					JobId:               "running-job-1",
+					RayClusterName:      "a",
+					DashboardURL:        "a-head-svc.tenant-ray.svc.cluster.local:8265",
+					JobDeploymentStatus: rayv1.JobDeploymentStatusRunning,
+				},
+			}
+
+			builder := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithStatusSubresource(rayJob, cluster).
+				WithObjects(cluster, rayJob)
+			if tt.headPod != nil {
+				builder = builder.WithObjects(tt.headPod)
+			}
+			fakeClient := builder.Build()
+
+			reconciler := &RayJobReconciler{
+				Client:   fakeClient,
+				Scheme:   newScheme,
+				Recorder: events.NewFakeRecorder(10),
+				dashboardClientFunc: func(_ *rayv1.RayCluster, _ string) (dashboardclient.RayDashboardClientInterface, error) {
+					return &utils.FakeRayDashboardClient{}, nil
+				},
+			}
+
+			ctx := context.Background()
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: rayJob.Name, Namespace: rayJob.Namespace}}
+
+			// First reconcile records JobStatusCheckFailureStartTime in status.
+			_, err := reconciler.Reconcile(ctx, req)
+			require.NoError(t, err)
+
+			updated := &rayv1.RayJob{}
+			require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, updated))
+			require.NotNil(t, updated.Status.JobStatusCheckFailureStartTime)
+
+			// Backdate failure start time past the 1s timeout and reconcile again.
+			expired := metav1.NewTime(time.Now().Add(-5 * time.Second))
+			updated.Status.JobStatusCheckFailureStartTime = &expired
+			require.NoError(t, fakeClient.Status().Update(ctx, updated))
+
+			_, err = reconciler.Reconcile(ctx, req)
+			require.NoError(t, err)
+
+			require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, updated))
+			assert.Equal(t, rayv1.JobDeploymentStatusFailed, updated.Status.JobDeploymentStatus)
+			assert.Equal(t, rayv1.JobStatusCheckTimeoutExceeded, updated.Status.Reason)
 		})
 	}
 }

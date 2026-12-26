@@ -3,6 +3,8 @@ package utils
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -12,8 +14,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -2640,4 +2648,273 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+type fakeDashboardProxyManager struct {
+	manager.Manager
+	cli        client.Client
+	cfg        *rest.Config
+	httpClient *http.Client
+}
+
+func (f *fakeDashboardProxyManager) GetClient() client.Client {
+	return f.cli
+}
+
+func (f *fakeDashboardProxyManager) GetConfig() *rest.Config {
+	return f.cfg
+}
+
+func (f *fakeDashboardProxyManager) GetHTTPClient() *http.Client {
+	return f.httpClient
+}
+
+func TestFetchHeadPodDashboardURL(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	cluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-a",
+			Namespace: "tenant-ns",
+			UID:       types.UID("cluster-a-uid"),
+		},
+	}
+
+	makeOwnerRef := func(uid types.UID, controller bool) metav1.OwnerReference {
+		return metav1.OwnerReference{
+			APIVersion: rayv1.GroupVersion.String(),
+			Kind:       "RayCluster",
+			Name:       cluster.Name,
+			UID:        uid,
+			Controller: ptr.To(controller),
+		}
+	}
+
+	t.Run("IPv6 PodIP and custom dashboard container port", func(t *testing.T) {
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-a-head-ipv6",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(cluster.UID, true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name: "ray-head",
+						Ports: []corev1.ContainerPort{
+							{Name: DashboardPortName, ContainerPort: 18265},
+						},
+					},
+				},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "fd00:10:244::15",
+			},
+		}
+
+		cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(headPod).Build()
+		got, err := FetchHeadPodDashboardURL(context.Background(), cli, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, "[fd00:10:244::15]:18265", got)
+	})
+
+	t.Run("missing PodIP returns error", func(t *testing.T) {
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-a-head-noip",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(cluster.UID, true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+		}
+
+		cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(headPod).Build()
+		_, err := FetchHeadPodDashboardURL(context.Background(), cli, cluster)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no PodIP")
+	})
+
+	t.Run("rejects rogue non-controller-owned Pod with matching labels", func(t *testing.T) {
+		roguePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "rogue-head",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(types.UID("other-uid"), true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.99.0.1",
+			},
+		}
+
+		cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(roguePod).Build()
+		_, err := FetchHeadPodDashboardURL(context.Background(), cli, cluster)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "found 0")
+	})
+
+	t.Run("ignores rogue Pod when real controller-owned head Pod exists", func(t *testing.T) {
+		roguePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "rogue-head",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.99.0.1",
+			},
+		}
+		realHeadPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-a-head-real",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(cluster.UID, true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.244.0.7",
+			},
+		}
+
+		cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(roguePod, realHeadPod).Build()
+		got, err := FetchHeadPodDashboardURL(context.Background(), cli, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, "10.244.0.7:8265", got)
+	})
+
+	t.Run("uses custom dashboard-port from RayStartParams", func(t *testing.T) {
+		customCluster := cluster.DeepCopy()
+		customCluster.Spec.HeadGroupSpec.RayStartParams = map[string]string{
+			"dashboard-port": "9265",
+		}
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-a-head-custom-port",
+				Namespace: customCluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  customCluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(customCluster.UID, true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.244.0.50",
+			},
+		}
+
+		cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(headPod).Build()
+		got, err := FetchHeadPodDashboardURL(context.Background(), cli, customCluster)
+		require.NoError(t, err)
+		assert.Equal(t, "10.244.0.50:9265", got)
+	})
+}
+
+func TestGetRayDashboardClientFunc_UseKubernetesProxy(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	cluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-a",
+			Namespace: "tenant-ns",
+			UID:       types.UID("cluster-a-uid"),
+		},
+		Status: rayv1.RayClusterStatus{
+			Head: rayv1.HeadInfo{
+				ServiceName: "cluster-a-head-svc",
+			},
+		},
+	}
+
+	headPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-a-head-pod-1",
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				RayClusterLabelKey:  cluster.Name,
+				RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: rayv1.GroupVersion.String(),
+					Kind:       "RayCluster",
+					Name:       cluster.Name,
+					UID:        cluster.UID,
+					Controller: ptr.To(true),
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "ray-head",
+					Ports: []corev1.ContainerPort{
+						{Name: DashboardPortName, ContainerPort: 18265},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			PodIP: "10.244.0.10",
+		},
+	}
+
+	var receivedPath string
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"RUNNING"}`))
+	}))
+	defer apiServer.Close()
+
+	cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(cluster, headPod).Build()
+	mgr := &fakeDashboardProxyManager{
+		cli:        cli,
+		cfg:        &rest.Config{Host: apiServer.URL},
+		httpClient: apiServer.Client(),
+	}
+
+	clientFn := GetRayDashboardClientFunc(context.Background(), mgr, true)
+	dc, err := clientFn(cluster, "ignored-url:8265")
+	require.NoError(t, err)
+
+	_, err = dc.GetJobInfo(context.Background(), "job-1")
+	require.NoError(t, err)
+	assert.Equal(t, "/api/v1/namespaces/tenant-ns/pods/cluster-a-head-pod-1:18265/proxy/api/jobs/job-1", receivedPath)
+	assert.NotContains(t, receivedPath, "/services/")
 }

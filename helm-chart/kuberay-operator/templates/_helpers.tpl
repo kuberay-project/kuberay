@@ -242,6 +242,15 @@ rules:
   - ""
   resources:
   - pods/proxy
+  verbs:
+  - create
+  - delete
+  - get
+  - patch
+  - update
+- apiGroups:
+  - ""
+  resources:
   - services/status
   verbs:
   - get

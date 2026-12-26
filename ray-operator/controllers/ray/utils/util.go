@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"reflect"
@@ -1073,6 +1074,63 @@ func FetchHeadServiceURL(ctx context.Context, cli client.Client, rayCluster *ray
 	return headServiceURL, nil
 }
 
+// FetchHeadPodDashboardTarget resolves the RayCluster's head Pod and its dashboard container port.
+// When rayCluster.UID is set, only Pods controlled by rayCluster are considered.
+func FetchHeadPodDashboardTarget(ctx context.Context, cli client.Reader, rayCluster *rayv1.RayCluster) (*corev1.Pod, int32, error) {
+	if rayCluster == nil {
+		return nil, 0, errors.New("rayCluster is nil")
+	}
+
+	podList := &corev1.PodList{}
+	if err := cli.List(ctx, podList,
+		client.InNamespace(rayCluster.Namespace),
+		client.MatchingLabels{
+			RayClusterLabelKey:  rayCluster.Name,
+			RayNodeTypeLabelKey: string(rayv1.HeadNode),
+		},
+	); err != nil {
+		return nil, 0, err
+	}
+
+	var matched []*corev1.Pod
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if rayCluster.UID != "" && !metav1.IsControlledBy(pod, rayCluster) {
+			continue
+		}
+		matched = append(matched, pod)
+	}
+
+	if len(matched) != 1 {
+		return nil, 0, fmt.Errorf("expected 1 head Pod for RayCluster %s/%s, found %d", rayCluster.Namespace, rayCluster.Name, len(matched))
+	}
+
+	headPod := matched[0]
+	if len(headPod.Spec.Containers) <= RayContainerIndex {
+		return nil, 0, fmt.Errorf("head Pod %s/%s has no Ray container", headPod.Namespace, headPod.Name)
+	}
+
+	port := FindContainerPort(&headPod.Spec.Containers[RayContainerIndex], DashboardPortName, DefaultDashboardPort)
+	if rawPort, ok := rayCluster.Spec.HeadGroupSpec.RayStartParams["dashboard-port"]; ok {
+		if parsed, err := strconv.ParseInt(rawPort, 10, 32); err == nil && parsed > 0 && parsed <= 65535 {
+			port = int32(parsed)
+		}
+	}
+	return headPod, port, nil
+}
+
+// FetchHeadPodDashboardURL returns the direct host:port address for the RayCluster's head Pod dashboard.
+func FetchHeadPodDashboardURL(ctx context.Context, cli client.Reader, rayCluster *rayv1.RayCluster) (string, error) {
+	headPod, port, err := FetchHeadPodDashboardTarget(ctx, cli, rayCluster)
+	if err != nil {
+		return "", err
+	}
+	if headPod.Status.PodIP == "" {
+		return "", fmt.Errorf("head Pod %s/%s has no PodIP", headPod.Namespace, headPod.Name)
+	}
+	return net.JoinHostPort(headPod.Status.PodIP, strconv.Itoa(int(port))), nil
+}
+
 func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKubernetesProxy bool) func(rayCluster *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
 	return func(rayCluster *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
 		dashboardClient := &dashboardclient.RayDashboardClient{}
@@ -1107,18 +1165,19 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 		dashboardURL := fmt.Sprintf("http://%s", url)
 
 		if useKubernetesProxy {
-			var err error
-			headSvcName := rayCluster.Status.Head.ServiceName
-			if headSvcName == "" {
-				headSvcName, err = GenerateHeadServiceName(RayClusterCRD, rayCluster.Spec, rayCluster.Name)
-				if err != nil {
-					err = fmt.Errorf("failed to construct Ray dashboard client: %w", err)
-					return nil, err
-				}
+			if mgr == nil {
+				return nil, errors.New("manager is nil when useKubernetesProxy is enabled")
+			}
+			if rayCluster == nil {
+				return nil, errors.New("rayCluster is nil when useKubernetesProxy is enabled")
+			}
+			headPod, port, err := FetchHeadPodDashboardTarget(ctx, mgr.GetClient(), rayCluster)
+			if err != nil {
+				return nil, fmt.Errorf("failed to construct Ray dashboard client: %w", err)
 			}
 			// Use the manager transport for TLS and API server authentication.
 			httpClient.Transport = mgr.GetHTTPClient().Transport
-			dashboardURL = fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s:dashboard/proxy", mgr.GetConfig().Host, rayCluster.Namespace, headSvcName)
+			dashboardURL = fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%d/proxy", mgr.GetConfig().Host, headPod.Namespace, headPod.Name, port)
 		}
 		dashboardClient.InitClient(httpClient, dashboardURL, authToken)
 
