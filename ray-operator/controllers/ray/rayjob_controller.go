@@ -72,6 +72,7 @@ func NewRayJobReconciler(ctx context.Context, mgr manager.Manager, options RayJo
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=pods/status,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=pods/proxy,verbs=get;update;patch;create;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core,resources=services/proxy,verbs=get;update;patch;create
@@ -118,13 +119,11 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			rayClusterInstance := &rayv1.RayCluster{}
 			if err := r.Get(ctx, rayClusterNamespacedName, rayClusterInstance); err != nil {
 				logger.Error(err, "Failed to get RayCluster")
-			}
-
-			rayDashboardClient, err := r.dashboardClientFunc(rayClusterInstance, rayJobInstance.Status.DashboardURL)
-			if err != nil {
-				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
-			}
-			if err := rayDashboardClient.StopJob(ctx, rayJobInstance.Status.JobId); err != nil {
+			} else if clientURL, err := utils.FetchHeadPodDashboardURL(ctx, r.Client, rayClusterInstance); err != nil {
+				logger.Error(err, "Failed to get head Pod dashboard URL for RayJob deletion")
+			} else if rayDashboardClient, err := r.dashboardClientFunc(rayClusterInstance, clientURL); err != nil {
+				logger.Error(err, "Failed to construct Ray dashboard client for RayJob deletion")
+			} else if err := rayDashboardClient.StopJob(ctx, rayJobInstance.Status.JobId); err != nil {
 				logger.Error(err, "Failed to stop job for RayJob")
 			}
 		}
@@ -306,8 +305,20 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		}
 
 		// Check the current status of ray jobs
-		rayDashboardClient, err := r.dashboardClientFunc(rayClusterInstance, rayJobInstance.Status.DashboardURL)
+		clientURL, err := utils.FetchHeadPodDashboardURL(ctx, r.Client, rayClusterInstance)
 		if err != nil {
+			logger.Error(err, "Failed to get head Pod dashboard URL", "RayCluster", rayClusterInstance.Name)
+			if recordJobStatusCheckFailure(ctx, rayJobInstance, err) {
+				break
+			}
+			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+		}
+		rayDashboardClient, err := r.dashboardClientFunc(rayClusterInstance, clientURL)
+		if err != nil {
+			logger.Error(err, "Failed to construct Ray dashboard client", "RayCluster", rayClusterInstance.Name)
+			if recordJobStatusCheckFailure(ctx, rayJobInstance, err) {
+				break
+			}
 			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
 		}
 

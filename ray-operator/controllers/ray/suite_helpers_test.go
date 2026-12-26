@@ -294,6 +294,10 @@ func updateHeadPodToPhaseAndConditions(ctx context.Context, rayClusterName strin
 	headPod := headPods.Items[0]
 	headPod.Status.Phase = phase
 	headPod.Status.Conditions = conditions
+	// envtest has no kubelet to assign PodIP, which FetchHeadPodDashboardURL requires.
+	if phase == corev1.PodRunning && headPod.Status.PodIP == "" {
+		headPod.Status.PodIP = "127.0.0.1"
+	}
 	err := k8sClient.Status().Update(ctx, &headPod)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "Failed to update head Pod status to not ready")
 }
