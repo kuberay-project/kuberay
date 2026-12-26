@@ -2093,7 +2093,7 @@ func (r *RayServiceReconciler) reconcileServe(ctx context.Context, rayServiceIns
 				return false, serveApplications, err
 			}
 			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.UpdatedServeTargetCapacity), string(utils.UpdateAction),
-				"Updated target_capacity of serve applications to to the RayCluster %s/%s", rayClusterInstance.Namespace, rayClusterInstance.Name)
+				"Updated target_capacity of serve applications to the RayCluster %s/%s", rayClusterInstance.Namespace, rayClusterInstance.Name)
 		}
 	}
 
