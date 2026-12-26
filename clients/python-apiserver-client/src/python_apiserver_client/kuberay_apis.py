@@ -39,8 +39,9 @@ class KubeRayAPIs:
         :param wait_interval: wait interval
         """
         self.base = server_url
+        self._headers = _headers.copy()
         if token is not None:
-            _headers["Authorization"] = token
+            self._headers["Authorization"] = token
         self.wait_interval = wait_interval
         self.api_base = "/apis/v1/"
 
@@ -54,7 +55,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + "compute_templates"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         # Check execution status
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
@@ -71,7 +72,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{ns}/compute_templates"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         # Check execution status
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
@@ -89,7 +90,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{ns}/compute_templates/{name}"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         # Check execution status
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
@@ -105,7 +106,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{template.namespace}/compute_templates"
-        response = requests.post(url, json=template.to_dict(), headers=_headers, timeout=TIMEOUT)
+        response = requests.post(url, json=template.to_dict(), headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"]
         return response.status_code, None
@@ -121,7 +122,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{ns}/compute_templates/{name}"
-        response = requests.delete(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.delete(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"]
         return response.status_code, None
@@ -136,7 +137,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + "clusters"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         # Check execution status
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
@@ -153,7 +154,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{ns}/clusters"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         # Check execution status
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
@@ -171,7 +172,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{ns}/clusters/{name}"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         # Check execution status
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
@@ -187,7 +188,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{cluster.namespace}/clusters"
-        response = requests.post(url, json=cluster.to_dict(), headers=_headers, timeout=TIMEOUT)
+        response = requests.post(url, json=cluster.to_dict(), headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"]
         return response.status_code, None
@@ -268,7 +269,7 @@ class KubeRayAPIs:
         """
         # Execute HTTP request
         url = self.base + self.api_base + f"namespaces/{ns}/clusters/{name}"
-        response = requests.delete(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.delete(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"]
         return response.status_code, None
@@ -285,7 +286,7 @@ class KubeRayAPIs:
             submission id
         """
         url = self.base + self.api_base + f"namespaces/{ns}/jobsubmissions/{name}"
-        response = requests.post(url, json=job_request.to_dict(), headers=_headers, timeout=TIMEOUT)
+        response = requests.post(url, json=job_request.to_dict(), headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
         return response.status_code, None, response.json()["submissionId"]
@@ -302,7 +303,7 @@ class KubeRayAPIs:
             RayJobInfo object
         """
         url = self.base + self.api_base + f"namespaces/{ns}/jobsubmissions/{name}/{sid}"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
         return response.status_code, None, RayJobInfo(response.json())
@@ -318,7 +319,7 @@ class KubeRayAPIs:
             list of RayJobInfo object
         """
         url = self.base + self.api_base + f"namespaces/{ns}/jobsubmissions/{name}"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
         infos = response.json().get("submissions", None)
@@ -338,7 +339,7 @@ class KubeRayAPIs:
             log
         """
         url = self.base + self.api_base + f"namespaces/{ns}/jobsubmissions/{name}/log/{sid}"
-        response = requests.get(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.get(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"], None
         return response.status_code, None, response.json().get("log", "")
@@ -354,7 +355,7 @@ class KubeRayAPIs:
             message - only returned if http return code is not equal to 200
         """
         url = self.base + self.api_base + f"namespaces/{ns}/jobsubmissions/{name}/{sid}"
-        response = requests.post(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.post(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"]
         return response.status_code, None
@@ -370,7 +371,7 @@ class KubeRayAPIs:
             message - only returned if http return code is not equal to 200
         """
         url = self.base + self.api_base + f"namespaces/{ns}/jobsubmissions/{name}/{sid}"
-        response = requests.delete(url, headers=_headers, timeout=TIMEOUT)
+        response = requests.delete(url, headers=self._headers, timeout=TIMEOUT)
         if response.status_code // 100 != 2:
             return response.status_code, response.json()["message"]
         return response.status_code, None
