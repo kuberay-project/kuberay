@@ -535,6 +535,16 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 		}
 	}
 
+	// Extend this request's write deadline if live proxy timeout exceeds server WriteTimeout.
+	if srv, ok := req.Request.Context().Value(http.ServerContextKey).(*http.Server); ok && srv.WriteTimeout > 0 && s.httpClient != nil && s.httpClient.Timeout > 0 {
+		if targetTimeout := s.httpClient.Timeout + 5*time.Second; targetTimeout > srv.WriteTimeout {
+			rc := http.NewResponseController(resp.ResponseWriter)
+			if err := rc.SetWriteDeadline(time.Now().Add(targetTimeout)); err != nil {
+				logrus.Warnf("Failed to extend write deadline for proxied request %s: %v", targetURL, err)
+			}
+		}
+	}
+
 	// Send the proxy request to the target URL.
 	remoteResp, err := s.httpClient.Do(proxyReq)
 	if err != nil {
