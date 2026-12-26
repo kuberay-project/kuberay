@@ -3627,7 +3627,7 @@ func TestRayServiceIgnoresExternalNameHeadService(t *testing.T) {
 					Kind:       "RayCluster",
 					Name:       cluster.Name,
 					UID:        cluster.UID,
-					Controller: ptr.To(true),
+					Controller: new(true),
 				},
 			},
 		},

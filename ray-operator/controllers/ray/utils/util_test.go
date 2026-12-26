@@ -2688,7 +2688,7 @@ func TestFetchHeadPodDashboardURL(t *testing.T) {
 			Kind:       "RayCluster",
 			Name:       cluster.Name,
 			UID:        uid,
-			Controller: ptr.To(controller),
+			Controller: new(controller),
 		}
 	}
 
@@ -2874,7 +2874,7 @@ func TestGetRayDashboardClientFunc_UseKubernetesProxy(t *testing.T) {
 					Kind:       "RayCluster",
 					Name:       cluster.Name,
 					UID:        cluster.UID,
-					Controller: ptr.To(true),
+					Controller: new(true),
 				},
 			},
 		},

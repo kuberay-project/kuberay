@@ -251,14 +251,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - services/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
   - pods/resize
   verbs:
   - patch
@@ -289,6 +281,14 @@ rules:
   - services/proxy
   verbs:
   - create
+  - get
+  - patch
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - services/status
+  verbs:
   - get
   - patch
   - update
