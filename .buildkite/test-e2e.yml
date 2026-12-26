@@ -184,7 +184,13 @@
     - echo "KUBERAY_TEST_OUTPUT_DIR=$$KUBERAY_TEST_OUTPUT_DIR"
     - KUBERAY_TEST_TIMEOUT_SHORT=1m KUBERAY_TEST_TIMEOUT_MEDIUM=5m KUBERAY_TEST_TIMEOUT_LONG=10m KUBERAY_TEST_UPGRADE_IMAGE=v1.7.0 bash ../.buildkite/run-gotest.sh 30m ./test/e2eupgrade || TEST_EXIT_CODE=$$?
     # JUnit results are uploaded to Buildkite Test Engine by .buildkite/hooks/pre-exit
-    - if [ -n "$$TEST_EXIT_CODE" ]; then kubectl logs --tail -1 -l app.kubernetes.io/name=kuberay | tee $$KUBERAY_TEST_OUTPUT_DIR/kuberay-operator.log && cd $$KUBERAY_TEST_OUTPUT_DIR && find . -name "*.log" | tar -cf /artifact-mount/e2e-upgrade-log.tar -T -; exit 1; fi
+    - |
+      if [ -n "$$TEST_EXIT_CODE" ]; then
+        kubectl logs deployment/kuberay-operator --all-containers=true --prefix=true --tail=-1 > "$$KUBERAY_TEST_OUTPUT_DIR/kuberay-operator.log" 2>&1 || true
+        cat "$$KUBERAY_TEST_OUTPUT_DIR/kuberay-operator.log"
+        cd "$$KUBERAY_TEST_OUTPUT_DIR" && find . -name "*.log" | tar -cf /artifact-mount/e2e-upgrade-log.tar -T -
+        exit "$$TEST_EXIT_CODE"
+      fi
     - echo "--- END:e2e Operator upgrade (v1.6.2 to v1.7.0 operator) tests finished"
 
 - label: 'Test Apiserver E2E (nightly operator)'
