@@ -315,7 +315,7 @@ func TestRayCronJobReconcile_MissedSchedulesScheduleOnlyLatest(t *testing.T) {
 
 	cronSchedule := "*/5 * * * *" // Every 5 minutes
 	lastScheduleTime := metav1.NewTime(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
-	fakeCurrTime := time.Date(2024, 1, 1, 0, 22, 30, 0, time.UTC)
+	fakeCurrTime := time.Date(2024, 1, 1, 0, 20, 0, 0, time.UTC)
 
 	rayCronJob := rayCronJobTemplate("test-cronjob", "default", cronSchedule)
 	rayCronJob.Status.LastScheduleTime = &lastScheduleTime
