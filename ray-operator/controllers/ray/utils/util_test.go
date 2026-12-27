@@ -2840,6 +2840,51 @@ func TestFetchHeadPodDashboardURL(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "10.244.0.50:9265", got)
 	})
+
+	t.Run("skips terminating head Pod when active head Pod exists", func(t *testing.T) {
+		now := metav1.Now()
+		terminatingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "cluster-a-head-old",
+				Namespace:         cluster.Namespace,
+				DeletionTimestamp: &now,
+				Finalizers:        []string{"test-finalizer"},
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(cluster.UID, true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.244.0.10",
+			},
+		}
+		activePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-a-head-new",
+				Namespace: cluster.Namespace,
+				Labels: map[string]string{
+					RayClusterLabelKey:  cluster.Name,
+					RayNodeTypeLabelKey: string(rayv1.HeadNode),
+				},
+				OwnerReferences: []metav1.OwnerReference{makeOwnerRef(cluster.UID, true)},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "ray-head"}},
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.244.0.11",
+			},
+		}
+
+		cli := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(terminatingPod, activePod).Build()
+		got, err := FetchHeadPodDashboardURL(context.Background(), cli, cluster)
+		require.NoError(t, err)
+		assert.Equal(t, "10.244.0.11:8265", got)
+	})
 }
 
 func TestGetRayDashboardClientFunc_UseKubernetesProxy(t *testing.T) {

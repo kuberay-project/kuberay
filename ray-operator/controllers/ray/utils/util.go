@@ -1095,7 +1095,7 @@ func FetchHeadPodDashboardTarget(ctx context.Context, cli client.Reader, rayClus
 	var matched []*corev1.Pod
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		if rayCluster.UID != "" && !metav1.IsControlledBy(pod, rayCluster) {
+		if (rayCluster.UID != "" && !metav1.IsControlledBy(pod, rayCluster)) || pod.DeletionTimestamp != nil {
 			continue
 		}
 		matched = append(matched, pod)

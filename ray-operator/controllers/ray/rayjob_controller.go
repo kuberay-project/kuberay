@@ -311,7 +311,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			if recordJobStatusCheckFailure(ctx, rayJobInstance, err) {
 				break
 			}
-			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
 		}
 		rayDashboardClient, err := r.dashboardClientFunc(rayClusterInstance, clientURL)
 		if err != nil {
@@ -319,7 +319,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			if recordJobStatusCheckFailure(ctx, rayJobInstance, err) {
 				break
 			}
-			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
 		}
 
 		jobInfo, err := rayDashboardClient.GetJobInfo(ctx, rayJobInstance.Status.JobId)
