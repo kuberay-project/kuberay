@@ -26,8 +26,6 @@ import (
 const defaultDashboardAddress = "http://localhost:8265"
 
 func main() {
-	logrus.SetReportCaller(true)
-
 	role := ""
 	storageBackend := ""
 	rayClusterName := ""

@@ -33,6 +33,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/sirupsen/logrus"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
@@ -279,6 +280,20 @@ func NewWriter(c *types.RayCollectorConfig, jd map[string]any) (storage.StorageW
 	return New(config)
 }
 
+// newCreateBucketInput sets LocationConstraint from the client region, which SDK v1 did automatically.
+// It must be left unset for us-east-1.
+func newCreateBucketInput(bucketName, region string) *s3.CreateBucketInput {
+	input := &s3.CreateBucketInput{
+		Bucket: new(bucketName),
+	}
+	if region != "" && region != "us-east-1" {
+		input.CreateBucketConfiguration = &s3types.CreateBucketConfiguration{
+			LocationConstraint: s3types.BucketLocationConstraint(region),
+		}
+	}
+	return input
+}
+
 // TODO: refactor this
 func createBucketIfNotExists(s3Client *s3.Client, bucketName string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -296,9 +311,7 @@ func createBucketIfNotExists(s3Client *s3.Client, bucketName string) error {
 			case "NoSuchBucket", "NotFound", "404":
 				// Bucket doesn't exist, create it
 				logrus.Infof("Bucket %s does not exist, creating...", bucketName)
-				_, createErr := s3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-					Bucket: new(bucketName),
-				})
+				_, createErr := s3Client.CreateBucket(ctx, newCreateBucketInput(bucketName, s3Client.Options().Region))
 				if createErr != nil {
 					// Check if bucket already exists (race condition)
 					var createAPIErr interface{ ErrorCode() string }
@@ -322,9 +335,7 @@ func createBucketIfNotExists(s3Client *s3.Client, bucketName string) error {
 
 		// Try to create the bucket anyway (might be a permission issue for HeadBucket)
 		logrus.Infof("Attempting to create bucket %s...", bucketName)
-		_, createErr := s3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-			Bucket: new(bucketName),
-		})
+		_, createErr := s3Client.CreateBucket(ctx, newCreateBucketInput(bucketName, s3Client.Options().Region))
 		if createErr != nil {
 			var createAPIErr interface{ ErrorCode() string }
 			if errors.As(createErr, &createAPIErr) {
@@ -375,9 +386,12 @@ func createS3Client(ctx context.Context, c *config) (*s3.Client, error) {
 
 	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.UsePathStyle = aws.ToBool(c.S3ForcePathStyle)
-		o.EndpointOptions.DisableHTTPS = aws.ToBool(c.DisableSSL)
+		disableSSL := aws.ToBool(c.DisableSSL)
 		if c.S3Endpoint != "" {
-			o.BaseEndpoint = new(resolveEndpoint(c.S3Endpoint, aws.ToBool(c.DisableSSL)))
+			// Don't set DisableHTTPS here: it would downgrade an explicit "https://" endpoint to HTTP.
+			o.BaseEndpoint = new(resolveEndpoint(c.S3Endpoint, disableSSL))
+		} else {
+			o.EndpointOptions.DisableHTTPS = disableSSL
 		}
 	}), nil
 }

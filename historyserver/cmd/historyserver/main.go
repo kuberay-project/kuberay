@@ -18,8 +18,6 @@ import (
 )
 
 func main() {
-	logrus.SetReportCaller(true)
-
 	storageBackend := ""
 	storageRootDir := ""
 	kubeconfigs := ""
