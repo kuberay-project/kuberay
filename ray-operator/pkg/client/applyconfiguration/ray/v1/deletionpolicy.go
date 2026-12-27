@@ -10,11 +10,10 @@ import (
 // with apply.
 //
 // DeletionPolicy is the legacy single-stage deletion policy.
-// Deprecated: This struct is part of the legacy API. Use DeletionRule for new configurations.
+// Deprecated: Rejected in validation in release 1.9.0 and will be removed in release 1.10.0. Use DeletionRule instead.
 type DeletionPolicyApplyConfiguration struct {
 	// Policy is the action to take when the condition is met.
-	// This field is logically required when using the legacy OnSuccess/OnFailure policies.
-	// It is marked as '+optional' at the API level to allow the 'deletionRules' field to be used instead.
+	// Deprecated: Part of the legacy onSuccess/onFailure API, rejected in validation in release 1.9.0 and removed in release 1.10.0.
 	Policy *rayv1.DeletionPolicyType `json:"policy,omitempty"`
 }
 

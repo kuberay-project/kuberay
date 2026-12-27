@@ -1725,22 +1725,6 @@ func TestReconcileRayJobClusterSelectorDeletion(t *testing.T) {
 			},
 		},
 		{
-			name: "legacy OnSuccess DeleteSelf",
-			deletionStrategy: &rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteSelf)},
-				OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
-			},
-		},
-		{
-			name: "legacy OnSuccess DeleteSelf with TTL",
-			deletionStrategy: &rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteSelf)},
-				OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteSelf)},
-			},
-			shutdownAfterJobFinishes: true,
-			ttlSecondsAfterFinished:  60,
-		},
-		{
 			name:                     "shutdownAfterJobFinishes deletes RayJob",
 			shutdownAfterJobFinishes: true,
 			ttlSecondsAfterFinished:  60,
@@ -1843,4 +1827,125 @@ func TestSuspendWorkerGroupsClusterSelector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileLegacyDeletionStrategyValidationFailed(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, true)
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "legacy-rayjob",
+			Namespace: "default",
+		},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint:     "echo hello",
+			SubmissionMode: rayv1.HTTPMode,
+			RayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:2.46.0"}},
+						},
+					},
+				},
+			},
+			DeletionStrategy: &rayv1.DeletionStrategy{
+				OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+				OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
+			},
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(rayJob).
+		WithStatusSubresource(rayJob).
+		Build()
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rayJob)}
+
+	_, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+
+	gotJob := &rayv1.RayJob{}
+	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, gotJob))
+	assert.Equal(t, rayv1.JobDeploymentStatusValidationFailed, gotJob.Status.JobDeploymentStatus)
+	assert.Equal(t, rayv1.ValidationFailed, gotJob.Status.Reason)
+	assert.Contains(t, gotJob.Status.Message, "migrate to deletionStrategy.deletionRules")
+}
+
+func TestReconcilePreUpgradeCompleteLegacyRayJobExecutesCleanup(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, true)
+	ctx := context.Background()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+
+	endTime := metav1.NewTime(time.Now().Add(-time.Hour))
+	rayCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "legacy-cluster",
+			Namespace: "default",
+		},
+	}
+	rayJob := &rayv1.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pre-upgrade-complete-rayjob",
+			Namespace: "default",
+		},
+		Spec: rayv1.RayJobSpec{
+			Entrypoint:               "echo hello",
+			SubmissionMode:           rayv1.HTTPMode,
+			ShutdownAfterJobFinishes: true,
+			TTLSecondsAfterFinished:  60,
+			RayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:2.46.0"}},
+						},
+					},
+				},
+			},
+			DeletionStrategy: &rayv1.DeletionStrategy{
+				OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+				OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
+			},
+		},
+		Status: rayv1.RayJobStatus{
+			RayClusterName:      rayCluster.Name,
+			JobStatus:           rayv1.JobStatusSucceeded,
+			JobDeploymentStatus: rayv1.JobDeploymentStatusComplete,
+			EndTime:             &endTime,
+		},
+	}
+
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(rayJob, rayCluster).
+		WithStatusSubresource(rayJob).
+		Build()
+	reconciler := &RayJobReconciler{
+		Client:   fakeClient,
+		Scheme:   newScheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rayJob)}
+
+	_, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+
+	gotJob := &rayv1.RayJob{}
+	require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, gotJob))
+	assert.Equal(t, rayv1.JobDeploymentStatusComplete, gotJob.Status.JobDeploymentStatus)
+
+	gotCluster := &rayv1.RayCluster{}
+	err = fakeClient.Get(ctx, client.ObjectKeyFromObject(rayCluster), gotCluster)
+	assert.True(t, apierrors.IsNotFound(err), "expected legacy DeleteCluster policy to delete the RayCluster")
 }

@@ -219,7 +219,7 @@ _Appears in:_
 
 
 DeletionPolicy is the legacy single-stage deletion policy.
-Deprecated: This struct is part of the legacy API. Use DeletionRule for new configurations.
+Deprecated: Rejected in validation in release 1.9.0 and will be removed in release 1.10.0. Use DeletionRule instead.
 
 
 
@@ -228,7 +228,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `policy` _[DeletionPolicyType](#deletionpolicytype)_ | Policy is the action to take when the condition is met.<br />This field is logically required when using the legacy OnSuccess/OnFailure policies.<br />It is marked as '+optional' at the API level to allow the 'deletionRules' field to be used instead. |  | Enum: [DeleteCluster DeleteWorkers DeleteSelf DeleteNone] <br /> |
+| `policy` _[DeletionPolicyType](#deletionpolicytype)_ | Policy is the action to take when the condition is met.<br />Deprecated: Part of the legacy onSuccess/onFailure API, rejected in validation in release 1.9.0 and removed in release 1.10.0. |  | Enum: [DeleteCluster DeleteWorkers DeleteSelf DeleteNone] <br /> |
 
 
 #### DeletionPolicyType
@@ -274,21 +274,15 @@ _Appears in:_
 
 
 DeletionStrategy configures automated cleanup after the RayJob reaches a terminal state.
-Two mutually exclusive styles are supported:
-
-  - Legacy: provide both onSuccess and onFailure (deprecated; removal planned for 1.6.0). May be combined with shutdownAfterJobFinishes and (optionally) global TTLSecondsAfterFinished.
-  - Rules: provide deletionRules (non-empty list). Rules mode is incompatible with shutdownAfterJobFinishes, legacy fields, and the global TTLSecondsAfterFinished (use per-rule condition.ttlSeconds instead).
 
 Semantics:
-  - A non-empty deletionRules selects rules mode; empty lists are treated as unset.
-  - Legacy requires both onSuccess and onFailure; specifying only one is invalid.
-  - Global TTLSecondsAfterFinished > 0 requires shutdownAfterJobFinishes=true; therefore it cannot be used with rules mode or with legacy alone (no shutdown).
+  - Provide deletionRules (non-empty list). DeletionStrategy is incompatible with shutdownAfterJobFinishes and the global TTLSecondsAfterFinished (use per-rule condition.ttlSeconds instead).
+  - Legacy onSuccess and onFailure fields are rejected in validation and will be removed in release 1.10.0. Migrate to deletionRules.
   - Feature gate RayJobDeletionPolicy must be enabled when this block is present.
 
 Validation:
-  - CRD XValidations prevent mixing legacy fields with deletionRules and enforce legacy completeness.
-  - Controller logic enforces rules vs shutdown exclusivity and TTL constraints.
-  - onSuccess/onFailure are deprecated; migration to deletionRules is encouraged.
+  - CRD XValidations preserve schema compatibility for pre-upgrade legacy CRs (avoiding Kubernetes < 1.30 update/finalizer deadlocks), prevent mixing legacy fields with deletionRules, and reject modifying legacy fields on update.
+  - Controller logic rejects legacy onSuccess/onFailure fields on new RayJobs and RayCronJobs, enforces rules vs shutdown exclusivity, and validates TTL constraints.
 
 
 
@@ -297,8 +291,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `onSuccess` _[DeletionPolicy](#deletionpolicy)_ | OnSuccess is the deletion policy for a successful RayJob.<br />Deprecated: Use `deletionRules` instead for more flexible, multi-stage deletion strategies.<br />This field will be removed in release 1.6.0. |  |  |
-| `onFailure` _[DeletionPolicy](#deletionpolicy)_ | OnFailure is the deletion policy for a failed RayJob.<br />Deprecated: Use `deletionRules` instead for more flexible, multi-stage deletion strategies.<br />This field will be removed in release 1.6.0. |  |  |
+| `onSuccess` _[DeletionPolicy](#deletionpolicy)_ | OnSuccess is the legacy deletion policy for a successful RayJob.<br />Deprecated: This field is rejected in validation; migrate to `deletionRules`.<br />Kept in the CRD schema for release 1.9.0 to prevent silent field pruning on upgrade, and will be removed in release 1.10.0. |  |  |
+| `onFailure` _[DeletionPolicy](#deletionpolicy)_ | OnFailure is the legacy deletion policy for a failed RayJob.<br />Deprecated: This field is rejected in validation; migrate to `deletionRules`.<br />Kept in the CRD schema for release 1.9.0 to prevent silent field pruning on upgrade, and will be removed in release 1.10.0. |  |  |
 | `deletionRules` _[DeletionRule](#deletionrule) array_ | DeletionRules is a list of deletion rules, processed based on their trigger conditions.<br />While the rules can be used to define a sequence, if multiple rules are overdue (e.g., due to controller downtime),<br />the most impactful rule (e.g., DeleteSelf) will be executed first to prioritize resource cleanup. |  | MinItems: 1 <br /> |
 
 
@@ -957,7 +951,7 @@ _Appears in:_
 | `clusterSelector` _object (keys:string, values:string)_ | clusterSelector is used to select running rayclusters by labels |  |  |
 | `submitterConfig` _[SubmitterConfig](#submitterconfig)_ | Configurations of submitter k8s job. |  |  |
 | `managedBy` _string_ | ManagedBy is an optional configuration for the controller or entity that manages a RayJob.<br />The value must be either 'ray.io/kuberay-operator' or 'kueue.x-k8s.io/multikueue'.<br />The kuberay-operator reconciles a RayJob which doesn't have this field at all or<br />the field value is the reserved string 'ray.io/kuberay-operator',<br />but delegates reconciling the RayJob with 'kueue.x-k8s.io/multikueue' to the Kueue.<br />The field is immutable. |  |  |
-| `deletionStrategy` _[DeletionStrategy](#deletionstrategy)_ | DeletionStrategy automates post-completion cleanup.<br />Choose one style or omit:<br />  - Legacy: both onSuccess & onFailure (deprecated; may combine with shutdownAfterJobFinishes and TTLSecondsAfterFinished).<br />  - Rules: deletionRules (non-empty) — incompatible with shutdownAfterJobFinishes, legacy fields, and global TTLSecondsAfterFinished (use per-rule condition.ttlSeconds).<br />Global TTLSecondsAfterFinished > 0 requires shutdownAfterJobFinishes=true.<br />Feature gate RayJobDeletionPolicy must be enabled when this field is set. |  |  |
+| `deletionStrategy` _[DeletionStrategy](#deletionstrategy)_ | DeletionStrategy automates post-completion cleanup.<br />Provide deletionRules (non-empty). Incompatible with shutdownAfterJobFinishes and global TTLSecondsAfterFinished (use per-rule condition.ttlSeconds).<br />Legacy onSuccess and onFailure fields are rejected in validation and will be removed in release 1.10.0.<br />Feature gate RayJobDeletionPolicy must be enabled when this field is set. |  |  |
 | `entrypoint` _string_ | Entrypoint represents the command to start execution. |  |  |
 | `runtimeEnvYAML` _string_ | RuntimeEnvYAML represents the runtime environment configuration<br />provided as a multi-line YAML string. |  |  |
 | `jobId` _string_ | If jobId is not set, a new jobId will be auto-generated. |  |  |

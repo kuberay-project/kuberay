@@ -913,1107 +913,140 @@ var _ = Context("RayJob with different submission modes", func() {
 			features.SetFeatureGateDuringTest(GinkgoTB(), features.RayJobDeletionPolicy, true)
 		})
 
-		It("Delete cluster on success", func() {
+		It("Should reject legacy onSuccess/onFailure fields in controller and on CEL update while preserving upgrade-safe updates and deletion", func() {
 			ctx := context.Background()
 			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deletecluster-on-success", namespace)
 
-			onSuccessPolicy := rayv1.DeleteCluster
-			onFailurePolicy := rayv1.DeleteNone
-			deletionStrategy := &rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
+			invalidCreateCases := []struct {
+				name            string
+				strategy        *rayv1.DeletionStrategy
+				expectedMessage string
+			}{
+				{
+					name: "rayjob-legacy-onsuccess-only",
+					strategy: &rayv1.DeletionStrategy{
+						OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+					},
+					expectedMessage: "deletionStrategy requires either BOTH onSuccess and onFailure, OR the deletionRules field (cannot be empty)",
 				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
+				{
+					name: "rayjob-legacy-onfailure-only",
+					strategy: &rayv1.DeletionStrategy{
+						OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
+					},
+					expectedMessage: "deletionStrategy requires either BOTH onSuccess and onFailure, OR the deletionRules field (cannot be empty)",
+				},
+				{
+					name: "rayjob-legacy-mixed-with-rules",
+					strategy: &rayv1.DeletionStrategy{
+						OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+						DeletionRules: []rayv1.DeletionRule{
+							{
+								Policy: rayv1.DeleteSelf,
+								Condition: rayv1.DeletionCondition{
+									JobStatus: ptr.To(rayv1.JobStatusSucceeded),
+								},
+							},
+						},
+					},
+					expectedMessage: "legacy policies (onSuccess/onFailure) and deletionRules cannot be used together within the same deletionStrategy",
+				},
+				{
+					name:            "rayjob-empty-strategy",
+					strategy:        &rayv1.DeletionStrategy{},
+					expectedMessage: "deletionStrategy requires either BOTH onSuccess and onFailure, OR the deletionRules field (cannot be empty)",
 				},
 			}
-			rayJob.Spec.DeletionStrategy = deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
 
-			By("Verify RayJob spec", func() {
-				Expect(*rayJob.Spec.DeletionStrategy).To(Equal(rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: &onSuccessPolicy,
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: &onFailurePolicy,
-					},
-				}))
-			})
-
-			By("Create a RayJob custom resource", func() {
+			for _, tc := range invalidCreateCases {
+				rayJob := rayJobTemplate(tc.name, namespace)
+				rayJob.Spec.DeletionStrategy = tc.strategy
 				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Succeeded" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusSucceeded, EndTime: uint64(time.Now().UnixMilli())}, nil
-				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-				defer fakeRayDashboardClient.GetJobInfoMock.Store(nil)
-
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-
-				// RayJob transitions to Complete.
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusComplete), "jobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-			})
-
-			By("If DeletionStrategy=DeleteCluster, RayCluster should be deleted, but not the submitter Job.", func() {
-				Eventually(
-					func() bool {
-						return apierrors.IsNotFound(getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster)())
-					},
-					time.Second*3, time.Millisecond*500).Should(BeTrue())
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				Consistently(
-					getResourceFunc(ctx, namespacedName, job),
-					time.Second*3, time.Millisecond*500).Should(Succeed())
-			})
-		})
-
-		It("Delete cluster on failure", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deletecluster-on-failure", namespace)
-
-			onSuccessPolicy := rayv1.DeleteNone
-			onFailurePolicy := rayv1.DeleteCluster
-			deletionStrategy := &rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
+				Expect(err).To(HaveOccurred(), "expected CEL validation error for %s", tc.name)
+				Expect(err.Error()).To(ContainSubstring(tc.expectedMessage))
 			}
-			rayJob.Spec.DeletionStrategy = deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
 
-			By("Verify RayJob spec", func() {
-				Expect(*rayJob.Spec.DeletionStrategy).To(Equal(rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: &onSuccessPolicy,
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: &onFailurePolicy,
-					},
-				}))
-			})
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Failed" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusFailed, EndTime: uint64(time.Now().UnixMilli())}, nil
+			By("Rejecting a new legacy RayJob in controller validation with a clear migration error while allowing metadata updates and deletion", func() {
+				rayJob := rayJobTemplate("rayjob-legacy-both-transition", namespace)
+				rayJob.Spec.DeletionStrategy = &rayv1.DeletionStrategy{
+					OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+					OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
 				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-				defer fakeRayDashboardClient.GetJobInfoMock.Store(nil)
+				Expect(k8sClient.Create(ctx, rayJob)).To(Succeed())
+				defer func() {
+					_ = k8sClient.Delete(ctx, rayJob)
+				}()
 
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayJob), rayJob)).To(Succeed())
+					g.Expect(rayJob.Status.JobDeploymentStatus).To(Equal(rayv1.JobDeploymentStatusValidationFailed))
+					g.Expect(rayJob.Status.Reason).To(Equal(rayv1.ValidationFailed))
+					g.Expect(rayJob.Status.Message).To(ContainSubstring("migrate to deletionStrategy.deletionRules"))
+				}, time.Second*5, time.Millisecond*200).Should(Succeed())
 
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-
-				// RayJob transitions to Complete.
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusFailed), "jobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-			})
-
-			By("If DeletionStrategy=DeleteCluster, RayCluster should be deleted, but not the submitter Job.", func() {
-				Eventually(
-					func() bool {
-						return apierrors.IsNotFound(getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster)())
-					},
-					time.Second*3, time.Millisecond*500).Should(BeTrue())
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				Consistently(
-					getResourceFunc(ctx, namespacedName, job),
-					time.Second*3, time.Millisecond*500).Should(Succeed())
-			})
-		})
-
-		It("Delete workers on success", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deleteworkers-on-success", namespace)
-
-			onSuccessPolicy := rayv1.DeleteWorkers
-			onFailurePolicy := rayv1.DeleteNone
-			deletionStrategy := rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
-			}
-			rayJob.Spec.DeletionStrategy = &deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
-
-			By("Verify RayJob spec", func() {
-				Expect(*rayJob.Spec.DeletionStrategy).To(Equal(rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: &onSuccessPolicy,
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: &onFailurePolicy,
-					},
-				}))
-			})
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Succeeded" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusSucceeded, EndTime: uint64(time.Now().UnixMilli())}, nil
+				// Updating unrelated metadata passes CEL without ratcheting.
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayJob), rayJob)).To(Succeed())
+				if rayJob.Labels == nil {
+					rayJob.Labels = map[string]string{}
 				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-				defer fakeRayDashboardClient.GetJobInfoMock.Store(nil)
+				rayJob.Labels["upgrade-check"] = "ok"
+				Expect(k8sClient.Update(ctx, rayJob)).To(Succeed())
 
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
+				// Modifying onSuccess/onFailure is rejected by the CEL transition rule.
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayJob), rayJob)).To(Succeed())
+				rayJob.Spec.DeletionStrategy.OnSuccess.Policy = ptr.To(rayv1.DeleteNone)
+				err := k8sClient.Update(ctx, rayJob)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("legacy deletionStrategy fields (onSuccess/onFailure) are no longer supported; migrate to deletionRules"))
 
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-
-				// RayJob transitions to Complete.
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusComplete), "jobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-			})
-
-			By("If DeletionStrategy=DeleteWorkers, all workers should be deleted, but not the Head pod and submitter Job", func() {
-				// RayCluster exists
-				Consistently(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check worker group is suspended
-				Expect(*rayCluster.Spec.WorkerGroupSpecs[0].Suspend).To(BeTrue())
-
-				// 0 worker Pods exist
-				workerPods := corev1.PodList{}
-				workerLabels := common.RayClusterWorkerPodsAssociationOptions(rayCluster).ToListOptions()
-				Eventually(
-					listResourceFunc(ctx, &workerPods, workerLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(0), "expected 0 workers")
-
-				// Head Pod is still running
-				headPods := corev1.PodList{}
-				headLabels := common.RayClusterHeadPodsAssociationOptions(rayCluster).ToListOptions()
-				Consistently(
-					listResourceFunc(ctx, &headPods, headLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(1), "Head pod list should have only 1 Pod = %v", headPods.Items)
-
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				Consistently(
-					getResourceFunc(ctx, namespacedName, job),
-					time.Second*3, time.Millisecond*500).Should(Succeed())
-			})
-		})
-
-		It("Delete workers on failure", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deleteworkers-on-failure", namespace)
-
-			onSuccessPolicy := rayv1.DeleteWorkers
-			onFailurePolicy := rayv1.DeleteWorkers
-			deletionStrategy := rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
-			}
-			rayJob.Spec.DeletionStrategy = &deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
-
-			By("Verify RayJob spec", func() {
-				Expect(*rayJob.Spec.DeletionStrategy).To(Equal(rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: &onSuccessPolicy,
+				// Migrating to deletionRules passes CEL.
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayJob), rayJob)).To(Succeed())
+				rayJob.Spec.DeletionStrategy = &rayv1.DeletionStrategy{
+					DeletionRules: []rayv1.DeletionRule{
+						{
+							Policy: rayv1.DeleteCluster,
+							Condition: rayv1.DeletionCondition{
+								JobStatus: ptr.To(rayv1.JobStatusSucceeded),
+							},
+						},
 					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: &onFailurePolicy,
-					},
-				}))
-			})
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Failed" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusFailed, EndTime: uint64(time.Now().UnixMilli())}, nil
 				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-				defer fakeRayDashboardClient.GetJobInfoMock.Store(nil)
-
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-
-				// RayJob transitions to Complete.
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusFailed), "jobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
+				Expect(k8sClient.Update(ctx, rayJob)).To(Succeed())
 			})
 
-			By("If DeletionStrategy=DeleteWorkers, all workers should be deleted, but not the Head pod and submitter Job", func() {
-				// RayCluster exists
-				Consistently(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check worker group is suspended
-				Expect(*rayCluster.Spec.WorkerGroupSpecs[0].Suspend).To(BeTrue())
-
-				// 0 worker Pods exist
-				workerPods := corev1.PodList{}
-				workerLabels := common.RayClusterWorkerPodsAssociationOptions(rayCluster).ToListOptions()
-				Eventually(
-					listResourceFunc(ctx, &workerPods, workerLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(0), "expected 0 workers")
-
-				// Head Pod is still running
-				headPods := corev1.PodList{}
-				headLabels := common.RayClusterHeadPodsAssociationOptions(rayCluster).ToListOptions()
-				Consistently(
-					listResourceFunc(ctx, &headPods, headLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(1), "Head pod list should have only 1 Pod = %v", headPods.Items)
-
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				Consistently(
-					getResourceFunc(ctx, namespacedName, job),
-					time.Second*3, time.Millisecond*500).Should(Succeed())
-			})
-		})
-
-		It("Delete self on success", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deleteself-on-success", namespace)
-
-			onSuccessPolicy := rayv1.DeleteSelf
-			onFailurePolicy := rayv1.DeleteNone
-			deletionStrategy := rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
-			}
-			rayJob.Spec.DeletionStrategy = &deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Succeeded" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusSucceeded, EndTime: uint64(time.Now().UnixMilli())}, nil
+			By("Enforcing CEL transition rule on RayCronJob updates while allowing unrelated updates", func() {
+				rayJobSpec := rayJobTemplate("raycronjob-legacy-template", namespace).Spec
+				rayJobSpec.DeletionStrategy = &rayv1.DeletionStrategy{
+					OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+					OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
 				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-			})
-
-			By("If DeletionStrategy=DeleteSelf, the RayJob is deleted", func() {
-				Eventually(
-					func() bool {
-						return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob))
-					}, time.Second*5, time.Millisecond*500).Should(BeTrue())
-			})
-		})
-
-		It("Delete self on failure", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deleteself-on-failure", namespace)
-
-			onSuccessPolicy := rayv1.DeleteNone
-			onFailurePolicy := rayv1.DeleteSelf
-			deletionStrategy := rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
-			}
-			rayJob.Spec.DeletionStrategy = &deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Failed" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusFailed, EndTime: uint64(time.Now().UnixMilli())}, nil
+				rayCronJob := &rayv1.RayCronJob{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "raycronjob-legacy-deletion-strategy",
+						Namespace: namespace,
+					},
+					Spec: rayv1.RayCronJobSpec{
+						Schedule: "0 0 * * *",
+						JobTemplate: rayv1.RayJobTemplateSpec{
+							Spec: rayJobSpec,
+						},
+					},
 				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
+				Expect(k8sClient.Create(ctx, rayCronJob)).To(Succeed())
+				defer func() {
+					_ = k8sClient.Delete(ctx, rayCronJob)
+				}()
 
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
+				// Suspending an existing legacy RayCronJob succeeds even without ratcheting.
+				rayCronJob.Spec.Suspend = new(true)
+				Expect(k8sClient.Update(ctx, rayCronJob)).To(Succeed())
 
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-			})
-
-			By("If DeletionStrategy=DeleteSelf, the RayJob is deleted", func() {
-				Eventually(
-					func() bool {
-						return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob))
-					}, time.Second*5, time.Millisecond*500).Should(BeTrue())
-			})
-		})
-
-		It("Delete none on success", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deletenone-on-success", namespace)
-
-			onSuccessPolicy := rayv1.DeleteNone
-			onFailurePolicy := rayv1.DeleteNone
-			deletionStrategy := rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
-			}
-			rayJob.Spec.DeletionStrategy = &deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
-
-			By("Verify RayJob spec", func() {
-				Expect(*rayJob.Spec.DeletionStrategy).To(Equal(rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: &onSuccessPolicy,
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: &onFailurePolicy,
-					},
-				}))
-			})
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Succeeded" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusSucceeded, EndTime: uint64(time.Now().UnixMilli())}, nil
-				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-				defer fakeRayDashboardClient.GetJobInfoMock.Store(nil)
-
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-
-				// RayJob transitions to Complete.
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusComplete), "jobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-			})
-
-			By("If DeletionStrategy=DeleteNone, no resources are deleted", func() {
-				// RayJob exists
-				Consistently(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayJob %v not found", rayJob)
-
-				// RayCluster exists
-				Consistently(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Worker replicas set to 3
-				Expect(*rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(int32(3)))
-
-				// 3 worker Pods exist
-				workerPods := corev1.PodList{}
-				workerLabels := common.RayClusterWorkerPodsAssociationOptions(rayCluster).ToListOptions()
-				Consistently(
-					listResourceFunc(ctx, &workerPods, workerLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(3), "expected 3 workers")
-
-				// Head Pod is still running
-				headPods := corev1.PodList{}
-				headLabels := common.RayClusterHeadPodsAssociationOptions(rayCluster).ToListOptions()
-				Consistently(
-					listResourceFunc(ctx, &headPods, headLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(1), "Head pod list should have only 1 Pod = %v", headPods.Items)
-
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				Consistently(
-					getResourceFunc(ctx, namespacedName, job),
-					time.Second*3, time.Millisecond*500).Should(Succeed())
-			})
-		})
-
-		It("Delete none on failure", func() {
-			ctx := context.Background()
-			namespace := "default"
-			rayJob := rayJobTemplate("rayjob-test-deletenone-on-failure", namespace)
-
-			onSuccessPolicy := rayv1.DeleteCluster
-			onFailurePolicy := rayv1.DeleteNone
-			deletionStrategy := rayv1.DeletionStrategy{
-				OnSuccess: &rayv1.DeletionPolicy{
-					Policy: &onSuccessPolicy,
-				},
-				OnFailure: &rayv1.DeletionPolicy{
-					Policy: &onFailurePolicy,
-				},
-			}
-			rayJob.Spec.DeletionStrategy = &deletionStrategy
-			rayJob.Spec.ShutdownAfterJobFinishes = false
-			rayCluster := &rayv1.RayCluster{}
-
-			By("Verify RayJob spec", func() {
-				Expect(*rayJob.Spec.DeletionStrategy).To(Equal(rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: &onSuccessPolicy,
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: &onFailurePolicy,
-					},
-				}))
-			})
-
-			By("Create a RayJob custom resource", func() {
-				err := k8sClient.Create(ctx, rayJob)
-				Expect(err).NotTo(HaveOccurred(), "Failed to create RayJob")
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "Should be able to see RayJob: %v", rayJob.Name)
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from New to Initializing.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusInitializing), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Initializing state, Status.RayClusterName, Status.JobId, and Status.StartTime must be set.
-				Expect(rayJob.Status.RayClusterName).NotTo(BeEmpty())
-				Expect(rayJob.Status.JobId).NotTo(BeEmpty())
-				Expect(rayJob.Status.StartTime).NotTo(BeNil())
-			})
-
-			By("In Initializing state, the RayCluster should eventually be created.", func() {
-				Eventually(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Check whether RayCluster is consistent with RayJob's RayClusterSpec.
-				Expect(rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas))
-				Expect(rayCluster.Spec.RayVersion).To(Equal(rayJob.Spec.RayClusterSpec.RayVersion))
-
-				// TODO (kevin85421): Check the RayCluster labels.
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRNameLabelKey, rayJob.Name))
-				Expect(rayCluster.Labels).Should(HaveKeyWithValue(utils.RayOriginatedFromCRDLabelKey, utils.RayOriginatedFromCRDLabelValue(utils.RayJobCRD)))
-
-				Expect(rayCluster.Annotations).Should(Equal(rayJob.Annotations))
-			})
-
-			By("Make RayCluster.Status.State to be rayv1.Ready", func() {
-				// The RayCluster is not 'Ready' yet because Pods are not running and ready.
-				Expect(rayCluster.Status.State).NotTo(Equal(rayv1.Ready))
-
-				updateHeadPodToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-				updateWorkerPodsToRunningAndReady(ctx, rayJob.Status.RayClusterName, namespace)
-
-				// The RayCluster.Status.State should be Ready.
-				Eventually(
-					getClusterState(ctx, namespace, rayCluster.Name),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.Ready))
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Initializing to Running.", func() {
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// In Running state, the RayJob's Status.DashboardURL must be set.
-				Expect(rayJob.Status.DashboardURL).NotTo(BeEmpty())
-
-				// In Running state, the submitter Kubernetes Job must be created if this RayJob is in K8sJobMode.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-			})
-
-			By("RayJobs's JobDeploymentStatus transitions from Running to Complete.", func() {
-				// Update fake dashboard client to return job info with "Failed" status.
-				getJobInfo := func(context.Context, string) (*utiltypes.RayJobInfo, error) { //nolint:unparam // This is a mock function so parameters are required
-					return &utiltypes.RayJobInfo{JobStatus: rayv1.JobStatusFailed, EndTime: uint64(time.Now().UnixMilli())}, nil
-				}
-				fakeRayDashboardClient.GetJobInfoMock.Store(&getJobInfo)
-				defer fakeRayDashboardClient.GetJobInfoMock.Store(nil)
-
-				// RayJob transitions to Complete if and only if the corresponding submitter Kubernetes Job is Complete or Failed.
-				Consistently(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusRunning), "JobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-
-				// Update the submitter Kubernetes Job to Complete.
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				err := k8sClient.Get(ctx, namespacedName, job)
-				Expect(err).NotTo(HaveOccurred(), "failed to get Kubernetes Job")
-
-				updateK8sJobToComplete(ctx, job)
-
-				// RayJob transitions to Complete.
-				Eventually(
-					getRayJobDeploymentStatus(ctx, rayJob),
-					time.Second*5, time.Millisecond*500).Should(Equal(rayv1.JobDeploymentStatusFailed), "jobDeploymentStatus = %v", rayJob.Status.JobDeploymentStatus)
-			})
-
-			By("If DeletionStrategy=DeleteNone, no resources are deleted", func() {
-				// RayJob exists
-				Consistently(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Name, Namespace: namespace}, rayJob),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayJob %v not found", rayJob)
-
-				// RayCluster exists
-				Consistently(
-					getResourceFunc(ctx, client.ObjectKey{Name: rayJob.Status.RayClusterName, Namespace: namespace}, rayCluster),
-					time.Second*3, time.Millisecond*500).Should(Succeed(), "RayCluster %v not found", rayJob.Status.RayClusterName)
-
-				// Worker replicas set to 3
-				Expect(*rayCluster.Spec.WorkerGroupSpecs[0].Replicas).To(Equal(int32(3)))
-
-				// 3 worker Pods exist
-				workerPods := corev1.PodList{}
-				workerLabels := common.RayClusterWorkerPodsAssociationOptions(rayCluster).ToListOptions()
-				Consistently(
-					listResourceFunc(ctx, &workerPods, workerLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(3), "expected 3 workers")
-
-				// Head Pod is still running
-				headPods := corev1.PodList{}
-				headLabels := common.RayClusterHeadPodsAssociationOptions(rayCluster).ToListOptions()
-				Consistently(
-					listResourceFunc(ctx, &headPods, headLabels...),
-					time.Second*3, time.Millisecond*500).Should(Equal(1), "Head pod list should have only 1 Pod = %v", headPods.Items)
-
-				namespacedName := common.RayJobK8sJobNamespacedName(rayJob)
-				job := &batchv1.Job{}
-				Consistently(
-					getResourceFunc(ctx, namespacedName, job),
-					time.Second*3, time.Millisecond*500).Should(Succeed())
+				// Modifying legacy onSuccess/onFailure is rejected by CEL.
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayCronJob), rayCronJob)).To(Succeed())
+				rayCronJob.Spec.JobTemplate.Spec.DeletionStrategy.OnSuccess.Policy = ptr.To(rayv1.DeleteNone)
+				err := k8sClient.Update(ctx, rayCronJob)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("legacy deletionStrategy fields (onSuccess/onFailure) are no longer supported; migrate to deletionRules"))
 			})
 		})
 
