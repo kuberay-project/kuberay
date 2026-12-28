@@ -957,8 +957,24 @@ func IsIncrementalUpgradeComplete(rayServiceInstance *rayv1.RayService, pendingC
 }
 
 // GetWeightsFromHTTPRoute parses a given HTTPRoute object and extracts the traffic weights
-// for the active and pending clusters (if present) of a RayService.
+// for the active and pending clusters (if present) of a RayService. All rules are scanned
+// so that HTTP-only and gRPC-only clusters writing separate rules are both read.
 func GetWeightsFromHTTPRoute(httpRoute *gwv1.HTTPRoute, rayServiceInstance *rayv1.RayService) (activeWeight int32, pendingWeight int32) {
+	if httpRoute == nil || len(httpRoute.Spec.Rules) == 0 {
+		return -1, -1
+	}
+	backendRefs := make([]gwv1.BackendRef, 0)
+	for _, rule := range httpRoute.Spec.Rules {
+		for _, ref := range rule.BackendRefs {
+			backendRefs = append(backendRefs, ref.BackendRef)
+		}
+	}
+	return getWeightsFromBackendRefs(backendRefs, rayServiceInstance)
+}
+
+// getWeightsFromBackendRefs extracts the traffic weights for the active and pending
+// clusters (if present) of a RayService from a route's backend references.
+func getWeightsFromBackendRefs(backendRefs []gwv1.BackendRef, rayServiceInstance *rayv1.RayService) (activeWeight int32, pendingWeight int32) {
 	var activeClusterName, pendingClusterName string
 	if rayServiceInstance != nil {
 		activeClusterName = rayServiceInstance.Status.ActiveServiceStatus.RayClusterName
@@ -966,22 +982,18 @@ func GetWeightsFromHTTPRoute(httpRoute *gwv1.HTTPRoute, rayServiceInstance *rayv
 	}
 
 	// Defaults if weights can't be detected. This is so that we avoid setting TrafficRoutedPercent
-	// before the HTTPRoute actually exists.
+	// before the route actually exists.
 	activeWeight = -1
 	pendingWeight = -1
 
-	if httpRoute == nil || len(httpRoute.Spec.Rules) == 0 || len(httpRoute.Spec.Rules[0].BackendRefs) == 0 {
-		return
-	}
-
-	for _, backendRef := range httpRoute.Spec.Rules[0].BackendRefs {
+	for _, backendRef := range backendRefs {
 		backendName := string(backendRef.Name)
 		weight := ptr.Deref(backendRef.Weight, 0)
 
-		if activeClusterName != "" && strings.Contains(backendName, activeClusterName) {
+		if activeClusterName != "" && activeWeight < 0 && strings.Contains(backendName, activeClusterName) {
 			activeWeight = weight
 		}
-		if pendingClusterName != "" && strings.Contains(backendName, pendingClusterName) {
+		if pendingClusterName != "" && pendingWeight < 0 && strings.Contains(backendName, pendingClusterName) {
 			pendingWeight = weight
 		}
 	}
