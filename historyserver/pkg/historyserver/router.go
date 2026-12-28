@@ -10,6 +10,8 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/textproto"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -19,6 +21,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/emicklei/go-restful/v3"
 	"github.com/sirupsen/logrus"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/ray-project/kuberay/historyserver/html"
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver"
@@ -460,6 +463,123 @@ func (s *ServerHandler) RegisterRouter() {
 	routerLogical(s)
 }
 
+var (
+	errProxyConfig = errors.New("proxy configuration error")
+
+	hopByHopHeaders = map[string]struct{}{
+		"Connection":          {},
+		"Keep-Alive":          {},
+		"Proxy-Authenticate":  {},
+		"Proxy-Authorization": {},
+		"Proxy-Connection":    {},
+		"Te":                  {},
+		"Trailer":             {},
+		"Transfer-Encoding":   {},
+		"Upgrade":             {},
+	}
+
+	strippedProxyRequestHeaders = map[string]struct{}{
+		"Authorization":                        {},
+		"Cookie":                               {},
+		"Host":                                 {},
+		"Metadata":                             {},
+		"Metadata-Flavor":                      {},
+		"X-Aws-Ec2-Metadata-Token":             {},
+		"X-Aws-Ec2-Metadata-Token-Ttl-Seconds": {},
+		"X-Google-Metadata-Request":            {},
+	}
+
+	strippedProxyResponseHeaders = map[string]struct{}{
+		"Set-Cookie": {},
+	}
+)
+
+func connectionHeaderTokens(h http.Header) map[string]struct{} {
+	var tokens map[string]struct{}
+	for _, value := range h.Values("Connection") {
+		for token := range strings.SplitSeq(value, ",") {
+			token = strings.TrimSpace(token)
+			if token == "" {
+				continue
+			}
+			if tokens == nil {
+				tokens = make(map[string]struct{})
+			}
+			tokens[textproto.CanonicalMIMEHeaderKey(token)] = struct{}{}
+		}
+	}
+	return tokens
+}
+
+func shouldStripHeader(key string, extra, connectionTokens map[string]struct{}) bool {
+	canonical := textproto.CanonicalMIMEHeaderKey(key)
+	if _, ok := hopByHopHeaders[canonical]; ok {
+		return true
+	}
+	if _, ok := extra[canonical]; ok {
+		return true
+	}
+	_, ok := connectionTokens[canonical]
+	return ok
+}
+
+func hasDotDotPathSegment(rawPath, decodedPath string) bool {
+	for seg := range strings.SplitSeq(decodedPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	for seg := range strings.SplitSeq(rawPath, "/") {
+		if seg == ".." {
+			return true
+		}
+		if unescaped, err := url.PathUnescape(seg); err == nil && unescaped == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ServerHandler) buildProxyTargetURL(svcInfo ServiceInfo, reqURL *url.URL) (string, error) {
+	if errs := apimachineryvalidation.IsDNS1123Label(svcInfo.ServiceName); len(errs) > 0 {
+		return "", fmt.Errorf("invalid service name %q: %s", svcInfo.ServiceName, strings.Join(errs, ", "))
+	}
+	if errs := apimachineryvalidation.IsDNS1123Label(svcInfo.Namespace); len(errs) > 0 {
+		return "", fmt.Errorf("invalid namespace %q: %s", svcInfo.Namespace, strings.Join(errs, ", "))
+	}
+	if !s.useKubernetesProxy && (svcInfo.Port <= 0 || svcInfo.Port > 65535) {
+		return "", fmt.Errorf("invalid service port %d", svcInfo.Port)
+	}
+	if reqURL == nil {
+		return "", errors.New("request URL is nil")
+	}
+
+	escapedPath := reqURL.EscapedPath()
+	if hasDotDotPathSegment(escapedPath, reqURL.Path) {
+		return "", errors.New("invalid request path")
+	}
+	requestPath := escapedPath
+	if !strings.HasPrefix(requestPath, "/") {
+		requestPath = "/" + requestPath
+	}
+	if reqURL.RawQuery != "" {
+		requestPath += "?" + reqURL.RawQuery
+	}
+
+	if s.useKubernetesProxy {
+		if s.clientManager == nil || len(s.clientManager.configs) == 0 {
+			return "", fmt.Errorf("%w: no Kubernetes client config available", errProxyConfig)
+		}
+		baseHost := strings.TrimRight(s.clientManager.configs[0].Host, "/")
+		return fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s:dashboard/proxy%s",
+			baseHost,
+			svcInfo.Namespace,
+			svcInfo.ServiceName,
+			requestPath), nil
+	}
+	return fmt.Sprintf("http://%s.%s.svc:%d%s", svcInfo.ServiceName, svcInfo.Namespace, svcInfo.Port, requestPath), nil
+}
+
 func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Response) {
 	if !s.enableLiveClusters {
 		resp.WriteErrorString(http.StatusForbidden, "live cluster access is disabled on this History Server")
@@ -473,19 +593,34 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 		return
 	}
 
-	var targetURL string
+	client := s.httpClient
+	if client == nil {
+		logrus.Errorf("Cannot proxy %s: HTTP client is not initialized", req.Request.URL.String())
+		resp.WriteErrorString(http.StatusInternalServerError, "proxy HTTP client is not initialized")
+		return
+	}
+	if client.CheckRedirect == nil {
+		clientCopy := *client
+		clientCopy.CheckRedirect = noFollowRedirect
+		client = &clientCopy
+	}
+
+	targetURL, err := s.buildProxyTargetURL(svcInfo, req.Request.URL)
+	if err != nil {
+		if errors.Is(err, errProxyConfig) {
+			logrus.Errorf("Cannot proxy %s: %v", req.Request.URL.String(), err)
+			resp.WriteErrorString(http.StatusInternalServerError, "proxy Kubernetes client config is unavailable")
+			return
+		}
+		logrus.Warnf("Rejected proxy request for %s/%s: %v", svcInfo.Namespace, svcInfo.ServiceName, err)
+		resp.WriteErrorString(http.StatusBadRequest, err.Error())
+		return
+	}
+
 	if s.useKubernetesProxy {
-		// Use Kubernetes API server proxy to access the in-cluster RayDashboard services.
-		targetURL = fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s:dashboard/proxy%s",
-			s.clientManager.configs[0].Host,
-			svcInfo.Namespace,
-			svcInfo.ServiceName,
-			req.Request.URL.String())
 		logrus.Infof("Using Kubernetes API server proxy to access service %s/%s: %s",
 			svcInfo.Namespace, svcInfo.ServiceName, req.Request.URL.String())
 	} else {
-		// Connect through in-cluster service discovery.
-		targetURL = fmt.Sprintf("http://%s.%s.svc:%d%s", svcInfo.ServiceName, svcInfo.Namespace, svcInfo.Port, req.Request.URL.String())
 		logrus.Infof("Using in-cluster service discovery to access service %s/%s: %s",
 			svcInfo.Namespace, svcInfo.ServiceName, req.Request.URL.String())
 	}
@@ -498,23 +633,16 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 		return
 	}
 
-	// Copy headers from original request to proxy request.
+	// Copy headers from original request to proxy request, stripping hop-by-hop,
+	// credential, cookie, and cloud metadata headers.
+	reqConnTokens := connectionHeaderTokens(req.Request.Header)
 	for key, values := range req.Request.Header {
-		if strings.EqualFold(key, "host") {
+		if shouldStripHeader(key, strippedProxyRequestHeaders, reqConnTokens) {
 			continue
 		}
 		// In auth-token mode, drop the client-supplied x-ray-authorization so it cannot bypass
 		// the server-managed token injected below.
 		if s.useAuthTokenMode && strings.EqualFold(key, utils.RayAuthHeader) {
-			continue
-		}
-		// Authorization has to be dropped in two cases. In auth-token mode, Ray only falls back to
-		// x-ray-authorization when Authorization is absent, so a forwarded value would win over the
-		// injected token. On the Kubernetes proxy path the header is addressed to the API server
-		// instead of Ray, and client-go's transport skips injecting the service account token when
-		// Authorization is already set, so forwarding it would make the proxied request fail
-		// authentication.
-		if (s.useAuthTokenMode || s.useKubernetesProxy) && strings.EqualFold(key, "authorization") {
 			continue
 		}
 		for _, value := range values {
@@ -536,7 +664,7 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 	}
 
 	// Send the proxy request to the target URL.
-	remoteResp, err := s.httpClient.Do(proxyReq)
+	remoteResp, err := client.Do(proxyReq) //nolint:gosec // G704: target origin is constructed by buildProxyTargetURL from validated service metadata and redirects are disabled.
 	if err != nil {
 		logrus.Errorf("Failed to proxy request to %s: %v", targetURL, err)
 		resp.WriteError(http.StatusBadGateway, err)
@@ -544,8 +672,20 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 	}
 	defer remoteResp.Body.Close()
 
-	// Copy headers from remote response.
+	if remoteResp.StatusCode >= http.StatusMultipleChoices &&
+		remoteResp.StatusCode < http.StatusBadRequest &&
+		remoteResp.StatusCode != http.StatusNotModified {
+		logrus.Warnf("Upstream %s returned redirect status %d; rejecting redirect response", targetURL, remoteResp.StatusCode)
+		resp.WriteErrorString(http.StatusBadGateway, "upstream returned an unsupported redirect response")
+		return
+	}
+
+	// Copy headers from remote response, excluding hop-by-hop and Set-Cookie headers.
+	respConnTokens := connectionHeaderTokens(remoteResp.Header)
 	for key, values := range remoteResp.Header {
+		if shouldStripHeader(key, strippedProxyResponseHeaders, respConnTokens) {
+			continue
+		}
 		for _, value := range values {
 			resp.Header().Add(key, value)
 		}
