@@ -281,6 +281,15 @@ type RayJobSpec struct {
 	// +kubebuilder:default:=0
 	// +optional
 	TTLSecondsAfterFinished int32 `json:"ttlSecondsAfterFinished,omitempty"`
+	// TTLSecondsAfterSuspended is the number of seconds to retain a RayJob after it enters Suspended.
+	// When unset, suspended RayJobs are retained indefinitely. Zero makes the RayJob eligible for immediate deletion.
+	// This applies to initially suspended jobs, including jobs waiting for scheduler admission.
+	// Resuming cancels the countdown; suspending again starts a new countdown.
+	// This deletes the RayJob itself independently of completion-based deletion policies.
+	// Suspending still requires ShutdownAfterJobFinishes to be true.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	TTLSecondsAfterSuspended *int32 `json:"ttlSecondsAfterSuspended,omitempty"`
 	// PreRunningDeadlineSeconds is the deadline in seconds for a RayJob to reach the Running state
 	// from when it is first initialized (StartTime). If the RayJob does not transition to
 	// Running within this time, it will be marked as Failed.
@@ -330,6 +339,10 @@ type RayJobStatus struct {
 	// or the submitter Job has failed.
 	// +optional
 	EndTime *metav1.Time `json:"endTime,omitempty"`
+	// SuspendedAt is when the RayJob entered Suspended. It is cleared when leaving Suspended.
+	// For existing suspended RayJobs without this timestamp, it is initialized when a suspension TTL is configured and the controller observes them.
+	// +optional
+	SuspendedAt *metav1.Time `json:"suspendedAt,omitempty"`
 	// Succeeded is the number of times this job succeeded.
 	// +kubebuilder:default:=0
 	// +optional

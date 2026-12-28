@@ -29,6 +29,9 @@ type RayJobStatusApplyConfiguration struct {
 	// This occurs when the Ray job reaches a terminal state (SUCCEEDED, FAILED, STOPPED)
 	// or the submitter Job has failed.
 	EndTime *metav1.Time `json:"endTime,omitempty"`
+	// SuspendedAt is when the RayJob entered Suspended. It is cleared when leaving Suspended.
+	// For existing suspended RayJobs without this timestamp, it is initialized when a suspension TTL is configured and the controller observes them.
+	SuspendedAt *metav1.Time `json:"suspendedAt,omitempty"`
 	// Succeeded is the number of times this job succeeded.
 	Succeeded *int32 `json:"succeeded,omitempty"`
 	// Failed is the number of times this job failed.
@@ -126,6 +129,14 @@ func (b *RayJobStatusApplyConfiguration) WithStartTime(value metav1.Time) *RayJo
 // If called multiple times, the EndTime field is set to the value of the last call.
 func (b *RayJobStatusApplyConfiguration) WithEndTime(value metav1.Time) *RayJobStatusApplyConfiguration {
 	b.EndTime = &value
+	return b
+}
+
+// WithSuspendedAt sets the SuspendedAt field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SuspendedAt field is set to the value of the last call.
+func (b *RayJobStatusApplyConfiguration) WithSuspendedAt(value metav1.Time) *RayJobStatusApplyConfiguration {
+	b.SuspendedAt = &value
 	return b
 }
 

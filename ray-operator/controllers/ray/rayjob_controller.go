@@ -113,7 +113,8 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		logger.Info("RayJob is being deleted", "DeletionTimestamp", rayJobInstance.ObjectMeta.DeletionTimestamp)
 		// If the JobStatus is not terminal, it is possible that the Ray job is still running. This includes
 		// the case where JobStatus is JobStatusNew.
-		if !rayv1.IsJobTerminal(rayJobInstance.Status.JobStatus) {
+		// Suspended jobs have already released their cluster and have no running Ray job to stop.
+		if !rayv1.IsJobTerminal(rayJobInstance.Status.JobStatus) && rayJobInstance.Status.JobDeploymentStatus != rayv1.JobDeploymentStatusSuspended {
 			rayClusterNamespacedName := common.RayJobRayClusterNamespacedName(rayJobInstance)
 			rayClusterInstance := &rayv1.RayCluster{}
 			if err := r.Get(ctx, rayClusterNamespacedName, rayClusterInstance); err != nil {
@@ -428,8 +429,14 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusNew
 			break
 		}
-		// The RayJob is already suspended, we should not requeue it.
-		return ctrl.Result{}, nil
+		if rayJobInstance.Spec.TTLSecondsAfterSuspended == nil {
+			return ctrl.Result{}, nil
+		}
+		if rayJobInstance.Status.SuspendedAt == nil {
+			// Persist a baseline for jobs suspended before this timestamp was introduced.
+			break
+		}
+		return r.handleSuspendedTTL(ctx, rayJobInstance)
 	case rayv1.JobDeploymentStatusComplete, rayv1.JobDeploymentStatusFailed:
 		defer func() {
 			if err := r.cleanupBatchSchedulerResources(ctx, rayJobInstance); err != nil {
@@ -927,7 +934,33 @@ func initRayJobStatusIfNeed(ctx context.Context, rayJob *rayv1.RayJob) {
 	rayJob.Status.StartTime = &metav1.Time{Time: time.Now()}
 }
 
+// handleSuspendedTTL requires a configured TTL and a persisted SuspendedAt timestamp.
+func (r *RayJobReconciler) handleSuspendedTTL(ctx context.Context, rayJob *rayv1.RayJob) (ctrl.Result, error) {
+	expiry := rayJob.Status.SuspendedAt.Add(time.Duration(*rayJob.Spec.TTLSecondsAfterSuspended) * time.Second)
+	if time.Now().Before(expiry) {
+		// The expiry may pass while computing the delay; fall through to deletion.
+		if requeueAfter := requeueDelayFor(expiry); requeueAfter > 0 {
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
+	}
+	// Do not delete a job that has been resumed or replaced since we read it.
+	err := r.Delete(ctx, rayJob, client.Preconditions{
+		UID: &rayJob.UID, ResourceVersion: &rayJob.ResourceVersion,
+	})
+	if errors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, nil
+	}
+	return ctrl.Result{}, client.IgnoreNotFound(err)
+}
+
 func (r *RayJobReconciler) updateRayJobStatus(ctx context.Context, oldRayJob *rayv1.RayJob, newRayJob *rayv1.RayJob) error {
+	if newRayJob.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusSuspended {
+		if oldRayJob.Status.JobDeploymentStatus != rayv1.JobDeploymentStatusSuspended || newRayJob.Status.SuspendedAt == nil {
+			newRayJob.Status.SuspendedAt = &metav1.Time{Time: time.Now()}
+		}
+	} else {
+		newRayJob.Status.SuspendedAt = nil
+	}
 	logger := ctrl.LoggerFrom(ctx)
 	oldRayJobStatus := oldRayJob.Status
 	newRayJobStatus := newRayJob.Status
@@ -941,6 +974,7 @@ func (r *RayJobReconciler) updateRayJobStatus(ctx context.Context, oldRayJob *ra
 	if oldRayJobStatus.JobStatus != newRayJobStatus.JobStatus ||
 		oldRayJobStatus.JobDeploymentStatus != newRayJobStatus.JobDeploymentStatus ||
 		rayClusterStatusChanged ||
+		!oldRayJobStatus.SuspendedAt.Equal(newRayJobStatus.SuspendedAt) ||
 		jobStatusCheckFailureStartTimeChanged {
 		if rayv1.IsJobDeploymentTerminal(newRayJobStatus.JobDeploymentStatus) {
 			newRayJob.Status.EndTime = &metav1.Time{Time: time.Now()}

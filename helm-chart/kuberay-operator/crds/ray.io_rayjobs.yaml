@@ -13652,6 +13652,10 @@ spec:
                 default: 0
                 format: int32
                 type: integer
+              ttlSecondsAfterSuspended:
+                format: int32
+                minimum: 0
+                type: integer
             type: object
           status:
             properties:
@@ -13810,6 +13814,9 @@ spec:
                 default: 0
                 format: int32
                 type: integer
+              suspendedAt:
+                format: date-time
+                type: string
             type: object
         type: object
     served: true
