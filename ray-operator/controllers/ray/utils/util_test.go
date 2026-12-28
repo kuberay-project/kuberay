@@ -3,7 +3,14 @@ package utils
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,8 +19,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -2640,4 +2652,591 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+type fakeTestManager struct {
+	manager.Manager
+	cli        client.Client
+	cfg        *rest.Config
+	httpClient *http.Client
+}
+
+func (m *fakeTestManager) GetClient() client.Client    { return m.cli }
+func (m *fakeTestManager) GetConfig() *rest.Config     { return m.cfg }
+func (m *fakeTestManager) GetHTTPClient() *http.Client { return m.httpClient }
+
+func newHeadPodForTest(cluster *rayv1.RayCluster, name, podIP string, phase corev1.PodPhase, controlled bool) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				RayClusterLabelKey:  cluster.Name,
+				RayNodeTypeLabelKey: string(rayv1.HeadNode),
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "ray-head"},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: phase,
+			PodIP: podIP,
+		},
+	}
+	if controlled {
+		pod.OwnerReferences = []metav1.OwnerReference{
+			*metav1.NewControllerRef(cluster, rayv1.SchemeGroupVersion.WithKind("RayCluster")),
+		}
+	}
+	return pod
+}
+
+func TestResolveOwnedHeadPod(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, rayv1.AddToScheme(scheme))
+
+	cluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster",
+			Namespace: "default",
+			UID:       "cluster-uid-1",
+		},
+	}
+	otherCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster",
+			Namespace: "default",
+			UID:       "cluster-uid-other",
+		},
+	}
+
+	tests := []struct {
+		cluster *rayv1.RayCluster
+		name    string
+		wantPod string
+		wantErr string
+		pods    []client.Object
+	}{
+		{
+			name:    "single running owned head pod succeeds",
+			cluster: cluster,
+			pods:    []client.Object{newHeadPodForTest(cluster, "head-owned", "10.0.0.5", corev1.PodRunning, true)},
+			wantPod: "head-owned",
+		},
+		{
+			name:    "ignores unowned pod when owned head pod exists",
+			cluster: cluster,
+			pods: []client.Object{
+				newHeadPodForTest(cluster, "head-unowned", "10.0.0.99", corev1.PodRunning, false),
+				newHeadPodForTest(otherCluster, "head-other-owner", "10.0.0.98", corev1.PodRunning, true),
+				newHeadPodForTest(cluster, "head-owned", "10.0.0.5", corev1.PodRunning, true),
+			},
+			wantPod: "head-owned",
+		},
+		{
+			name:    "unowned pod alone returns error",
+			cluster: cluster,
+			pods:    []client.Object{newHeadPodForTest(cluster, "head-unowned", "10.0.0.99", corev1.PodRunning, false)},
+			wantErr: "unable to find head pod controlled by RayCluster",
+		},
+		{
+			name:    "nil cluster returns error",
+			cluster: nil,
+			wantErr: "rayCluster is nil",
+		},
+		{
+			name: "empty UID returns error",
+			cluster: &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+			},
+			wantErr: "has empty UID",
+		},
+		{
+			name:    "zero owned pods returns error",
+			cluster: cluster,
+			wantErr: "unable to find head pod controlled by RayCluster",
+		},
+		{
+			name:    "multiple owned pods returns error",
+			cluster: cluster,
+			pods: []client.Object{
+				newHeadPodForTest(cluster, "head-1", "10.0.0.5", corev1.PodRunning, true),
+				newHeadPodForTest(cluster, "head-2", "10.0.0.6", corev1.PodRunning, true),
+			},
+			wantErr: "found 2 head pods controlled by RayCluster",
+		},
+		{
+			name:    "pending pod returns error",
+			cluster: cluster,
+			pods:    []client.Object{newHeadPodForTest(cluster, "head-pending", "10.0.0.5", corev1.PodPending, true)},
+			wantErr: `is in phase "Pending", expected "Running"`,
+		},
+		{
+			name:    "failed pod returns error",
+			cluster: cluster,
+			pods:    []client.Object{newHeadPodForTest(cluster, "head-failed", "10.0.0.5", corev1.PodFailed, true)},
+			wantErr: `is in phase "Failed", expected "Running"`,
+		},
+		{
+			name:    "succeeded pod returns error",
+			cluster: cluster,
+			pods:    []client.Object{newHeadPodForTest(cluster, "head-succeeded", "10.0.0.5", corev1.PodSucceeded, true)},
+			wantErr: `is in phase "Succeeded", expected "Running"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.pods...).Build()
+			got, err := ResolveOwnedHeadPod(context.Background(), cli, tt.cluster)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantPod, got.Name)
+		})
+	}
+}
+
+func TestResolveHeadPodDashboardPort(t *testing.T) {
+	tests := []struct {
+		cluster *rayv1.RayCluster
+		pod     *corev1.Pod
+		name    string
+		want    int32
+	}{
+		{
+			name: "rayStartParams dashboard-port takes precedence",
+			cluster: &rayv1.RayCluster{
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						RayStartParams: map[string]string{"dashboard-port": "9265"},
+					},
+				},
+			},
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Ports: []corev1.ContainerPort{{Name: DashboardPortName, ContainerPort: 8365}}},
+					},
+				},
+			},
+			want: 9265,
+		},
+		{
+			name: "invalid rayStartParams falls back to container port",
+			cluster: &rayv1.RayCluster{
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						RayStartParams: map[string]string{"dashboard-port": "not-a-port"},
+					},
+				},
+			},
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Ports: []corev1.ContainerPort{{Name: DashboardPortName, ContainerPort: 8365}}},
+					},
+				},
+			},
+			want: 8365,
+		},
+		{
+			name: "out-of-range rayStartParams falls back to container port",
+			cluster: &rayv1.RayCluster{
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						RayStartParams: map[string]string{"dashboard-port": "70000"},
+					},
+				},
+			},
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Ports: []corev1.ContainerPort{{Name: DashboardPortName, ContainerPort: 8365}}},
+					},
+				},
+			},
+			want: 8365,
+		},
+		{
+			name:    "container port used when rayStartParams unset",
+			cluster: &rayv1.RayCluster{},
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Ports: []corev1.ContainerPort{{Name: DashboardPortName, ContainerPort: 8465}}},
+					},
+				},
+			},
+			want: 8465,
+		},
+		{
+			name:    "falls back to default dashboard port",
+			cluster: &rayv1.RayCluster{},
+			pod:     &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head"}}}},
+			want:    DefaultDashboardPort,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ResolveHeadPodDashboardPort(tt.pod, tt.cluster))
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestGetRayDashboardClientFunc(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, rayv1.AddToScheme(scheme))
+
+	t.Run("direct mode uses owned head pod IP and ignores url argument", func(t *testing.T) {
+		var targetHits atomic.Int32
+		var gotAuth atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			gotAuth.Store(r.Header.Get("x-ray-authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"job_id":"j1","status":"RUNNING"}`))
+		}))
+		defer srv.Close()
+
+		parsed, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		host, portStr, err := net.SplitHostPort(parsed.Host)
+		require.NoError(t, err)
+
+		var unusedHits atomic.Int32
+		unusedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			unusedHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer unusedSrv.Close()
+		unusedURL, err := url.Parse(unusedSrv.URL)
+		require.NoError(t, err)
+
+		cluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "ns1", UID: "uid-1"},
+			Spec: rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					RayStartParams: map[string]string{"dashboard-port": portStr},
+				},
+				AuthOptions: &rayv1.AuthOptions{Mode: rayv1.AuthModeToken},
+			},
+		}
+		pod := newHeadPodForTest(cluster, "my-cluster-head-abc", host, corev1.PodRunning, true)
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: CheckName(cluster.Name), Namespace: cluster.Namespace},
+			Data:       map[string][]byte{RAY_AUTH_TOKEN_SECRET_KEY: []byte("secret-token")},
+		}
+
+		mgr := &fakeTestManager{
+			cli: clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, secret).Build(),
+		}
+		factory := GetRayDashboardClientFunc(context.Background(), mgr, false)
+		c, err := factory(cluster, unusedURL.Host)
+		require.NoError(t, err)
+
+		info, err := c.GetJobInfo(context.Background(), "j1")
+		require.NoError(t, err)
+		assert.Equal(t, rayv1.JobStatusRunning, info.JobStatus)
+		assert.Equal(t, int32(1), targetHits.Load())
+		assert.Equal(t, int32(0), unusedHits.Load())
+		assert.Equal(t, "Bearer secret-token", gotAuth.Load())
+	})
+
+	t.Run("direct mode formats IPv6 and unmaps IPv4-mapped IPv6 and rejects invalid PodIP", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			podIP   string
+			wantURL string
+			wantErr string
+		}{
+			{name: "IPv6", podIP: "fd00::1", wantURL: "http://[fd00::1]:8265/api/jobs/j1"},
+			{name: "IPv4-mapped IPv6", podIP: "::ffff:10.0.0.2", wantURL: "http://10.0.0.2:8265/api/jobs/j1"},
+			{name: "empty PodIP", podIP: "", wantErr: "empty PodIP"},
+			{name: "invalid PodIP", podIP: "not-an-ip", wantErr: "invalid PodIP"},
+			{name: "zoned IPv6 PodIP", podIP: "fe80::1%eth0", wantErr: "invalid PodIP"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cluster := &rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns1", UID: "uid-1"},
+				}
+				pod := newHeadPodForTest(cluster, "c-head", tc.podIP, corev1.PodRunning, true)
+				mgr := &fakeTestManager{
+					cli: clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build(),
+				}
+				factory := GetRayDashboardClientFunc(context.Background(), mgr, false)
+				c, err := factory(cluster, "ignored:8265")
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				var capturedURL string
+				origTransport := http.DefaultTransport
+				http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					capturedURL = req.URL.String()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       ioNopCloserString(`{"job_id":"j1","status":"RUNNING"}`),
+						Header:     make(http.Header),
+					}, nil
+				})
+				defer func() { http.DefaultTransport = origTransport }()
+
+				info, err := c.GetJobInfo(context.Background(), "j1")
+				require.NoError(t, err)
+				assert.Equal(t, rayv1.JobStatusRunning, info.JobStatus)
+				assert.Equal(t, tc.wantURL, capturedURL)
+			})
+		}
+	})
+
+	t.Run("proxy mode uses pods/proxy with manager transport", func(t *testing.T) {
+		cluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "ns1", UID: "uid-1"},
+			Spec: rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					RayStartParams: map[string]string{"dashboard-port": "8365"},
+				},
+			},
+			Status: rayv1.RayClusterStatus{
+				Head: rayv1.HeadInfo{ServiceName: "stale-service-name"},
+			},
+		}
+		pod := newHeadPodForTest(cluster, "my-cluster-head-xyz", "10.0.0.7", corev1.PodRunning, true)
+		var capturedPath string
+		var transportCalled atomic.Bool
+		mgr := &fakeTestManager{
+			cli: clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build(),
+			cfg: &rest.Config{Host: "https://apiserver.local:6443/"},
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					transportCalled.Store(true)
+					capturedPath = req.URL.String()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       ioNopCloserString(`{"job_id":"j1","status":"SUCCEEDED"}`),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			},
+		}
+
+		factory := GetRayDashboardClientFunc(context.Background(), mgr, true)
+		c, err := factory(cluster, "ignored:8265")
+		require.NoError(t, err)
+
+		info, err := c.GetJobInfo(context.Background(), "j1")
+		require.NoError(t, err)
+		assert.True(t, transportCalled.Load())
+		assert.Equal(t, rayv1.JobStatusSucceeded, info.JobStatus)
+		assert.Equal(t, "https://apiserver.local:6443/api/v1/namespaces/ns1/pods/my-cluster-head-xyz:8365/proxy/api/jobs/j1", capturedPath)
+	})
+
+	t.Run("nil manager works in direct mode and errors in proxy mode", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"job_id":"j1","status":"RUNNING"}`))
+		}))
+		defer srv.Close()
+		parsed, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+
+		directFactory := GetRayDashboardClientFunc(context.Background(), nil, false)
+		c, err := directFactory(&rayv1.RayCluster{}, parsed.Host)
+		require.NoError(t, err)
+		info, err := c.GetJobInfo(context.Background(), "j1")
+		require.NoError(t, err)
+		assert.Equal(t, rayv1.JobStatusRunning, info.JobStatus)
+
+		proxyFactory := GetRayDashboardClientFunc(context.Background(), nil, true)
+		_, err = proxyFactory(&rayv1.RayCluster{}, parsed.Host)
+		require.ErrorContains(t, err, "manager is required")
+
+		authCluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "auth-c", Namespace: "ns1"},
+			Spec:       rayv1.RayClusterSpec{AuthOptions: &rayv1.AuthOptions{Mode: rayv1.AuthModeToken}},
+		}
+		_, err = directFactory(authCluster, parsed.Host)
+		require.ErrorContains(t, err, "manager is required to get auth secret")
+	})
+
+	t.Run("redirects are rejected on GetJobInfo and SubmitJobReq", func(t *testing.T) {
+		for _, status := range []int{
+			http.StatusMovedPermanently,
+			http.StatusFound,
+			http.StatusTemporaryRedirect,
+			http.StatusPermanentRedirect,
+		} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				var targetHits atomic.Int32
+				target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					targetHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"job_id":"j1","status":"SUCCEEDED"}`))
+				}))
+				defer target.Close()
+
+				redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, target.URL+"/redirected", status)
+				}))
+				defer redir.Close()
+
+				parsed, err := url.Parse(redir.URL)
+				require.NoError(t, err)
+				host, portStr, err := net.SplitHostPort(parsed.Host)
+				require.NoError(t, err)
+
+				cluster := &rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "redir-c", Namespace: "ns1", UID: "uid-r"},
+					Spec: rayv1.RayClusterSpec{
+						HeadGroupSpec: rayv1.HeadGroupSpec{
+							RayStartParams: map[string]string{"dashboard-port": portStr},
+						},
+					},
+				}
+				pod := newHeadPodForTest(cluster, "redir-c-head", host, corev1.PodRunning, true)
+				mgr := &fakeTestManager{
+					cli: clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build(),
+				}
+				factory := GetRayDashboardClientFunc(context.Background(), mgr, false)
+				c, err := factory(cluster, "ignored:8265")
+				require.NoError(t, err)
+
+				_, err = c.GetJobInfo(context.Background(), "j1")
+				require.ErrorContains(t, err, "HTTP redirects are not allowed")
+
+				_, err = c.SubmitJobReq(context.Background(), nil)
+				require.ErrorContains(t, err, "HTTP redirects are not allowed")
+				assert.Equal(t, int32(0), targetHits.Load())
+			})
+		}
+	})
+}
+
+func ioNopCloserString(s string) *readCloserString {
+	return &readCloserString{Reader: strings.NewReader(s)}
+}
+
+type readCloserString struct{ *strings.Reader }
+
+func (*readCloserString) Close() error { return nil }
+
+func TestGetRayHttpProxyClientFunc(t *testing.T) {
+	t.Run("direct mode IPv4 succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/"+RayServeProxyHealthPath, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		parsed, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		host, portStr, err := net.SplitHostPort(parsed.Host)
+		require.NoError(t, err)
+		port, err := strconv.Atoi(portStr)
+		require.NoError(t, err)
+
+		factory := GetRayHttpProxyClientFunc(nil, false)
+		c := factory(host, "ns1", "head-pod", port)
+		require.NoError(t, c.CheckProxyActorHealth(context.Background()))
+	})
+
+	t.Run("direct mode formats IPv6 and rejects empty or invalid hostIp and port", func(t *testing.T) {
+		factory := GetRayHttpProxyClientFunc(nil, false)
+		ipv6Client := factory("fd00::1", "ns1", "head-pod", 8000).(*RayHttpProxyClient)
+		assert.Equal(t, "http://[fd00::1]:8000/", ipv6Client.httpProxyURL)
+
+		mappedClient := factory("::ffff:10.0.0.3", "ns1", "head-pod", 8000).(*RayHttpProxyClient)
+		assert.Equal(t, "http://10.0.0.3:8000/", mappedClient.httpProxyURL)
+
+		for _, tc := range []struct {
+			host string
+			port int
+		}{
+			{host: "", port: 8000},
+			{host: "not-an-ip", port: 8000},
+			{host: "fe80::1%eth0", port: 8000},
+			{host: "10.0.0.3", port: 0},
+			{host: "10.0.0.3", port: 70000},
+		} {
+			c := factory(tc.host, "ns1", "head-pod", tc.port)
+			err := c.CheckProxyActorHealth(context.Background())
+			require.ErrorContains(t, err, "empty httpProxyURL")
+		}
+	})
+
+	t.Run("proxy mode hits pods/proxy health endpoint", func(t *testing.T) {
+		var capturedURL string
+		mgr := &fakeTestManager{
+			cfg: &rest.Config{Host: "https://apiserver.local:6443/"},
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					capturedURL = req.URL.String()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       http.NoBody,
+						Header:     make(http.Header),
+					}, nil
+				}),
+			},
+		}
+		factory := GetRayHttpProxyClientFunc(mgr, true)
+		c := factory("10.0.0.3", "ns1", "head-pod", 8000)
+		require.NoError(t, c.CheckProxyActorHealth(context.Background()))
+		assert.Equal(t, "https://apiserver.local:6443/api/v1/namespaces/ns1/pods/head-pod:8000/proxy/"+RayServeProxyHealthPath, capturedURL)
+	})
+
+	t.Run("proxy mode with nil manager fails cleanly", func(t *testing.T) {
+		factory := GetRayHttpProxyClientFunc(nil, true)
+		c := factory("10.0.0.3", "ns1", "head-pod", 8000)
+		require.ErrorContains(t, c.CheckProxyActorHealth(context.Background()), "empty httpProxyURL")
+	})
+
+	t.Run("redirects are rejected by factory client and InitClient", func(t *testing.T) {
+		for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				var targetHits atomic.Int32
+				target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					targetHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer target.Close()
+
+				redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, target.URL+"/redirected", status)
+				}))
+				defer redir.Close()
+
+				parsed, err := url.Parse(redir.URL)
+				require.NoError(t, err)
+				host, portStr, err := net.SplitHostPort(parsed.Host)
+				require.NoError(t, err)
+				port, err := strconv.Atoi(portStr)
+				require.NoError(t, err)
+
+				factory := GetRayHttpProxyClientFunc(nil, false)
+				c := factory(host, "ns1", "head-pod", port)
+				require.ErrorContains(t, c.CheckProxyActorHealth(context.Background()), "HTTP redirects are not allowed")
+
+				initClient := &RayHttpProxyClient{httpProxyURL: redir.URL + "/"}
+				initClient.InitClient()
+				require.ErrorContains(t, initClient.CheckProxyActorHealth(context.Background()), "HTTP redirects are not allowed")
+				assert.Equal(t, int32(0), targetHits.Load())
+			})
+		}
+	})
 }

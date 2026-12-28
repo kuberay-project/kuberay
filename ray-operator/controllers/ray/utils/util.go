@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"reflect"
 	"regexp"
@@ -1073,6 +1075,67 @@ func FetchHeadServiceURL(ctx context.Context, cli client.Client, rayCluster *ray
 	return headServiceURL, nil
 }
 
+// disallowHTTPRedirects prevents operator HTTP clients from following HTTP redirects.
+func disallowHTTPRedirects(*http.Request, []*http.Request) error {
+	return errors.New("HTTP redirects are not allowed")
+}
+
+// ResolveOwnedHeadPod returns the single running head Pod controlled by rayCluster.
+func ResolveOwnedHeadPod(ctx context.Context, reader client.Reader, rayCluster *rayv1.RayCluster) (*corev1.Pod, error) {
+	if rayCluster == nil {
+		return nil, fmt.Errorf("rayCluster is nil")
+	}
+	if rayCluster.UID == "" {
+		return nil, fmt.Errorf("rayCluster %s/%s has empty UID", rayCluster.Namespace, rayCluster.Name)
+	}
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods,
+		client.InNamespace(rayCluster.Namespace),
+		client.MatchingLabels{
+			RayClusterLabelKey:  rayCluster.Name,
+			RayNodeTypeLabelKey: string(rayv1.HeadNode),
+		},
+	); err != nil {
+		return nil, err
+	}
+	var owned []*corev1.Pod
+	for i := range pods.Items {
+		if metav1.IsControlledBy(&pods.Items[i], rayCluster) {
+			owned = append(owned, &pods.Items[i])
+		}
+	}
+	if len(owned) == 0 {
+		return nil, fmt.Errorf("unable to find head pod controlled by RayCluster %s/%s", rayCluster.Namespace, rayCluster.Name)
+	}
+	if len(owned) > 1 {
+		return nil, fmt.Errorf("found %d head pods controlled by RayCluster %s/%s", len(owned), rayCluster.Namespace, rayCluster.Name)
+	}
+	headPod := owned[0]
+	if headPod.Status.Phase != corev1.PodRunning {
+		return nil, fmt.Errorf("head pod %s/%s is in phase %q, expected %q", headPod.Namespace, headPod.Name, headPod.Status.Phase, corev1.PodRunning)
+	}
+	return headPod, nil
+}
+
+// ResolveHeadPodDashboardPort returns the Ray dashboard port on the given head Pod.
+// It checks headGroupSpec.rayStartParams["dashboard-port"] first, then the container
+// port named "dashboard" on the Ray head container, and falls back to DefaultDashboardPort.
+func ResolveHeadPodDashboardPort(headPod *corev1.Pod, rayCluster *rayv1.RayCluster) int32 {
+	if rayCluster != nil {
+		if portStr, ok := rayCluster.Spec.HeadGroupSpec.RayStartParams["dashboard-port"]; ok {
+			if port, err := strconv.ParseInt(portStr, 10, 32); err == nil && port > 0 && port <= 65535 {
+				return int32(port)
+			}
+		}
+	}
+	if headPod != nil && len(headPod.Spec.Containers) > RayContainerIndex {
+		if port := FindContainerPort(&headPod.Spec.Containers[RayContainerIndex], DashboardPortName, 0); port > 0 && port <= 65535 {
+			return port
+		}
+	}
+	return DefaultDashboardPort
+}
+
 func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKubernetesProxy bool) func(rayCluster *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
 	return func(rayCluster *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error) {
 		dashboardClient := &dashboardclient.RayDashboardClient{}
@@ -1082,6 +1145,9 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 			secretName := CheckName(rayCluster.Name)
 			if rayCluster.Spec.AuthOptions.SecretName != nil && *rayCluster.Spec.AuthOptions.SecretName != "" {
 				secretName = *rayCluster.Spec.AuthOptions.SecretName
+			}
+			if mgr == nil {
+				return nil, fmt.Errorf("manager is required to get auth secret %s/%s", rayCluster.Namespace, secretName)
 			}
 			secret := &corev1.Secret{}
 			secretKey := types.NamespacedName{
@@ -1102,23 +1168,39 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 		}
 
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: disallowHTTPRedirects,
 		}
-		dashboardURL := fmt.Sprintf("http://%s", url)
+		var dashboardURL string
 
-		if useKubernetesProxy {
-			var err error
-			headSvcName := rayCluster.Status.Head.ServiceName
-			if headSvcName == "" {
-				headSvcName, err = GenerateHeadServiceName(RayClusterCRD, rayCluster.Spec, rayCluster.Name)
-				if err != nil {
-					err = fmt.Errorf("failed to construct Ray dashboard client: %w", err)
-					return nil, err
-				}
+		if mgr != nil {
+			headPod, err := ResolveOwnedHeadPod(ctx, mgr.GetClient(), rayCluster)
+			if err != nil {
+				return nil, fmt.Errorf("failed to construct Ray dashboard client: %w", err)
 			}
-			// Use the manager transport for TLS and API server authentication.
-			httpClient.Transport = mgr.GetHTTPClient().Transport
-			dashboardURL = fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s:dashboard/proxy", mgr.GetConfig().Host, rayCluster.Namespace, headSvcName)
+			dashboardPort := ResolveHeadPodDashboardPort(headPod, rayCluster)
+			if useKubernetesProxy {
+				if mgr.GetConfig() == nil || mgr.GetHTTPClient() == nil {
+					return nil, fmt.Errorf("failed to construct Ray dashboard client: manager REST config and HTTP client are required when useKubernetesProxy is enabled")
+				}
+				// Use the manager transport for TLS and API server authentication.
+				httpClient.Transport = mgr.GetHTTPClient().Transport
+				dashboardURL = fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%d/proxy", strings.TrimRight(mgr.GetConfig().Host, "/"), headPod.Namespace, headPod.Name, dashboardPort)
+			} else {
+				if headPod.Status.PodIP == "" {
+					return nil, fmt.Errorf("failed to construct Ray dashboard client: head pod %s/%s has empty PodIP", headPod.Namespace, headPod.Name)
+				}
+				addr, err := netip.ParseAddr(headPod.Status.PodIP)
+				if err != nil || addr.Zone() != "" {
+					return nil, fmt.Errorf("failed to construct Ray dashboard client: head pod %s/%s has invalid PodIP %q", headPod.Namespace, headPod.Name, headPod.Status.PodIP)
+				}
+				dashboardURL = fmt.Sprintf("http://%s", net.JoinHostPort(addr.Unmap().String(), strconv.Itoa(int(dashboardPort))))
+			}
+		} else {
+			if useKubernetesProxy {
+				return nil, fmt.Errorf("failed to construct Ray dashboard client: manager is required when useKubernetesProxy is enabled")
+			}
+			dashboardURL = fmt.Sprintf("http://%s", url)
 		}
 		dashboardClient.InitClient(httpClient, dashboardURL, authToken)
 
@@ -1129,14 +1211,19 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 func GetRayHttpProxyClientFunc(mgr manager.Manager, useKubernetesProxy bool) func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 	return func(hostIp, podNamespace, podName string, port int) RayHttpProxyClientInterface {
 		httpClient := &http.Client{
-			Timeout: rayHTTPClientTimeout(useKubernetesProxy),
+			Timeout:       rayHTTPClientTimeout(useKubernetesProxy),
+			CheckRedirect: disallowHTTPRedirects,
 		}
-		httpProxyURL := fmt.Sprintf("http://%s:%d/", hostIp, port)
+		var httpProxyURL string
 
 		if useKubernetesProxy {
-			// Use the manager's transport for TLS and API server authentication.
-			httpClient.Transport = mgr.GetHTTPClient().Transport
-			httpProxyURL = fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%d/proxy/", mgr.GetConfig().Host, podNamespace, podName, port)
+			if mgr != nil && mgr.GetConfig() != nil && mgr.GetHTTPClient() != nil {
+				// Use the manager's transport for TLS and API server authentication.
+				httpClient.Transport = mgr.GetHTTPClient().Transport
+				httpProxyURL = fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%d/proxy/", strings.TrimRight(mgr.GetConfig().Host, "/"), podNamespace, podName, port)
+			}
+		} else if addr, err := netip.ParseAddr(hostIp); err == nil && addr.Zone() == "" && port > 0 && port <= 65535 {
+			httpProxyURL = fmt.Sprintf("http://%s/", net.JoinHostPort(addr.Unmap().String(), strconv.Itoa(port)))
 		}
 
 		return &RayHttpProxyClient{
