@@ -1,6 +1,7 @@
 package historyserver
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,17 +9,23 @@ import (
 	"testing"
 
 	"github.com/emicklei/go-restful/v3"
+	"github.com/stretchr/testify/require"
 )
 
 func TestArchivedGrafanaHealth(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, expectedMessage string
-		status                      int
-		result                      bool
+		status, expectedStatus      int
+		expectedErrorData           map[string]any
 	}{
-		{"healthy", `{"database":"ok"}`, "Grafana running", 200, true},
-		{"unhealthy database", `{"database":"failed"}`, "Grafana healthcheck failed. Database not ok.", 200, false},
-		{"bad status", `{}`, "Grafana healthcheck failed", 503, false},
+		{"healthy", `{"database":"ok"}`, "Grafana running", 200, 200, nil},
+		{
+			"unhealthy database", `{"database":"failed","version":"11"}`, "Grafana healthcheck failed. Database not ok.", 200, 500,
+			map[string]any{"status": float64(200), "json": map[string]any{"database": "failed", "version": "11"}},
+		},
+		{"bad status", `{}`, "Grafana healthcheck failed", 503, 500, map[string]any{"status": float64(503)}},
+		{"bad JSON", `{`, "Grafana healthcheck failed", 200, 500, nil},
+		{"missing database", `{}`, "Grafana healthcheck failed", 200, 500, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			grafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,11 +49,18 @@ func TestArchivedGrafanaHealth(t *testing.T) {
 			if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Result != tc.result || got.Msg != tc.expectedMessage {
-				t.Fatalf("unexpected response: %+v", got)
-			}
-			if tc.result && (got.Data["sessionName"] != "archived-session" || got.Data["grafanaClusterFilter"] != "archived-cluster" || got.Data["grafanaHost"] != cfg.GrafanaIframeHost) {
-				t.Fatalf("wrong archived session context: %+v", got.Data)
+			require.Equal(t, tc.expectedStatus, recorder.Code)
+			require.Equal(t, tc.expectedStatus == http.StatusOK, got.Result)
+			require.Equal(t, tc.expectedMessage, got.Msg)
+			switch {
+			case got.Result:
+				require.Equal(t, "archived-session", got.Data["sessionName"])
+				require.Equal(t, "archived-cluster", got.Data["grafanaClusterFilter"])
+				require.Equal(t, cfg.GrafanaIframeHost, got.Data["grafanaHost"])
+			case tc.expectedErrorData != nil:
+				require.Equal(t, tc.expectedErrorData, got.Data)
+			default:
+				require.NotEmpty(t, got.Data["exception"])
 			}
 		})
 	}
@@ -58,6 +72,7 @@ func TestArchivedGrafanaDisabled(t *testing.T) {
 	req.SetAttribute(COOKIE_SESSION_NAME_KEY, "archived-session")
 	recorder := httptest.NewRecorder()
 	handler.getGrafanaHealth(req, restful.NewResponse(recorder))
+	require.Equal(t, http.StatusOK, recorder.Code)
 	var got metricsHealthResponse
 	if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
@@ -69,14 +84,13 @@ func TestArchivedGrafanaDisabled(t *testing.T) {
 
 func TestArchivedPrometheusHealth(t *testing.T) {
 	for _, tc := range []struct {
-		name, body string
-		status     int
-		result     bool
+		name, body             string
+		status, expectedStatus int
 	}{
-		{"healthy", `{"status":"success"}`, 200, true},
-		{"API failure", `{"status":"error"}`, 200, false},
-		{"bad JSON", `{`, 200, false},
-		{"bad status", `{}`, 503, false},
+		{"healthy", `{"status":"success"}`, 200, 200},
+		{"API failure", `{"status":"error"}`, 200, 500},
+		{"bad JSON", `{`, 200, 500},
+		{"bad status", `{}`, 503, 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prometheus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,9 +113,44 @@ func TestArchivedPrometheusHealth(t *testing.T) {
 			if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Result != tc.result {
-				t.Fatalf("unexpected response: %+v", got)
+			require.Equal(t, tc.expectedStatus, recorder.Code)
+			require.Equal(t, tc.expectedStatus == http.StatusOK, got.Result)
+			if got.Result {
+				require.Equal(t, "prometheus running", got.Msg)
+				require.Equal(t, map[string]any{}, got.Data)
+			} else {
+				require.Equal(t, "prometheus healthcheck failed.", got.Msg)
+				require.Equal(t, map[string]any{"status": float64(tc.status)}, got.Data)
 			}
+		})
+	}
+}
+
+func TestArchivedMetricsRequestError(t *testing.T) {
+	const endpoint = "https://metrics.example.com?token=private"
+	handler := &ServerHandler{
+		metricsConfig:     MetricsConfig{GrafanaHost: endpoint, PrometheusHost: endpoint},
+		metricsHTTPClient: http.DefaultClient,
+	}
+	for _, tc := range []struct {
+		name, field string
+		probe       restful.RouteFunction
+	}{
+		{"grafana", "exception", handler.archivedGrafanaHealth},
+		{"prometheus", "reason", handler.archivedPrometheusHealth},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			req := restful.NewRequest(httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
+			recorder := httptest.NewRecorder()
+			tc.probe(req, restful.NewResponse(recorder))
+			require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			var got metricsHealthResponse
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &got))
+			require.False(t, got.Result)
+			require.Equal(t, context.Canceled.Error(), got.Data[tc.field])
+			require.NotContains(t, recorder.Body.String(), "private")
 		})
 	}
 }

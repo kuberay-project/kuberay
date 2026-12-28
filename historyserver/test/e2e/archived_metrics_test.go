@@ -114,8 +114,20 @@ func testArchivedMetrics(test Test, g *WithT, namespace *corev1.Namespace, s3Cli
 		}))
 	}, TestTimeoutMedium).Should(Succeed())
 
+	verifyArchivedGrafanaHealthEndpoint(g, historyClient, historyServerURL, clusterName, session)
+	verifyHistoryServerPrometheusHealthEndpoint(test, g, historyClient, historyServerURL)
+
+	retained := queryArchivedMetric(g, prometheusClient, prometheusURL, query, string(sample[0]))
+	g.Expect(retained).To(ContainElement(And(
+		WithTransform(func(series archivedMetricSeries) map[string]string { return series.Metric }, Equal(seriesLabels)),
+		WithTransform(func(series archivedMetricSeries) []archivedMetricSample { return series.Values }, ContainElement(sample)),
+	)), "the same labeled sample must remain queryable at its original scrape time")
+	DeleteS3Bucket(test, g, s3Client)
+}
+
+func verifyArchivedGrafanaHealthEndpoint(g *WithT, client *http.Client, historyServerURL, clusterName, session string) {
 	g.Eventually(func(gg Gomega) {
-		body := getHistoryServerJSON(gg, historyClient, historyServerURL+HistoryServerEndpointGrafanaHealth)
+		body := getHistoryServerJSON(gg, client, historyServerURL+HistoryServerEndpointGrafanaHealth)
 		var response struct {
 			Result bool `json:"result"`
 			Data   struct {
@@ -130,14 +142,6 @@ func testArchivedMetrics(test Test, g *WithT, namespace *corev1.Namespace, s3Cli
 		gg.Expect(response.Data.GrafanaClusterFilter).To(Equal(clusterName))
 		gg.Expect(response.Data.SessionName).To(Equal(session))
 	}, TestTimeoutShort).Should(Succeed())
-	verifyHistoryServerPrometheusHealthEndpoint(test, g, historyClient, historyServerURL)
-
-	retained := queryArchivedMetric(g, prometheusClient, prometheusURL, query, string(sample[0]))
-	g.Expect(retained).To(ContainElement(And(
-		WithTransform(func(series archivedMetricSeries) map[string]string { return series.Metric }, Equal(seriesLabels)),
-		WithTransform(func(series archivedMetricSeries) []archivedMetricSample { return series.Values }, ContainElement(sample)),
-	)), "the same labeled sample must remain queryable at its original scrape time")
-	DeleteS3Bucket(test, g, s3Client)
 }
 
 func queryArchivedMetric(g Gomega, client *http.Client, endpoint, query, at string) []archivedMetricSeries {

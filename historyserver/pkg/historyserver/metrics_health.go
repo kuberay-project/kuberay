@@ -2,6 +2,7 @@ package historyserver
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -17,16 +18,32 @@ type metricsHealthResponse struct {
 }
 
 func writeMetricsHealth(resp *restful.Response, result bool, message string, data map[string]any) {
-	_ = resp.WriteAsJson(metricsHealthResponse{Result: result, Msg: message, Data: data})
+	status := http.StatusOK
+	if !result {
+		status = http.StatusInternalServerError
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	_ = resp.WriteHeaderAndJson(status, metricsHealthResponse{Result: result, Msg: message, Data: data}, restful.MIME_JSON)
 }
 
-func metricsURL(host, suffix string) (string, error) {
+// Report the transport error without echoing the configured URL or its query credentials.
+func metricsRequestError(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err.Error()
+	}
+	return err.Error()
+}
+
+func metricsURL(host, suffix string) (*url.URL, error) {
 	u, err := url.Parse(host)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + suffix
-	return u.String(), nil
+	return u, nil
 }
 
 func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restful.Response) {
@@ -37,17 +54,17 @@ func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restfu
 	}
 	endpoint, err := metricsURL(cfg.GrafanaHost, "/api/health")
 	if err != nil {
-		writeMetricsHealth(resp, false, "Grafana healthcheck failed", nil)
+		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"exception": "invalid Grafana URL"})
 		return
 	}
-	probe, err := http.NewRequestWithContext(req.Request.Context(), http.MethodGet, endpoint, nil)
+	probe, err := http.NewRequestWithContext(req.Request.Context(), http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		writeMetricsHealth(resp, false, "Grafana healthcheck failed", nil)
+		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"exception": "invalid Grafana request"})
 		return
 	}
 	upstream, err := s.metricsHTTPClient.Do(probe)
 	if err != nil {
-		writeMetricsHealth(resp, false, "Grafana healthcheck failed", nil)
+		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"exception": metricsRequestError(err)})
 		return
 	}
 	defer upstream.Body.Close()
@@ -56,11 +73,21 @@ func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restfu
 		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"status": upstream.StatusCode})
 		return
 	}
-	var health struct {
-		Database string `json:"database"`
+	var health map[string]any
+	if err := json.NewDecoder(upstream.Body).Decode(&health); err != nil {
+		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"exception": err.Error()})
+		return
 	}
-	if err := json.NewDecoder(upstream.Body).Decode(&health); err != nil || health.Database != "ok" {
-		writeMetricsHealth(resp, false, "Grafana healthcheck failed. Database not ok.", nil)
+	database, ok := health["database"]
+	if !ok {
+		writeMetricsHealth(resp, false, "Grafana healthcheck failed", map[string]any{"exception": "missing database field"})
+		return
+	}
+	if database != "ok" {
+		writeMetricsHealth(resp, false, "Grafana healthcheck failed. Database not ok.", map[string]any{
+			"status": upstream.StatusCode,
+			"json":   health,
+		})
 		return
 	}
 	writeMetricsHealth(resp, true, "Grafana running", map[string]any{
@@ -74,14 +101,9 @@ func (s *ServerHandler) archivedGrafanaHealth(req *restful.Request, resp *restfu
 }
 
 func (s *ServerHandler) archivedPrometheusHealth(req *restful.Request, resp *restful.Response) {
-	endpoint, err := metricsURL(s.metricsConfig.PrometheusHost, "/api/v1/query")
+	u, err := metricsURL(s.metricsConfig.PrometheusHost, "/api/v1/query")
 	if err != nil {
-		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
-		return
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", map[string]any{"reason": "invalid Prometheus URL"})
 		return
 	}
 	q := u.Query()
@@ -89,7 +111,7 @@ func (s *ServerHandler) archivedPrometheusHealth(req *restful.Request, resp *res
 	u.RawQuery = q.Encode()
 	probe, err := http.NewRequestWithContext(req.Request.Context(), http.MethodGet, u.String(), nil)
 	if err != nil {
-		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", map[string]any{"reason": "invalid Prometheus request"})
 		return
 	}
 	for name, value := range s.metricsConfig.PrometheusHeaders {
@@ -97,7 +119,7 @@ func (s *ServerHandler) archivedPrometheusHealth(req *restful.Request, resp *res
 	}
 	upstream, err := s.metricsHTTPClient.Do(probe)
 	if err != nil {
-		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", map[string]any{"reason": metricsRequestError(err)})
 		return
 	}
 	defer upstream.Body.Close()
@@ -110,7 +132,7 @@ func (s *ServerHandler) archivedPrometheusHealth(req *restful.Request, resp *res
 		Status string `json:"status"`
 	}
 	if err := json.NewDecoder(upstream.Body).Decode(&health); err != nil || health.Status != "success" {
-		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", nil)
+		writeMetricsHealth(resp, false, "prometheus healthcheck failed.", map[string]any{"status": upstream.StatusCode})
 		return
 	}
 	writeMetricsHealth(resp, true, "prometheus running", nil)
