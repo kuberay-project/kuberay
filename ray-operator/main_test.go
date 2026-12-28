@@ -383,6 +383,31 @@ allowedNodeLabels:
 			},
 			expectErr: false,
 		},
+		{
+			name: "config with allowedGatewayRefs",
+			configData: `apiVersion: config.ray.io/v1alpha1
+kind: Configuration
+allowedGatewayRefs:
+- gateway/shared-gateway
+- platform/*
+- "*"
+`,
+			expectedConfig: configapi.Configuration{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Configuration",
+					APIVersion: "config.ray.io/v1alpha1",
+				},
+				MetricsAddr:          ":8080",
+				ProbeAddr:            ":8082",
+				EnableLeaderElection: new(true),
+				ReconcileConcurrency: 1,
+				CollectorImage:       configapi.DefaultCollectorImage,
+				QPS:                  ptr.To(configapi.DefaultQPS),
+				Burst:                ptr.To(configapi.DefaultBurst),
+				AllowedGatewayRefs:   []string{"gateway/shared-gateway", "platform/*", "*"},
+			},
+			expectErr: false,
+		},
 	}
 
 	for _, testcase := range testcases {
@@ -412,5 +437,67 @@ allowedNodeLabels:
 				t.Error("unexpected config")
 			}
 		})
+	}
+}
+
+func TestAllowedGatewayRefsFlagAndValidation(t *testing.T) {
+	if got := parseAllowedGatewayRefsFlag(""); got != nil {
+		t.Fatalf("expected nil for empty flag, got %#v", got)
+	}
+
+	valid := []string{
+		"",
+		"*",
+		"gateway/shared-gateway",
+		"gateway/gw.example.com",
+		"gateway/*",
+		"gateway/shared-gateway,platform/*,*",
+	}
+	for _, raw := range valid {
+		t.Run("valid/"+raw, func(t *testing.T) {
+			if err := validateAllowedGatewayRefs(parseAllowedGatewayRefsFlag(raw)); err != nil {
+				t.Errorf("expected valid flag %q, got error: %v", raw, err)
+			}
+		})
+	}
+
+	invalidFlags := []string{
+		" ",
+		",",
+		"gateway/a,,gateway/b",
+		"gateway/a,",
+		",gateway/a",
+		"gateway/a, gateway/b",
+		" gateway/a",
+		"gateway/a ",
+		"gateway/a\n",
+		"ns",
+		"ns/",
+		"/name",
+		"*/name",
+		"*/*",
+		"a/b/c",
+		"NS/name",
+		"ns/Name",
+		"ns-*/name",
+		"ns/gw-*",
+		"ns.sub/name",
+		"ns/* ",
+		"ns/na me",
+		"ns\t/name",
+	}
+	for _, raw := range invalidFlags {
+		t.Run("invalid-flag/"+raw, func(t *testing.T) {
+			if err := validateAllowedGatewayRefs(parseAllowedGatewayRefsFlag(raw)); err == nil {
+				t.Errorf("expected error for invalid flag %q, got nil", raw)
+			}
+		})
+	}
+
+	if err := validateAllowedGatewayRefs([]string{""}); err == nil {
+		t.Error("expected error for empty slice entry, got nil")
+	}
+	if err := validateAllowedGatewayRefs([]string{"gateway/ok", ""}); err == nil {
+		t.Error("expected error when slice contains an empty entry, got nil")
 	}
 }

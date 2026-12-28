@@ -60,12 +60,17 @@ type RayServiceReconciler struct {
 	// Cache value is map of RayCluster name to Serve application config.
 	ServeConfigs                 *lru.Cache
 	RayClusterDeletionTimestamps cmap.ConcurrentMap[string, time.Time]
+	AllowedGatewayRefs           []string
 	dashboardClientFunc          func(rayCluster *rayv1.RayCluster, url string) (dashboardclient.RayDashboardClientInterface, error)
 	httpProxyClientFunc          func(hostIp, podNamespace, podName string, port int) utils.RayHttpProxyClientInterface
 }
 
+type RayServiceReconcilerOptions struct {
+	AllowedGatewayRefs []string
+}
+
 // NewRayServiceReconciler returns a new reconcile.Reconciler
-func NewRayServiceReconciler(ctx context.Context, mgr manager.Manager, provider utils.ClientProvider) *RayServiceReconciler {
+func NewRayServiceReconciler(ctx context.Context, mgr manager.Manager, options RayServiceReconcilerOptions, provider utils.ClientProvider) *RayServiceReconciler {
 	dashboardClientFunc := provider.GetDashboardClient(ctx, mgr)
 	httpProxyClientFunc := provider.GetHttpProxyClient(mgr)
 	return &RayServiceReconciler{
@@ -74,6 +79,7 @@ func NewRayServiceReconciler(ctx context.Context, mgr manager.Manager, provider 
 		Recorder:                     mgr.GetEventRecorder("rayservice-controller"),
 		ServeConfigs:                 lru.New(utils.ServeConfigLRUSize),
 		RayClusterDeletionTimestamps: cmap.New[time.Time](),
+		AllowedGatewayRefs:           options.AllowedGatewayRefs,
 
 		dashboardClientFunc: dashboardClientFunc,
 		httpProxyClientFunc: httpProxyClientFunc,
@@ -538,16 +544,20 @@ func (r *RayServiceReconciler) deleteRayServiceOwnedResources(ctx context.Contex
 
 		httpRoute := &gwv1.HTTPRoute{}
 		if err := r.Get(ctx, common.RayServiceHTTPRouteNamespacedName(rayServiceInstance), httpRoute); err == nil {
-			allDeleted = false
-			if httpRoute.DeletionTimestamp.IsZero() {
-				logger.Info("Deleting HTTPRoute for suspend", "name", httpRoute.Name)
-				if err := r.Delete(ctx, httpRoute, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
-					r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteHTTPRoute), string(utils.DeleteAction),
-						"Failed to delete the HTTPRoute %s/%s during suspend: %v", httpRoute.Namespace, httpRoute.Name, err)
-					return false, err
+			if metav1.IsControlledBy(httpRoute, rayServiceInstance) {
+				allDeleted = false
+				if httpRoute.DeletionTimestamp.IsZero() {
+					logger.Info("Deleting HTTPRoute for suspend", "name", httpRoute.Name)
+					if err := r.Delete(ctx, httpRoute, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
+						r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteHTTPRoute), string(utils.DeleteAction),
+							"Failed to delete the HTTPRoute %s/%s during suspend: %v", httpRoute.Namespace, httpRoute.Name, err)
+						return false, err
+					}
+					r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.DeletedHTTPRoute), string(utils.DeleteAction),
+						"Deleted the HTTPRoute %s/%s during suspend", httpRoute.Namespace, httpRoute.Name)
 				}
-				r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.DeletedHTTPRoute), string(utils.DeleteAction),
-					"Deleted the HTTPRoute %s/%s during suspend", httpRoute.Namespace, httpRoute.Name)
+			} else {
+				logger.Info("Skipping HTTPRoute not controlled by this RayService during suspend", "name", httpRoute.Name)
 			}
 		} else if !errors.IsNotFound(err) {
 			return false, err
@@ -933,9 +943,15 @@ func (r *RayServiceReconciler) reconcileGateway(ctx context.Context, rayServiceI
 	logger := ctrl.LoggerFrom(ctx)
 	var err error
 
-	// For a shared Gateway, verify it exists before managing the HTTPRoute.
+	// For a shared Gateway, verify it is allowed and exists before managing the HTTPRoute.
 	if opts := utils.GetRayServiceClusterUpgradeOptions(&rayServiceInstance.Spec); opts != nil && opts.GatewayRef != nil {
 		gatewayName := common.RayServiceGatewayNamespacedName(rayServiceInstance)
+		if !utils.IsGatewayRefAllowed(rayServiceInstance.Namespace, gatewayName, r.AllowedGatewayRefs) {
+			logger.Info("Skipping Gateway lookup because cross-namespace gatewayRef is not allowed", "gateway", gatewayName)
+			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToGetGateway), string(utils.GetAction),
+				"Cross-namespace gatewayRef %s/%s is not allowed by operator configuration", gatewayName.Namespace, gatewayName.Name)
+			return nil
+		}
 		if err := r.Get(ctx, gatewayName, &gwv1.Gateway{}); err != nil {
 			if errors.IsNotFound(err) {
 				r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToGetGateway), string(utils.GetAction),
@@ -975,6 +991,13 @@ func (r *RayServiceReconciler) reconcileGateway(ctx context.Context, rayServiceI
 			return nil
 		}
 		return err
+	}
+
+	if !metav1.IsControlledBy(existingGateway, rayServiceInstance) {
+		logger.Info("Skipping Gateway not controlled by this RayService", "name", existingGateway.Name)
+		r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateGateway), string(utils.CreateAction),
+			"Gateway %s/%s already exists and is not owned by this RayService; not modifying it", existingGateway.Namespace, existingGateway.Name)
+		return nil
 	}
 
 	// If Gateway already exists, check if update is needed to reach desired state
@@ -1071,9 +1094,15 @@ func (r *RayServiceReconciler) calculateTrafficRoutedPercent(ctx context.Context
 func (r *RayServiceReconciler) createHTTPRoute(ctx context.Context, rayServiceInstance *rayv1.RayService, isPendingClusterReady bool) (*gwv1.HTTPRoute, error) {
 	logger := ctrl.LoggerFrom(ctx)
 
+	gatewayName := common.RayServiceGatewayNamespacedName(rayServiceInstance)
+	if opts := utils.GetRayServiceClusterUpgradeOptions(&rayServiceInstance.Spec); opts != nil && opts.GatewayRef != nil &&
+		!utils.IsGatewayRefAllowed(rayServiceInstance.Namespace, gatewayName, r.AllowedGatewayRefs) {
+		return nil, fmt.Errorf("cross-namespace gatewayRef %s/%s is not allowed by operator configuration", gatewayName.Namespace, gatewayName.Name)
+	}
+
 	// Retrieve Gateway instance to attach this HTTPRoute to.
 	gatewayInstance := &gwv1.Gateway{}
-	if err := r.Get(ctx, common.RayServiceGatewayNamespacedName(rayServiceInstance), gatewayInstance); err != nil {
+	if err := r.Get(ctx, gatewayName, gatewayInstance); err != nil {
 		return nil, err
 	}
 
@@ -1182,6 +1211,16 @@ func (r *RayServiceReconciler) reconcileHTTPRoute(ctx context.Context, rayServic
 	logger := ctrl.LoggerFrom(ctx)
 	var err error
 
+	if opts := utils.GetRayServiceClusterUpgradeOptions(&rayServiceInstance.Spec); opts != nil && opts.GatewayRef != nil {
+		gatewayName := common.RayServiceGatewayNamespacedName(rayServiceInstance)
+		if !utils.IsGatewayRefAllowed(rayServiceInstance.Namespace, gatewayName, r.AllowedGatewayRefs) {
+			logger.Info("Skipping HTTPRoute reconciliation because cross-namespace gatewayRef is not allowed", "gateway", gatewayName)
+			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateHTTPRoute), string(utils.CreateAction),
+				"Cross-namespace gatewayRef %s/%s is not allowed by operator configuration", gatewayName.Namespace, gatewayName.Name)
+			return nil, nil
+		}
+	}
+
 	desiredHTTPRoute, err := r.createHTTPRoute(ctx, rayServiceInstance, isPendingClusterReady)
 	if err != nil {
 		logger.Error(err, "Failed to build HTTPRoute for RayService upgrade")
@@ -1208,6 +1247,35 @@ func (r *RayServiceReconciler) reconcileHTTPRoute(ctx context.Context, rayServic
 			return desiredHTTPRoute, nil
 		}
 		return nil, err
+	}
+
+	if !metav1.IsControlledBy(existingHTTPRoute, rayServiceInstance) {
+		logger.Info("Skipping HTTPRoute not controlled by this RayService", "name", existingHTTPRoute.Name)
+		r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateHTTPRoute), string(utils.CreateAction),
+			"HTTPRoute %s/%s already exists and is not owned by this RayService; not modifying it", existingHTTPRoute.Namespace, existingHTTPRoute.Name)
+		return nil, nil
+	}
+
+	// Recreate the HTTPRoute when ParentRefs change so the route starts with a fresh creation lifecycle.
+	if !utils.IsHTTPRouteParentRefsEqual(existingHTTPRoute.Spec.ParentRefs, desiredHTTPRoute.Spec.ParentRefs, rayServiceInstance.Namespace) {
+		logger.Info("Recreating existing HTTPRoute because ParentRefs changed", "name", desiredHTTPRoute.Name)
+		if err := ctrl.SetControllerReference(rayServiceInstance, desiredHTTPRoute, r.Scheme); err != nil {
+			return nil, err
+		}
+		if err := r.Delete(ctx, existingHTTPRoute); err != nil {
+			if !errors.IsNotFound(err) {
+				r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteHTTPRoute), string(utils.DeleteAction), "Failed to delete the HTTPRoute %s/%s: %v", existingHTTPRoute.Namespace, existingHTTPRoute.Name, err)
+				return nil, err
+			}
+		} else {
+			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.DeletedHTTPRoute), string(utils.DeleteAction), "Deleted the HTTPRoute %s/%s", existingHTTPRoute.Namespace, existingHTTPRoute.Name)
+		}
+		if err := r.Create(ctx, desiredHTTPRoute); err != nil {
+			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateHTTPRoute), string(utils.CreateAction), "Failed to create the HTTPRoute for RayService %s/%s: %v", desiredHTTPRoute.Namespace, desiredHTTPRoute.Name, err)
+			return nil, err
+		}
+		r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.CreatedHTTPRoute), string(utils.CreateAction), "Created HTTPRoute for RayService %s/%s", desiredHTTPRoute.Namespace, desiredHTTPRoute.Name)
+		return desiredHTTPRoute, nil
 	}
 
 	// If HTTPRoute already exists, check if update is needed
@@ -1679,8 +1747,13 @@ func (r *RayServiceReconciler) checkIfNeedTargetCapacityUpdate(ctx context.Conte
 	}
 
 	// Validate Gateway and HTTPRoute objects are ready
+	gatewayName := common.RayServiceGatewayNamespacedName(rayServiceInstance)
+	if opts := utils.GetRayServiceClusterUpgradeOptions(&rayServiceInstance.Spec); opts != nil && opts.GatewayRef != nil &&
+		!utils.IsGatewayRefAllowed(rayServiceInstance.Namespace, gatewayName, r.AllowedGatewayRefs) {
+		return false, fmt.Sprintf("Cross-namespace gatewayRef %s/%s is not allowed by operator configuration.", gatewayName.Namespace, gatewayName.Name)
+	}
 	gatewayInstance := &gwv1.Gateway{}
-	if err := r.Get(ctx, common.RayServiceGatewayNamespacedName(rayServiceInstance), gatewayInstance); err != nil {
+	if err := r.Get(ctx, gatewayName, gatewayInstance); err != nil {
 		return false, fmt.Sprintf("Failed to retrieve Gateway for RayService: %v", err)
 	}
 	if !utils.IsGatewayReady(gatewayInstance) {

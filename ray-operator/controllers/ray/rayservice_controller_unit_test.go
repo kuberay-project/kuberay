@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/lru"
@@ -25,6 +26,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -1560,7 +1562,7 @@ func TestReconcileGatewayWithGatewayRef(t *testing.T) {
 		sharedGateway := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "shared-gateway", Namespace: gwNamespace}}
 		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
 			WithRuntimeObjects(sharedGateway, rayService).Build()
-		reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+		reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10), AllowedGatewayRefs: []string{"gateways/shared-gateway"}}
 
 		require.NoError(t, reconciler.reconcileGateway(ctx, rayService))
 
@@ -1571,7 +1573,7 @@ func TestReconcileGatewayWithGatewayRef(t *testing.T) {
 	t.Run("referenced Gateway missing: no error, records event, creates nothing", func(t *testing.T) {
 		rayService := makeRS()
 		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(rayService).Build()
-		reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+		reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10), AllowedGatewayRefs: []string{"gateways/shared-gateway"}}
 
 		require.NoError(t, reconciler.reconcileGateway(ctx, rayService))
 
@@ -1596,7 +1598,7 @@ func TestReconcileGatewayWithGatewayRef(t *testing.T) {
 		wantSpec := *sharedGateway.Spec.DeepCopy()
 		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
 			WithRuntimeObjects(sharedGateway, rayService).Build()
-		reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+		reconciler := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10), AllowedGatewayRefs: []string{"gateways/shared-gateway"}}
 
 		require.NoError(t, reconciler.reconcileGateway(ctx, rayService))
 
@@ -1661,6 +1663,13 @@ func TestDeleteRayServiceOwnedResourcesPreservesExistingGateway(t *testing.T) {
 		httpRoute := &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
 			Name:      rayService.Name + "-httproute",
 			Namespace: rsNamespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: rayv1.SchemeGroupVersion.String(),
+				Kind:       "RayService",
+				Name:       rayService.Name,
+				UID:        rayService.UID,
+				Controller: new(true),
+			}},
 		}}
 		return rayService, sharedGateway, ownedGateway, httpRoute
 	}
@@ -1714,7 +1723,7 @@ func TestCreateHTTPRoute(t *testing.T) {
 	pendingServeService := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: utils.GenerateServeServiceName(pendingCluster.Name), Namespace: namespace}}
 
 	baseRayService := &rayv1.RayService{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice", Namespace: namespace, UID: "rs-uid"},
 		Spec: rayv1.RayServiceSpec{
 			UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
 				Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
@@ -1920,9 +1929,10 @@ func TestCreateHTTPRouteWithGatewayRef(t *testing.T) {
 		WithRuntimeObjects(activeCluster, sharedGateway, activeServeService, rayService).Build()
 
 	reconciler := RayServiceReconciler{
-		Client:   fakeClient,
-		Scheme:   newScheme,
-		Recorder: events.NewFakeRecorder(1),
+		Client:             fakeClient,
+		Scheme:             newScheme,
+		Recorder:           events.NewFakeRecorder(1),
+		AllowedGatewayRefs: []string{"gateways/shared-gateway"},
 	}
 
 	route, err := reconciler.createHTTPRoute(ctx, rayService, false)
@@ -1975,7 +1985,7 @@ func TestReconcileHTTPRoute(t *testing.T) {
 	gateway := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: gatewayName, Namespace: namespace}}
 
 	baseRayService := &rayv1.RayService{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rayservice", Namespace: namespace, UID: "rs-uid"},
 		Spec: rayv1.RayServiceSpec{
 			UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
 				Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
@@ -2076,7 +2086,9 @@ func TestReconcileHTTPRoute(t *testing.T) {
 
 			runtimeObjects := []runtime.Object{rayService, activeCluster, pendingCluster, gateway, activeServeService, pendingServeService}
 			if tt.existingRoute != nil {
-				runtimeObjects = append(runtimeObjects, tt.existingRoute)
+				route := tt.existingRoute.DeepCopy()
+				require.NoError(t, ctrl.SetControllerReference(rayService, route, newScheme))
+				runtimeObjects = append(runtimeObjects, route)
 			}
 
 			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(runtimeObjects...).Build()
@@ -2122,7 +2134,9 @@ func TestReconcileGateway(t *testing.T) {
 		new(int32(80)),
 		new(metav1.Now()),
 	)
+	rayService.UID = "rs-uid"
 	gateway := makeGateway(fmt.Sprintf("%s-gateway", rayService.Name), rayService.Namespace, true)
+	require.NoError(t, ctrl.SetControllerReference(rayService, gateway, newScheme))
 
 	tests := []struct {
 		name                 string
@@ -3538,5 +3552,441 @@ func TestHandleSuspendObservedGeneration(t *testing.T) {
 		_, err := reconciler.handleSuspend(ctx, rayService)
 		require.NoError(t, err)
 		assert.Equal(t, int64(4), rayService.Status.ObservedGeneration)
+	})
+}
+
+func TestGatewayRefAllowList(t *testing.T) {
+	ctx := t.Context()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, gwv1.Install(newScheme))
+
+	newRS := func(rsNS, gwNS, gwName string) *rayv1.RayService {
+		return &rayv1.RayService{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rs", Namespace: rsNS, UID: "rs-uid"},
+			Spec: rayv1.RayServiceSpec{
+				UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+					Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+					ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+						StepSizePercent: new(int32(10)),
+						IntervalSeconds: new(int32(30)),
+						GatewayRef: &rayv1.GatewayReference{
+							Name:      gwName,
+							Namespace: gwNS,
+						},
+					},
+				},
+			},
+			Status: rayv1.RayServiceStatuses{
+				ActiveServiceStatus: rayv1.RayServiceStatus{
+					RayClusterName:       "active-cluster",
+					TrafficRoutedPercent: new(int32(100)),
+					TargetCapacity:       new(int32(100)),
+				},
+				PendingServiceStatus: rayv1.RayServiceStatus{
+					RayClusterName:       "pending-cluster",
+					TrafficRoutedPercent: new(int32(0)),
+					TargetCapacity:       new(int32(100)),
+				},
+			},
+		}
+	}
+
+	activeCluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "active-cluster", Namespace: "team-a"}}
+
+	t.Run("same-namespace gatewayRef allowed with empty allow-list", func(t *testing.T) {
+		for _, gwNS := range []string{"", "team-a"} {
+			rs := newRS("team-a", gwNS, "local-gw")
+			gw := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "local-gw", Namespace: "team-a"}}
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+				WithRuntimeObjects(rs, activeCluster, gw).Build()
+			r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+			require.NoError(t, r.reconcileGateway(ctx, rs))
+			route, err := r.reconcileHTTPRoute(ctx, rs, false)
+			require.NoError(t, err)
+			require.NotNil(t, route)
+			require.Len(t, route.Spec.ParentRefs, 1)
+			assert.Equal(t, gwv1.ObjectName("local-gw"), route.Spec.ParentRefs[0].Name)
+			assert.Equal(t, ptr.To(gwv1.Namespace("team-a")), route.Spec.ParentRefs[0].Namespace)
+		}
+	})
+
+	t.Run("cross-namespace gatewayRef rejected with zero Gateway Get calls and uniform event", func(t *testing.T) {
+		runCase := func(gatewayExists bool) (string, string) {
+			rs := newRS("team-a", "gateway", "shared-gw")
+			objs := []runtime.Object{rs, activeCluster}
+			if gatewayExists {
+				objs = append(objs, &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "shared-gw", Namespace: "gateway"}})
+			}
+			var gatewayGets int
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*gwv1.Gateway); ok {
+							gatewayGets++
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+			recorder := events.NewFakeRecorder(10)
+			r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: recorder}
+
+			require.NoError(t, r.reconcileGateway(ctx, rs))
+			gwEvent := <-recorder.Events
+
+			route, err := r.reconcileHTTPRoute(ctx, rs, false)
+			require.NoError(t, err)
+			assert.Nil(t, route)
+			routeEvent := <-recorder.Events
+
+			_, err = r.createHTTPRoute(ctx, rs, false)
+			require.Error(t, err)
+
+			needsUpdate, reason := r.checkIfNeedTargetCapacityUpdate(ctx, rs)
+			assert.False(t, needsUpdate)
+			assert.Contains(t, reason, "Cross-namespace gatewayRef gateway/shared-gw is not allowed")
+
+			assert.Zero(t, gatewayGets, "disallowed cross-namespace gatewayRef must not call Get on Gateway")
+			return gwEvent, routeEvent
+		}
+
+		existsGWEvent, existsRouteEvent := runCase(true)
+		missingGWEvent, missingRouteEvent := runCase(false)
+		assert.Equal(t, existsGWEvent, missingGWEvent)
+		assert.Equal(t, existsRouteEvent, missingRouteEvent)
+		assert.Contains(t, existsGWEvent, string(utils.FailedToGetGateway))
+		assert.Contains(t, existsGWEvent, "Cross-namespace gatewayRef gateway/shared-gw is not allowed by operator configuration")
+		assert.Contains(t, existsRouteEvent, string(utils.FailedToCreateHTTPRoute))
+		assert.Contains(t, existsRouteEvent, "Cross-namespace gatewayRef gateway/shared-gw is not allowed by operator configuration")
+	})
+
+	t.Run("retargeting existing HTTPRoute to disallowed cross-namespace gatewayRef leaves it untouched", func(t *testing.T) {
+		rs := newRS("team-a", "gateway", "blocked-gw")
+		existingRoute := &gwv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rs-httproute", Namespace: "team-a", UID: "route-uid-1"},
+			Spec: gwv1.HTTPRouteSpec{
+				CommonRouteSpec: gwv1.CommonRouteSpec{
+					ParentRefs: []gwv1.ParentReference{{Name: "local-gw", Namespace: ptr.To(gwv1.Namespace("team-a"))}},
+				},
+			},
+		}
+		require.NoError(t, ctrl.SetControllerReference(rs, existingRoute, newScheme))
+		wantSpec := *existingRoute.Spec.DeepCopy()
+
+		var gatewayGets int
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+			WithRuntimeObjects(rs, activeCluster, existingRoute, &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "blocked-gw", Namespace: "gateway"}}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*gwv1.Gateway); ok {
+						gatewayGets++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+		route, err := r.reconcileHTTPRoute(ctx, rs, false)
+		require.NoError(t, err)
+		assert.Nil(t, route)
+		assert.Zero(t, gatewayGets)
+
+		got := &gwv1.HTTPRoute{}
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: existingRoute.Name, Namespace: "team-a"}, got))
+		assert.Equal(t, types.UID("route-uid-1"), got.UID)
+		assert.Equal(t, wantSpec, got.Spec)
+	})
+}
+
+func TestGatewayAndHTTPRouteOwnershipGuards(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayServiceIncrementalUpgrade, true)
+	ctx := t.Context()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, gwv1.Install(newScheme))
+
+	rs := &rayv1.RayService{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rs", Namespace: "team-a", UID: "rs-uid"},
+		Spec: rayv1.RayServiceSpec{
+			UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+				Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+				ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+					StepSizePercent:  new(int32(10)),
+					IntervalSeconds:  new(int32(30)),
+					GatewayClassName: "istio",
+				},
+			},
+		},
+		Status: rayv1.RayServiceStatuses{
+			ActiveServiceStatus: rayv1.RayServiceStatus{
+				RayClusterName:       "active-cluster",
+				TrafficRoutedPercent: new(int32(100)),
+				TargetCapacity:       new(int32(100)),
+			},
+		},
+	}
+	activeCluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "active-cluster", Namespace: "team-a"}}
+
+	t.Run("unowned Gateway is left untouched and emits Warning event", func(t *testing.T) {
+		unownedGW := &gwv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rs-gateway", Namespace: "team-a"},
+			Spec:       gwv1.GatewaySpec{GatewayClassName: "custom-class"},
+		}
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(rs, unownedGW).Build()
+		recorder := events.NewFakeRecorder(10)
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: recorder}
+
+		require.NoError(t, r.reconcileGateway(ctx, rs))
+
+		got := &gwv1.Gateway{}
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: unownedGW.Name, Namespace: "team-a"}, got))
+		assert.Equal(t, gwv1.ObjectName("custom-class"), got.Spec.GatewayClassName)
+		assert.Contains(t, <-recorder.Events, string(utils.FailedToCreateGateway))
+	})
+
+	t.Run("unowned HTTPRoute is left untouched on reconcile and preserved on suspend", func(t *testing.T) {
+		ownedGW := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "test-rs-gateway", Namespace: "team-a"}}
+		require.NoError(t, ctrl.SetControllerReference(rs, ownedGW, newScheme))
+		unownedRoute := &gwv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rs-httproute", Namespace: "team-a", UID: "unowned-uid"},
+			Spec: gwv1.HTTPRouteSpec{
+				Hostnames: []gwv1.Hostname{"keep.example.com"},
+			},
+		}
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+			WithRuntimeObjects(rs, activeCluster, ownedGW, unownedRoute).Build()
+		recorder := events.NewFakeRecorder(10)
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: recorder}
+
+		route, err := r.reconcileHTTPRoute(ctx, rs, false)
+		require.NoError(t, err)
+		assert.Nil(t, route)
+		assert.Contains(t, <-recorder.Events, string(utils.FailedToCreateHTTPRoute))
+
+		got := &gwv1.HTTPRoute{}
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: unownedRoute.Name, Namespace: "team-a"}, got))
+		assert.Equal(t, types.UID("unowned-uid"), got.UID)
+		assert.Equal(t, []gwv1.Hostname{"keep.example.com"}, got.Spec.Hostnames)
+
+		// Delete owned Gateway first so suspend only encounters the unowned HTTPRoute.
+		require.NoError(t, fakeClient.Delete(ctx, ownedGW))
+		allDeleted, err := r.deleteRayServiceOwnedResources(ctx, rs)
+		require.NoError(t, err)
+		assert.True(t, allDeleted)
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: unownedRoute.Name, Namespace: "team-a"}, &gwv1.HTTPRoute{}))
+	})
+}
+
+func TestReconcileHTTPRouteRecreatesOnParentRefsChange(t *testing.T) {
+	ctx := t.Context()
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, gwv1.Install(newScheme))
+
+	activeCluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "active-cluster", Namespace: "team-a"}}
+	pendingCluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "pending-cluster", Namespace: "team-a"}}
+	gwA := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw-a", Namespace: "team-a"}}
+	gwB := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw-b", Namespace: "team-a"}}
+	gwOther := &gwv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw-a", Namespace: "gateway"}}
+
+	newRS := func(ref *rayv1.GatewayReference) *rayv1.RayService {
+		return &rayv1.RayService{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rs", Namespace: "team-a", UID: "rs-uid"},
+			Spec: rayv1.RayServiceSpec{
+				UpgradeStrategy: &rayv1.RayServiceUpgradeStrategy{
+					Type: ptr.To(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+					ClusterUpgradeOptions: &rayv1.ClusterUpgradeOptions{
+						StepSizePercent: new(int32(10)),
+						IntervalSeconds: new(int32(30)),
+						GatewayRef:      ref,
+					},
+				},
+			},
+			Status: rayv1.RayServiceStatuses{
+				ActiveServiceStatus: rayv1.RayServiceStatus{
+					RayClusterName:       "active-cluster",
+					TrafficRoutedPercent: new(int32(100)),
+					TargetCapacity:       new(int32(100)),
+				},
+			},
+		}
+	}
+
+	newExistingRoute := func(rs *rayv1.RayService, parentRef gwv1.ParentReference) *gwv1.HTTPRoute {
+		route := &gwv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-rs-httproute", Namespace: "team-a", UID: "old-uid"},
+			Spec: gwv1.HTTPRouteSpec{
+				CommonRouteSpec: gwv1.CommonRouteSpec{ParentRefs: []gwv1.ParentReference{parentRef}},
+				Rules: []gwv1.HTTPRouteRule{{
+					Matches: []gwv1.HTTPRouteMatch{{
+						Path: &gwv1.HTTPPathMatch{Type: ptr.To(gwv1.PathMatchPathPrefix), Value: new("/")},
+					}},
+					BackendRefs: []gwv1.HTTPBackendRef{{
+						BackendRef: gwv1.BackendRef{
+							BackendObjectReference: gwv1.BackendObjectReference{
+								Name:      gwv1.ObjectName(utils.GenerateServeServiceName(activeCluster.Name)),
+								Namespace: ptr.To(gwv1.Namespace("team-a")),
+								Port:      ptr.To(gwv1.PortNumber(utils.DefaultServingPort)),
+							},
+							Weight: new(int32(100)),
+						},
+					}},
+				}},
+			},
+		}
+		require.NoError(t, ctrl.SetControllerReference(rs, route, newScheme))
+		return route
+	}
+
+	baseRef := gwv1.ParentReference{
+		Name:        "gw-a",
+		Namespace:   ptr.To(gwv1.Namespace("team-a")),
+		SectionName: ptr.To(gwv1.SectionName("http")),
+		Port:        ptr.To(gwv1.PortNumber(80)),
+	}
+
+	changeCases := []struct {
+		name string
+		ref  *rayv1.GatewayReference
+	}{
+		{name: "name changed", ref: &rayv1.GatewayReference{Name: "gw-b", Namespace: "team-a", SectionName: "http", Port: new(int32(80))}},
+		{name: "namespace changed", ref: &rayv1.GatewayReference{Name: "gw-a", Namespace: "gateway", SectionName: "http", Port: new(int32(80))}},
+		{name: "sectionName changed", ref: &rayv1.GatewayReference{Name: "gw-a", Namespace: "team-a", SectionName: "https", Port: new(int32(80))}},
+		{name: "port changed", ref: &rayv1.GatewayReference{Name: "gw-a", Namespace: "team-a", SectionName: "http", Port: new(int32(8080))}},
+	}
+	for _, tc := range changeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := newRS(tc.ref)
+			existing := newExistingRoute(rs, baseRef)
+			var deletes, creates, updates int
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+				WithRuntimeObjects(rs, activeCluster, gwA, gwB, gwOther, existing).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deletes++
+						return c.Delete(ctx, obj, opts...)
+					},
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						creates++
+						obj.SetUID("new-uid")
+						return c.Create(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						updates++
+						return c.Update(ctx, obj, opts...)
+					},
+				}).Build()
+			recorder := events.NewFakeRecorder(10)
+			r := &RayServiceReconciler{
+				Client:             fakeClient,
+				Scheme:             newScheme,
+				Recorder:           recorder,
+				AllowedGatewayRefs: []string{"gateway/gw-a"},
+			}
+
+			got, err := r.reconcileHTTPRoute(ctx, rs, false)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, 1, deletes)
+			assert.Equal(t, 1, creates)
+			assert.Zero(t, updates)
+			assert.Equal(t, types.UID("new-uid"), got.UID)
+			assert.True(t, metav1.IsControlledBy(got, rs))
+			assert.Contains(t, <-recorder.Events, string(utils.DeletedHTTPRoute))
+			assert.Contains(t, <-recorder.Events, string(utils.CreatedHTTPRoute))
+		})
+	}
+
+	t.Run("AlreadyExists on recreate is propagated for requeue", func(t *testing.T) {
+		rs := newRS(&rayv1.GatewayReference{Name: "gw-b", Namespace: "team-a"})
+		existing := newExistingRoute(rs, baseRef)
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+			WithRuntimeObjects(rs, activeCluster, gwA, gwB, existing).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					return errors.NewAlreadyExists(schema.GroupResource{Group: gwv1.GroupName, Resource: "httproutes"}, existing.Name)
+				},
+			}).Build()
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+		_, err := r.reconcileHTTPRoute(ctx, rs, false)
+		assert.True(t, errors.IsAlreadyExists(err))
+	})
+
+	t.Run("weight-only change updates in place without deleting", func(t *testing.T) {
+		rs := newRS(&rayv1.GatewayReference{Name: "gw-a", Namespace: "team-a", SectionName: "http", Port: new(int32(80))})
+		rs.Status.PendingServiceStatus = rayv1.RayServiceStatus{
+			RayClusterName:       pendingCluster.Name,
+			TrafficRoutedPercent: new(int32(0)),
+			TargetCapacity:       new(int32(100)),
+		}
+		existing := newExistingRoute(rs, baseRef)
+		var deletes, updates int
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+			WithRuntimeObjects(rs, activeCluster, pendingCluster, gwA, existing).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return c.Delete(ctx, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					updates++
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+		got, err := r.reconcileHTTPRoute(ctx, rs, true)
+		require.NoError(t, err)
+		assert.Zero(t, deletes)
+		assert.Equal(t, 1, updates)
+		assert.Equal(t, types.UID("old-uid"), got.UID)
+		require.Len(t, got.Spec.Rules[0].BackendRefs, 2)
+		assert.Equal(t, int32(90), *got.Spec.Rules[0].BackendRefs[0].Weight)
+		assert.Equal(t, int32(10), *got.Spec.Rules[0].BackendRefs[1].Weight)
+	})
+
+	t.Run("unchanged ParentRefs with defaulted or nil Group Kind Namespace does not delete or update", func(t *testing.T) {
+		for _, parentRef := range []gwv1.ParentReference{
+			{Name: "gw-a"},
+			{
+				Group:     ptr.To(gwv1.Group(gwv1.GroupName)),
+				Kind:      ptr.To(gwv1.Kind("Gateway")),
+				Namespace: ptr.To(gwv1.Namespace("team-a")),
+				Name:      "gw-a",
+			},
+		} {
+			rs := newRS(&rayv1.GatewayReference{Name: "gw-a"})
+			existing := newExistingRoute(rs, parentRef)
+			var deletes, updates, creates int
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+				WithRuntimeObjects(rs, activeCluster, gwA, existing).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deletes++
+						return c.Delete(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						updates++
+						return c.Update(ctx, obj, opts...)
+					},
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						creates++
+						return c.Create(ctx, obj, opts...)
+					},
+				}).Build()
+			r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+			got, err := r.reconcileHTTPRoute(ctx, rs, false)
+			require.NoError(t, err)
+			assert.Zero(t, deletes)
+			assert.Zero(t, updates)
+			assert.Zero(t, creates)
+			assert.Equal(t, types.UID("old-uid"), got.UID)
+		}
 	})
 }

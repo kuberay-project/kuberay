@@ -38,6 +38,10 @@ data:
       {{- end }}
       {{- end }}
     {{- end }}
+    {{- if .Values.allowedGatewayRefs }}
+    allowedGatewayRefs:
+    {{- toYaml .Values.allowedGatewayRefs | nindent 4 }}
+    {{- end }}
     {{- if hasKey .Values "reconcileConcurrency" }}
     reconcileConcurrency: {{ .Values.reconcileConcurrency }}
     {{- end }}

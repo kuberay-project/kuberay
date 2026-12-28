@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -2640,4 +2641,167 @@ func TestResolveNodeLabels(t *testing.T) {
 	require.NotErrorIs(t, err, ErrMissingNodeLabel)
 	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
 	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+func TestIsGatewayRefAllowed(t *testing.T) {
+	tests := []struct {
+		name        string
+		rsNamespace string
+		gateway     types.NamespacedName
+		allowed     []string
+		want        bool
+	}{
+		{
+			name:        "omitted gateway namespace is allowed when list is empty",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Name: "gw"},
+			want:        true,
+		},
+		{
+			name:        "same namespace is allowed when list is empty",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "team-a", Name: "gw"},
+			want:        true,
+		},
+		{
+			name:        "cross namespace is disallowed when list is empty",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "gateway", Name: "gw"},
+			want:        false,
+		},
+		{
+			name:        "exact namespace/name matches",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "ns", Name: "name"},
+			allowed:     []string{"ns/name"},
+			want:        true,
+		},
+		{
+			name:        "namespace wildcard matches",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "ns", Name: "any-gw"},
+			allowed:     []string{"ns/*"},
+			want:        true,
+		},
+		{
+			name:        "global wildcard matches",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "other-ns", Name: "name"},
+			allowed:     []string{"*"},
+			want:        true,
+		},
+		{
+			name:        "different gateway name in allowed namespace rejected",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "ns", Name: "other"},
+			allowed:     []string{"ns/name"},
+			want:        false,
+		},
+		{
+			name:        "different namespace rejected",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "other-ns", Name: "name"},
+			allowed:     []string{"ns/name"},
+			want:        false,
+		},
+		{
+			name:        "namespace prefix mismatch rejected",
+			rsNamespace: "team-a",
+			gateway:     types.NamespacedName{Namespace: "ns-extra", Name: "name"},
+			allowed:     []string{"ns/*"},
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsGatewayRefAllowed(tt.rsNamespace, tt.gateway, tt.allowed))
+		})
+	}
+}
+
+func TestIsHTTPRouteParentRefsEqual(t *testing.T) {
+	tests := []struct {
+		name             string
+		a                []gwv1.ParentReference
+		b                []gwv1.ParentReference
+		defaultNamespace string
+		want             bool
+	}{
+		{
+			name:             "nil and defaulted Group Kind Namespace are equal",
+			defaultNamespace: "team-a",
+			a: []gwv1.ParentReference{
+				{Name: "gw"},
+			},
+			b: []gwv1.ParentReference{
+				{
+					Group:     ptr.To(gwv1.Group(gwv1.GroupName)),
+					Kind:      ptr.To(gwv1.Kind("Gateway")),
+					Namespace: ptr.To(gwv1.Namespace("team-a")),
+					Name:      "gw",
+				},
+			},
+			want: true,
+		},
+		{
+			name:             "explicit empty core Group differs from defaulted Group",
+			defaultNamespace: "team-a",
+			a: []gwv1.ParentReference{
+				{Name: "gw"},
+			},
+			b: []gwv1.ParentReference{
+				{Group: ptr.To(gwv1.Group("")), Name: "gw"},
+			},
+			want: false,
+		},
+		{
+			name:             "different Kind",
+			defaultNamespace: "team-a",
+			a:                []gwv1.ParentReference{{Name: "gw"}},
+			b:                []gwv1.ParentReference{{Kind: ptr.To(gwv1.Kind("Service")), Name: "gw"}},
+			want:             false,
+		},
+		{
+			name:             "different Namespace",
+			defaultNamespace: "team-a",
+			a:                []gwv1.ParentReference{{Name: "gw"}},
+			b:                []gwv1.ParentReference{{Namespace: ptr.To(gwv1.Namespace("team-b")), Name: "gw"}},
+			want:             false,
+		},
+		{
+			name:             "different SectionName",
+			defaultNamespace: "team-a",
+			a:                []gwv1.ParentReference{{Name: "gw", SectionName: ptr.To(gwv1.SectionName("http"))}},
+			b:                []gwv1.ParentReference{{Name: "gw", SectionName: ptr.To(gwv1.SectionName("https"))}},
+			want:             false,
+		},
+		{
+			name:             "different Port",
+			defaultNamespace: "team-a",
+			a:                []gwv1.ParentReference{{Name: "gw", Port: ptr.To(gwv1.PortNumber(80))}},
+			b:                []gwv1.ParentReference{{Name: "gw", Port: ptr.To(gwv1.PortNumber(443))}},
+			want:             false,
+		},
+		{
+			name:             "different order",
+			defaultNamespace: "team-a",
+			a:                []gwv1.ParentReference{{Name: "gw-1"}, {Name: "gw-2"}},
+			b:                []gwv1.ParentReference{{Name: "gw-2"}, {Name: "gw-1"}},
+			want:             false,
+		},
+		{
+			name:             "different length",
+			defaultNamespace: "team-a",
+			a:                []gwv1.ParentReference{{Name: "gw-1"}},
+			b:                []gwv1.ParentReference{{Name: "gw-1"}, {Name: "gw-2"}},
+			want:             false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsHTTPRouteParentRefsEqual(tt.a, tt.b, tt.defaultNamespace))
+		})
+	}
 }

@@ -73,3 +73,73 @@ tests:
               - list
               - watch
         documentIndex: 0
+
+  - it: Should include gateway.networking.k8s.io rules by default
+    set:
+      singleNamespaceInstall: true
+      crNamespacedRbacEnable: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - gateway.networking.k8s.io
+            resources:
+              - gateways
+              - httproutes
+            verbs:
+              - create
+              - delete
+              - get
+              - list
+              - update
+              - watch
+        documentIndex: 0
+
+  - it: Should include gateway.networking.k8s.io rules when RayServiceIncrementalUpgrade is omitted from featureGates
+    set:
+      singleNamespaceInstall: true
+      crNamespacedRbacEnable: true
+      featureGates: []
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - gateway.networking.k8s.io
+            resources:
+              - gateways
+              - httproutes
+            verbs:
+              - create
+              - delete
+              - get
+              - list
+              - update
+              - watch
+        documentIndex: 0
+
+  - it: Should omit gateway.networking.k8s.io rules when RayServiceIncrementalUpgrade is false
+    set:
+      singleNamespaceInstall: true
+      crNamespacedRbacEnable: true
+      featureGates:
+        - name: RayServiceIncrementalUpgrade
+          enabled: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - gateway.networking.k8s.io
+            resources:
+              - gateways
+              - httproutes
+            verbs:
+              - create
+              - delete
+              - get
+              - list
+              - update
+              - watch
+        documentIndex: 0
