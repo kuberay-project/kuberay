@@ -65,6 +65,8 @@ func (w *RayClusterWebhook) validateRayCluster(old *rayv1.RayClusterSpec, rayClu
 		allErrs = append(allErrs, err)
 	}
 
+	allErrs = append(allErrs, validateHeadGroupService(&rayCluster.Spec, old, field.NewPath("spec"))...)
+
 	if len(allErrs) == 0 {
 		return nil
 	}

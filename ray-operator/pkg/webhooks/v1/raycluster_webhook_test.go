@@ -117,4 +117,84 @@ var _ = Describe("RayCluster validating webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("Duplicate value: {\"groupName\":\"group1\"}"))
 		})
 	})
+
+	Context("headService validation", func() {
+		It("should reject ExternalName headService type and externalName", func() {
+			rc := rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("test-ext-%d", rand.IntnRange(1000, 9000)),
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						HeadService: &corev1.Service{
+							Spec: corev1.ServiceSpec{
+								Type:         corev1.ServiceTypeExternalName,
+								ExternalName: "other-svc.other-ns.svc.cluster.local",
+							},
+						},
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:2.52.0"}}},
+						},
+					},
+				},
+			}
+			err := k8sClient.Create(context.TODO(), &rc)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("ExternalName"))
+		})
+
+		It("should reject adding or changing headService.metadata.name on update while allowing other updates", func() {
+			rc := rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("test-imm-%d", rand.IntnRange(1000, 9000)),
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:2.52.0"}}},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(context.TODO(), &rc)).To(Succeed())
+
+			rc.Annotations = map[string]string{"example.com/updated": "true"}
+			Expect(k8sClient.Update(context.TODO(), &rc)).To(Succeed())
+
+			rc.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "other-head-svc"},
+			}
+			err := k8sClient.Update(context.TODO(), &rc)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("headService.metadata.name is immutable"))
+		})
+
+		It("should allow creating with a custom headService.metadata.name and reject renaming it", func() {
+			rc := rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("test-custom-%d", rand.IntnRange(1000, 9000)),
+					Namespace: "default",
+				},
+				Spec: rayv1.RayClusterSpec{
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						HeadService: &corev1.Service{
+							ObjectMeta: metav1.ObjectMeta{Name: "custom-valid-head-svc"},
+							Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+						},
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: "rayproject/ray:2.52.0"}}},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(context.TODO(), &rc)).To(Succeed())
+
+			rc.Spec.HeadGroupSpec.HeadService.Name = "renamed-head-svc"
+			err := k8sClient.Update(context.TODO(), &rc)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("headService.metadata.name is immutable"))
+		})
+	})
 })

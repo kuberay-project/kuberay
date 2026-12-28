@@ -276,17 +276,24 @@ func TestFetchHeadServiceURL(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-cluster",
 			Namespace: namespace,
+			UID:       "test-cluster-uid",
 		},
 	}
 
 	headSvcName, err := utils.GenerateHeadServiceName(utils.RayClusterCRD, cluster.Spec, cluster.Name)
 	require.NoError(t, err, "Fail to generate head service name")
+	matchLabels := utils.RayClusterHeadServiceMatchLabels(cluster.Name)
 	headSvc := corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      headSvcName,
 			Namespace: cluster.ObjectMeta.Namespace,
+			Labels:    matchLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(&cluster, rayv1.GroupVersion.WithKind("RayCluster")),
+			},
 		},
 		Spec: corev1.ServiceSpec{
+			Selector: matchLabels,
 			Ports: []corev1.ServicePort{
 				{
 					Name: utils.DashboardPortName,
@@ -3239,7 +3246,7 @@ func TestReconcileServe_SkipConfigUpdateDuringRollback(t *testing.T) {
 	namespace := "test-ns"
 
 	activeCluster := &rayv1.RayCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "active-cluster", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "active-cluster", Namespace: namespace, UID: "active-cluster-uid"},
 		Status: rayv1.RayClusterStatus{
 			Conditions: []metav1.Condition{
 				{Type: string(rayv1.HeadPodReady), Status: metav1.ConditionTrue},
@@ -3248,7 +3255,7 @@ func TestReconcileServe_SkipConfigUpdateDuringRollback(t *testing.T) {
 	}
 
 	pendingCluster := &rayv1.RayCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "pending-cluster", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "pending-cluster", Namespace: namespace, UID: "pending-cluster-uid"},
 		Status: rayv1.RayClusterStatus{
 			Conditions: []metav1.Condition{
 				{Type: string(rayv1.HeadPodReady), Status: metav1.ConditionTrue},
@@ -3257,18 +3264,36 @@ func TestReconcileServe_SkipConfigUpdateDuringRollback(t *testing.T) {
 	}
 
 	activeServiceName, _ := utils.GenerateHeadServiceName(utils.RayClusterCRD, rayv1.RayClusterSpec{}, "active-cluster")
+	activeLabels := utils.RayClusterHeadServiceMatchLabels(activeCluster.Name)
 	activeService := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: activeServiceName, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      activeServiceName,
+			Namespace: namespace,
+			Labels:    activeLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(activeCluster, rayv1.GroupVersion.WithKind("RayCluster")),
+			},
+		},
 		Spec: corev1.ServiceSpec{
-			Ports: []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}},
+			Selector: activeLabels,
+			Ports:    []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}},
 		},
 	}
 
 	pendingServiceName, _ := utils.GenerateHeadServiceName(utils.RayClusterCRD, rayv1.RayClusterSpec{}, "pending-cluster")
+	pendingLabels := utils.RayClusterHeadServiceMatchLabels(pendingCluster.Name)
 	pendingService := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: pendingServiceName, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pendingServiceName,
+			Namespace: namespace,
+			Labels:    pendingLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(pendingCluster, rayv1.GroupVersion.WithKind("RayCluster")),
+			},
+		},
 		Spec: corev1.ServiceSpec{
-			Ports: []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}},
+			Selector: pendingLabels,
+			Ports:    []corev1.ServicePort{{Name: utils.DashboardPortName, Port: 8265}},
 		},
 	}
 

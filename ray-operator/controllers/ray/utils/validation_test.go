@@ -4492,3 +4492,79 @@ func TestValidateRayClusterSpec_LabelRefs(t *testing.T) {
 	spec.RayVersion = "2.45.0"
 	require.NoError(t, ValidateRayClusterSpec(spec, nil))
 }
+
+func TestValidateManagedServiceSpecs(t *testing.T) {
+	t.Run("RayCluster rejects ExternalName serviceType", func(t *testing.T) {
+		spec := createBasicRayClusterSpec()
+		spec.HeadGroupSpec.ServiceType = corev1.ServiceTypeExternalName
+		require.ErrorContains(t, ValidateRayClusterSpec(spec, nil), "headGroupSpec.serviceType must not be ExternalName")
+	})
+
+	t.Run("RayCluster rejects ExternalName headService type", func(t *testing.T) {
+		spec := createBasicRayClusterSpec()
+		spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName},
+		}
+		require.ErrorContains(t, ValidateRayClusterSpec(spec, nil), "headGroupSpec.headService.spec.type must not be ExternalName")
+	})
+
+	t.Run("RayCluster rejects headService externalName", func(t *testing.T) {
+		spec := createBasicRayClusterSpec()
+		spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{ExternalName: "other-svc.other-ns.svc.cluster.local"},
+		}
+		require.ErrorContains(t, ValidateRayClusterSpec(spec, nil), "headGroupSpec.headService.spec.externalName must not be set")
+	})
+
+	t.Run("RayCluster accepts ClusterIP headService", func(t *testing.T) {
+		spec := createBasicRayClusterSpec()
+		spec.HeadGroupSpec.ServiceType = corev1.ServiceTypeClusterIP
+		spec.HeadGroupSpec.HeadService = &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "custom-head-svc"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+		}
+		require.NoError(t, ValidateRayClusterSpec(spec, nil))
+	})
+
+	t.Run("RayJob rejects ExternalName headService", func(t *testing.T) {
+		spec := createBasicRayClusterSpec()
+		spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName},
+		}
+		job := &rayv1.RayJob{Spec: rayv1.RayJobSpec{RayClusterSpec: spec}}
+		require.ErrorContains(t, ValidateRayJobSpec(job), "headGroupSpec.headService.spec.type must not be ExternalName")
+	})
+
+	t.Run("RayService rejects ExternalName headService", func(t *testing.T) {
+		spec := createBasicRayClusterSpec()
+		spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName},
+		}
+		svc := &rayv1.RayService{Spec: rayv1.RayServiceSpec{RayClusterSpec: *spec}}
+		require.ErrorContains(t, ValidateRayServiceSpec(svc), "headGroupSpec.headService.spec.type must not be ExternalName")
+	})
+
+	t.Run("RayService rejects ExternalName serveService", func(t *testing.T) {
+		svc := &rayv1.RayService{
+			Spec: rayv1.RayServiceSpec{
+				RayClusterSpec: *createBasicRayClusterSpec(),
+				ServeService: &corev1.Service{
+					Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName},
+				},
+			},
+		}
+		require.ErrorContains(t, ValidateRayServiceSpec(svc), "spec.serveService.spec.type must not be ExternalName")
+	})
+
+	t.Run("RayService rejects serveService externalName", func(t *testing.T) {
+		svc := &rayv1.RayService{
+			Spec: rayv1.RayServiceSpec{
+				RayClusterSpec: *createBasicRayClusterSpec(),
+				ServeService: &corev1.Service{
+					Spec: corev1.ServiceSpec{ExternalName: "other-svc.other-ns.svc.cluster.local"},
+				},
+			},
+		}
+		require.ErrorContains(t, ValidateRayServiceSpec(svc), "spec.serveService.spec.externalName must not be set")
+	})
+}

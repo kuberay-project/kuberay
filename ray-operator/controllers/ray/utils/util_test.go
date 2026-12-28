@@ -12,8 +12,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -552,6 +555,154 @@ func TestGenerateHeadServiceName(t *testing.T) {
 	headSvcName, err = GenerateHeadServiceName(RayJobCRD, *clusterSpecWithHeadService.DeepCopy(), "rayjob-sample")
 	require.NoError(t, err)
 	assert.Equal(t, expectedGeneratedSvcName, headSvcName)
+}
+
+func TestFetchHeadServiceURL(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	newCluster := func(name, namespace, uid, customSvcName string) *rayv1.RayCluster {
+		cluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+				UID:       types.UID("uid-" + uid),
+			},
+		}
+		if uid == "" {
+			cluster.UID = ""
+		}
+		if customSvcName != "" {
+			cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: customSvcName},
+			}
+		}
+		return cluster
+	}
+
+	newOwnedHeadSvc := func(cluster *rayv1.RayCluster, name string) *corev1.Service {
+		labels := RayClusterHeadServiceMatchLabels(cluster.Name)
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: cluster.Namespace,
+				Labels:    labels,
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(cluster, rayv1.GroupVersion.WithKind("RayCluster")),
+				},
+			},
+			Spec: corev1.ServiceSpec{
+				Type:     corev1.ServiceTypeClusterIP,
+				Selector: labels,
+				Ports: []corev1.ServicePort{
+					{Name: DashboardPortName, Port: 8265},
+				},
+			},
+		}
+	}
+
+	t.Run("owned default head service succeeds", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "")
+		svc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		url, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.NoError(t, err)
+		assert.Equal(t, "cluster-a-head-svc.ns-a.svc.cluster.local:8265", url)
+	})
+
+	t.Run("owned custom-named head service succeeds", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "custom-head-svc")
+		svc := newOwnedHeadSvc(cluster, "custom-head-svc")
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		url, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.NoError(t, err)
+		assert.Equal(t, "custom-head-svc.ns-a.svc.cluster.local:8265", url)
+	})
+
+	t.Run("ignores updated headService.metadata.name and resolves owned head service", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "other-svc")
+		ownedSvc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		otherSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "other-svc",
+				Namespace: "ns-a",
+			},
+			Spec: corev1.ServiceSpec{
+				Type:         corev1.ServiceTypeExternalName,
+				ExternalName: "cluster-b-head-svc.ns-b.svc.cluster.local",
+				Ports: []corev1.ServicePort{
+					{Name: DashboardPortName, Port: 8265},
+				},
+			},
+		}
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(ownedSvc, otherSvc).Build()
+
+		url, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.NoError(t, err)
+		assert.Equal(t, "cluster-a-head-svc.ns-a.svc.cluster.local:8265", url)
+	})
+
+	t.Run("rejects empty RayCluster UID", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "", "")
+		svc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		_, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.ErrorContains(t, err, "empty UID")
+	})
+
+	t.Run("rejects unowned service with matching labels", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "")
+		svc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		svc.OwnerReferences = nil
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		_, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.ErrorContains(t, err, "unable to find head service controlled by RayCluster")
+	})
+
+	t.Run("rejects ExternalName service even if owned", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "")
+		svc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		svc.Spec.Type = corev1.ServiceTypeExternalName
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		_, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.ErrorContains(t, err, "unsupported type")
+	})
+
+	t.Run("rejects non-empty externalName even if owned", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "")
+		svc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		svc.Spec.ExternalName = "example.com"
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		_, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.ErrorContains(t, err, "externalName")
+	})
+
+	t.Run("rejects mismatched selector even if owned", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "")
+		svc := newOwnedHeadSvc(cluster, "cluster-a-head-svc")
+		svc.Spec.Selector = map[string]string{RayClusterLabelKey: "other-cluster"}
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc).Build()
+
+		_, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.ErrorContains(t, err, "selector")
+	})
+
+	t.Run("rejects multiple owned head services", func(t *testing.T) {
+		cluster := newCluster("cluster-a", "ns-a", "a", "")
+		svc1 := newOwnedHeadSvc(cluster, "cluster-a-head-svc-1")
+		svc2 := newOwnedHeadSvc(cluster, "cluster-a-head-svc-2")
+		cli := fake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(svc1, svc2).Build()
+
+		_, err := FetchHeadServiceURL(context.Background(), cli, cluster, DashboardPortName)
+		require.ErrorContains(t, err, "found 2 head services")
+	})
 }
 
 func TestGetWorkerGroupDesiredReplicas(t *testing.T) {

@@ -1185,6 +1185,110 @@ func TestReconcileHeadService(t *testing.T) {
 	require.Error(t, err, "Reconciler should report an error when there are two head services")
 }
 
+func TestReconcileHeadServiceAndGetIPValidation(t *testing.T) {
+	setupTest(t)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	newCluster := func(uid types.UID) *rayv1.RayCluster {
+		cluster := testRayCluster.DeepCopy()
+		cluster.UID = uid
+		return cluster
+	}
+
+	newHeadSvc := func(cluster *rayv1.RayCluster, owned bool) *corev1.Service {
+		svc, err := common.BuildServiceForHeadPod(context.Background(), *cluster, nil, nil)
+		require.NoError(t, err)
+		svc.Spec.ClusterIP = "1.2.3.4"
+		if owned {
+			svc.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(cluster, rayv1.GroupVersion.WithKind("RayCluster")),
+			}
+		}
+		return svc
+	}
+
+	tests := []struct {
+		name      string
+		mutate    func(*rayv1.RayCluster, *corev1.Service)
+		errSubstr string
+		onlyRec   bool
+	}{
+		{
+			name: "valid owned head service succeeds",
+		},
+		{
+			name: "rejects unowned head service",
+			mutate: func(_ *rayv1.RayCluster, svc *corev1.Service) {
+				svc.OwnerReferences = nil
+			},
+			errSubstr: "not controlled by RayCluster",
+		},
+		{
+			name: "rejects ExternalName head service",
+			mutate: func(_ *rayv1.RayCluster, svc *corev1.Service) {
+				svc.Spec.Type = corev1.ServiceTypeExternalName
+			},
+			errSubstr: "unsupported type",
+		},
+		{
+			name: "rejects selector mismatch",
+			mutate: func(_ *rayv1.RayCluster, svc *corev1.Service) {
+				svc.Spec.Selector = map[string]string{utils.RayClusterLabelKey: "other-cluster"}
+			},
+			errSubstr: "selector",
+		},
+		{
+			name: "reconcileHeadService rejects name mismatch",
+			mutate: func(cluster *rayv1.RayCluster, _ *corev1.Service) {
+				cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: "different-head-svc"},
+				}
+			},
+			errSubstr: "does not match existing head service",
+			onlyRec:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := newCluster("cluster-uid-1")
+			svc := newHeadSvc(cluster, true)
+			if tc.mutate != nil {
+				tc.mutate(cluster, svc)
+			}
+			fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithRuntimeObjects(cluster, svc).Build()
+			r := &RayClusterReconciler{
+				Client:                     fakeClient,
+				Recorder:                   &events.FakeRecorder{},
+				Scheme:                     newScheme,
+				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+			}
+
+			err := r.reconcileHeadService(context.Background(), cluster)
+			if tc.errSubstr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.errSubstr)
+			}
+
+			if tc.onlyRec {
+				return
+			}
+			ip, name, err := r.getHeadServiceIPAndName(context.Background(), cluster)
+			if tc.errSubstr == "" {
+				require.NoError(t, err)
+				assert.Equal(t, "1.2.3.4", ip)
+				assert.Equal(t, svc.Name, name)
+			} else {
+				require.ErrorContains(t, err, tc.errSubstr)
+			}
+		})
+	}
+}
+
 func TestReconcileHeadlessService(t *testing.T) {
 	setupTest(t)
 

@@ -1037,16 +1037,77 @@ func IsDeterministicHeadPodNameEnabled() bool {
 	return strings.ToLower(os.Getenv(ENABLE_DETERMINISTIC_HEAD_POD_NAME)) == "true"
 }
 
+// RayClusterHeadServiceMatchLabels returns the label set identifying a RayCluster's head Service.
+func RayClusterHeadServiceMatchLabels(clusterName string) map[string]string {
+	return map[string]string{
+		RayClusterLabelKey:  clusterName,
+		RayNodeTypeLabelKey: string(rayv1.HeadNode),
+		RayIDLabelKey:       CheckLabel(GenerateIdentifier(clusterName, rayv1.HeadNode)),
+	}
+}
+
+// ValidateHeadService verifies that a head Service has a supported type, no externalName,
+// and a selector matching the RayCluster's head Service labels.
+func ValidateHeadService(headSvc *corev1.Service, clusterName string) error {
+	if headSvc == nil {
+		return fmt.Errorf("head service is nil")
+	}
+	switch headSvc.Spec.Type {
+	case "", corev1.ServiceTypeClusterIP, corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer:
+	default:
+		return fmt.Errorf("head service %s/%s has unsupported type %q", headSvc.Namespace, headSvc.Name, headSvc.Spec.Type)
+	}
+	if headSvc.Spec.ExternalName != "" {
+		return fmt.Errorf("head service %s/%s must not set externalName", headSvc.Namespace, headSvc.Name)
+	}
+	expectedSelector := RayClusterHeadServiceMatchLabels(clusterName)
+	for k, expectedVal := range expectedSelector {
+		if actualVal, ok := headSvc.Spec.Selector[k]; !ok || actualVal != expectedVal {
+			return fmt.Errorf("head service %s/%s selector %q must be %q, got %q", headSvc.Namespace, headSvc.Name, k, expectedVal, actualVal)
+		}
+	}
+	return nil
+}
+
+// ResolveOwnedHeadService finds and validates the single head Service controlled by rayCluster.
+func ResolveOwnedHeadService(ctx context.Context, cli client.Client, rayCluster *rayv1.RayCluster) (*corev1.Service, error) {
+	if rayCluster == nil {
+		return nil, fmt.Errorf("rayCluster is nil")
+	}
+	if rayCluster.UID == "" {
+		return nil, fmt.Errorf("rayCluster %s/%s has empty UID", rayCluster.Namespace, rayCluster.Name)
+	}
+	services := &corev1.ServiceList{}
+	if err := cli.List(ctx, services,
+		client.InNamespace(rayCluster.Namespace),
+		client.MatchingLabels(RayClusterHeadServiceMatchLabels(rayCluster.Name)),
+	); err != nil {
+		return nil, err
+	}
+	var owned []*corev1.Service
+	for i := range services.Items {
+		if metav1.IsControlledBy(&services.Items[i], rayCluster) {
+			owned = append(owned, &services.Items[i])
+		}
+	}
+	if len(owned) == 0 {
+		return nil, fmt.Errorf("unable to find head service controlled by RayCluster %s/%s", rayCluster.Namespace, rayCluster.Name)
+	}
+	if len(owned) > 1 {
+		return nil, fmt.Errorf("found %d head services controlled by RayCluster %s/%s", len(owned), rayCluster.Namespace, rayCluster.Name)
+	}
+	headSvc := owned[0]
+	if err := ValidateHeadService(headSvc, rayCluster.Name); err != nil {
+		return nil, err
+	}
+	return headSvc, nil
+}
+
 // FetchHeadServiceURL fetches the URL that consists of the FQDN for the RayCluster's head service
 // and the port with the given port name (defaultPortName).
 func FetchHeadServiceURL(ctx context.Context, cli client.Client, rayCluster *rayv1.RayCluster, defaultPortName string) (string, error) {
-	headSvc := &corev1.Service{}
-	headSvcName, err := GenerateHeadServiceName(RayClusterCRD, rayCluster.Spec, rayCluster.Name)
+	headSvc, err := ResolveOwnedHeadService(ctx, cli, rayCluster)
 	if err != nil {
-		return "", err
-	}
-
-	if err = cli.Get(ctx, client.ObjectKey{Name: headSvcName, Namespace: rayCluster.Namespace}, headSvc); err != nil {
 		return "", err
 	}
 
@@ -1107,14 +1168,13 @@ func GetRayDashboardClientFunc(ctx context.Context, mgr manager.Manager, useKube
 		dashboardURL := fmt.Sprintf("http://%s", url)
 
 		if useKubernetesProxy {
-			var err error
 			headSvcName := rayCluster.Status.Head.ServiceName
 			if headSvcName == "" {
-				headSvcName, err = GenerateHeadServiceName(RayClusterCRD, rayCluster.Spec, rayCluster.Name)
+				headSvc, err := ResolveOwnedHeadService(ctx, mgr.GetClient(), rayCluster)
 				if err != nil {
-					err = fmt.Errorf("failed to construct Ray dashboard client: %w", err)
-					return nil, err
+					return nil, fmt.Errorf("failed to construct Ray dashboard client: %w", err)
 				}
+				headSvcName = headSvc.Name
 			}
 			// Use the manager transport for TLS and API server authentication.
 			httpClient.Transport = mgr.GetHTTPClient().Transport

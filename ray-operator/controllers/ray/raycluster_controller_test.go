@@ -569,10 +569,10 @@ var _ = Context("Inside the default namespace", func() {
 		return "", nil
 	}
 
-	testSuspendRayCluster := func(withConditionDisabled bool) {
+	testSuspendRayCluster := func(name string, withConditionDisabled bool) {
 		ctx := context.Background()
 		namespace := "default"
-		rayCluster := rayClusterTemplate("raycluster-suspend", namespace)
+		rayCluster := rayClusterTemplate(name, namespace)
 		headPods := corev1.PodList{}
 		workerPods := corev1.PodList{}
 		allPods := corev1.PodList{}
@@ -735,11 +735,11 @@ var _ = Context("Inside the default namespace", func() {
 
 	Describe("Suspend RayCluster", Ordered, func() {
 		It("without Condition", func() {
-			testSuspendRayCluster(true)
+			testSuspendRayCluster("raycluster-suspend-without-condition", true)
 		})
 
 		It("with Condition", func() {
-			testSuspendRayCluster(false)
+			testSuspendRayCluster("raycluster-suspend-with-condition", false)
 		})
 
 		It("atomically with Condition", func() {

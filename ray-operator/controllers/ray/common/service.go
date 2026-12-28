@@ -108,7 +108,15 @@ func BuildServiceForHeadPod(ctx context.Context, cluster rayv1.RayCluster, label
 		setNamespaceforUserProvidedService(ctx, headService, defaultNamespace)
 		setServiceTypeForUserProvidedService(ctx, headService, defaultType)
 
+		if err := validateBuiltServiceSpec(headService); err != nil {
+			return nil, fmt.Errorf("invalid head service spec: %w", err)
+		}
+
 		return headService, nil
+	}
+
+	if defaultType == corev1.ServiceTypeExternalName {
+		return nil, fmt.Errorf("head service type must not be %s", corev1.ServiceTypeExternalName)
 	}
 
 	headService := &corev1.Service{
@@ -269,8 +277,16 @@ func BuildServeService(ctx context.Context, rayService rayv1.RayService, rayClus
 			setNamespaceforUserProvidedService(ctx, serveService, defaultNamespace)
 			setServiceTypeForUserProvidedService(ctx, serveService, defaultType)
 
+			if err := validateBuiltServiceSpec(serveService); err != nil {
+				return nil, fmt.Errorf("invalid serve service spec: %w", err)
+			}
+
 			return serveService, nil
 		}
+	}
+
+	if defaultType == corev1.ServiceTypeExternalName {
+		return nil, fmt.Errorf("serve service type must not be %s", corev1.ServiceTypeExternalName)
 	}
 
 	// We are invoked from cluster
@@ -345,6 +361,16 @@ func GetServePort(cluster *rayv1.RayCluster) gwv1.PortNumber {
 	)
 
 	return port
+}
+
+func validateBuiltServiceSpec(svc *corev1.Service) error {
+	if svc.Spec.Type == corev1.ServiceTypeExternalName {
+		return fmt.Errorf("service type must not be %s", corev1.ServiceTypeExternalName)
+	}
+	if svc.Spec.ExternalName != "" {
+		return fmt.Errorf("service externalName must not be set")
+	}
+	return nil
 }
 
 func setServiceTypeForUserProvidedService(ctx context.Context, service *corev1.Service, defaultType corev1.ServiceType) {
