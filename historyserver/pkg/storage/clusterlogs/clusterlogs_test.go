@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
@@ -115,6 +116,7 @@ type mockStorageReader struct {
 	files   map[string][]string // dir -> entries
 	content map[string]string   // object path -> content
 	gets    []string            // GetContent calls, in order
+	readErr error
 }
 
 func (m *mockStorageReader) List() []utils.ClusterInfo {
@@ -124,6 +126,9 @@ func (m *mockStorageReader) List() []utils.ClusterInfo {
 func (m *mockStorageReader) GetContent(_ string, fileName string) io.Reader {
 	m.gets = append(m.gets, fileName)
 	if content, ok := m.content[fileName]; ok {
+		if m.readErr != nil {
+			return io.MultiReader(strings.NewReader(content), iotest.ErrReader(m.readErr))
+		}
 		return strings.NewReader(content)
 	}
 	return nil
@@ -206,15 +211,19 @@ func TestReadLogFile(t *testing.T) {
 		content map[string]string // objects in storage
 		want    string
 		wantNil bool
+		readErr error
+		wantOK  bool
 	}{
 		"chunks win and the whole object is never fetched": {
 			files:   []string{"00000000000000000000"},
 			content: map[string]string{logPath: "whole", chunk("00000000000000000000"): "chunk"},
 			want:    "chunk",
+			wantOK:  true,
 		},
 		"whole object is read when there are no chunks": {
 			content: map[string]string{logPath: "whole"},
 			want:    "whole",
+			wantOK:  true,
 		},
 		"chunks are joined in offset order regardless of listing order": {
 			files: []string{"00000000000000000005", "00000000000000000000", "00000000000000000008"},
@@ -223,7 +232,8 @@ func TestReadLogFile(t *testing.T) {
 				chunk("00000000000000000005"): "lin",
 				chunk("00000000000000000008"): "e2",
 			},
-			want: "line1line2",
+			want:   "line1line2",
+			wantOK: true,
 		},
 		"stale chunks left by a collector restart are skipped, later chunks still join": {
 			// Chunk 0 was re-uploaded after a restart and covers [0,18); the
@@ -236,7 +246,8 @@ func TestReadLogFile(t *testing.T) {
 				chunk("00000000000000000012"): "line3 ",
 				chunk("00000000000000000018"): "line4 ",
 			},
-			want: "line1 line2 line3 line4 ",
+			want:   "line1 line2 line3 line4 ",
+			wantOK: true,
 		},
 		"a real gap stops the join": {
 			files: []string{"00000000000000000000", "00000000000000000010"},
@@ -245,6 +256,17 @@ func TestReadLogFile(t *testing.T) {
 				chunk("00000000000000000010"): "late",
 			},
 			want: "line1",
+		},
+		"a listed chunk is unavailable": {
+			files:   []string{"00000000000000000000", "00000000000000000005"},
+			content: map[string]string{chunk("00000000000000000000"): "line1"},
+			want:    "line1",
+		},
+		"a chunk fails mid-read": {
+			files:   []string{"00000000000000000000"},
+			content: map[string]string{chunk("00000000000000000000"): "line1"},
+			readErr: io.ErrUnexpectedEOF,
+			want:    "line1",
 		},
 		"neither whole file nor chunks": {
 			wantNil: true,
@@ -256,9 +278,15 @@ func TestReadLogFile(t *testing.T) {
 			reader := &mockStorageReader{
 				files:   map[string][]string{logPath + ChunkDirSuffix: tc.files},
 				content: tc.content,
+				readErr: tc.readErr,
 			}
 
+			// Ordinary downloads still return all readable bytes, even on truncation.
 			got := ReadLogFile(reader, "prefix", logPath)
+			_, complete := ReadLogFileWithStatus(reader, "prefix", logPath)
+			if complete != tc.wantOK {
+				t.Errorf("ReadLogFileWithStatus() complete = %t, want %t", complete, tc.wantOK)
+			}
 
 			if tc.wantNil {
 				if got != nil {

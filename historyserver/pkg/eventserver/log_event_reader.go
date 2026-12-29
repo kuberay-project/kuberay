@@ -101,7 +101,7 @@ func (r *LogEventReader) readNodeLogEvents(ctx context.Context, clusterInfo util
 // Lines exceeding maxLineLengthLimit are drained and skipped without accumulating
 // in memory, matching Ray Dashboard's _read_file() behavior in event_utils.py.
 func (r *LogEventReader) readEventFile(prefix, filePath string, jobEventMap *types.JobEventMap) error {
-	ioReader := clusterlogs.ReadLogFile(r.reader, prefix, filePath)
+	ioReader, complete := clusterlogs.ReadLogFileWithStatus(r.reader, prefix, filePath)
 	if ioReader == nil {
 		return fmt.Errorf("failed to get content for %s", filePath)
 	}
@@ -142,6 +142,9 @@ func (r *LogEventReader) readEventFile(prefix, filePath string, jobEventMap *typ
 	}
 
 	logrus.Debugf("Read %d events from %s (%d lines)", eventCount, filePath, lineNum)
+	if !complete {
+		return fmt.Errorf("log truncated after %d events", eventCount)
+	}
 	return nil
 }
 

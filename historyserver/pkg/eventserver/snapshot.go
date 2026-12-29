@@ -52,8 +52,8 @@ func (h *EventHandler) ReadStorageSnapshot(ctx context.Context, info utils.Clust
 		if !logsComplete {
 			logs = previous.LogEventsByJobID
 		} else {
-			// A missing chunk can truncate a job's log. Allow a normal trim
-			// to MaxEventsPerJob and keep updating other jobs independently.
+			// A listing may silently omit a file. Allow a normal trim to
+			// MaxEventsPerJob and keep updating other jobs independently.
 			for jobID, old := range previous.LogEventsByJobID {
 				if len(logs[jobID]) < min(len(old), types.MaxEventsPerJob) {
 					logs[jobID] = old
@@ -70,7 +70,10 @@ func (h *EventHandler) ReadStorageSnapshot(ctx context.Context, info utils.Clust
 			return &snap, nil
 		}
 	}
-	if err := h.readRayEvents(ctx, info, files, true); err != nil {
+	// A cold load can still serve readable files. Once cached, reject a
+	// failed decode rather than replace good data with a partial snapshot.
+	opts := eventReadOptions{requireAllReads: true, rejectDecodeErrors: previous != nil}
+	if err := h.readRayEvents(ctx, info, files, opts); err != nil {
 		return nil, err
 	}
 	snap := h.buildSnapshot(info, logs)

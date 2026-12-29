@@ -1154,7 +1154,7 @@ func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo uti
 	if err != nil {
 		return err
 	}
-	return h.readRayEvents(ctx, clusterInfo, files, false)
+	return h.readRayEvents(ctx, clusterInfo, files, eventReadOptions{})
 }
 
 func (h *EventHandler) listSessionEvents(ctx context.Context, clusterInfo utils.ClusterInfo) ([]string, bool, error) {
@@ -1163,8 +1163,15 @@ func (h *EventHandler) listSessionEvents(ctx context.Context, clusterInfo utils.
 	}
 	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
 
+	// ListFiles also returns an empty list on failure. Retry once before
+	// sharing a potentially empty node list across all three readers.
+	prefix := h.getClusterLogPathPrefix(clusterInfo)
+	nodeIDs := clusterlogs.ListSessionNodeDirs(h.reader, prefix, clusterInfo.SessionName)
+	if len(nodeIDs) == 0 && ctx.Err() == nil {
+		nodeIDs = clusterlogs.ListSessionNodeDirs(h.reader, prefix, clusterInfo.SessionName)
+	}
+
 	// Log events back only /events. A partial read must not prevent Ray event replay.
-	nodeIDs := clusterlogs.ListSessionNodeDirs(h.reader, h.getClusterLogPathPrefix(clusterInfo), clusterInfo.SessionName)
 	err := NewLogEventReader(h.reader).readNodeLogEvents(ctx, clusterInfo, clusterSessionKey, h.ClusterLogEventMap, nodeIDs)
 	if err != nil {
 		logrus.Errorf("Incomplete Log Events read for %s: %v. /events endpoint may serve partial data.",
@@ -1175,8 +1182,12 @@ func (h *EventHandler) listSessionEvents(ctx context.Context, clusterInfo utils.
 	return files, err == nil, ctx.Err()
 }
 
-// A refresh must not replace a cached snapshot with a partial read.
-func (h *EventHandler) readRayEvents(ctx context.Context, clusterInfo utils.ClusterInfo, eventFileList []string, requireAll bool) error {
+type eventReadOptions struct {
+	requireAllReads    bool
+	rejectDecodeErrors bool
+}
+
+func (h *EventHandler) readRayEvents(ctx context.Context, clusterInfo utils.ClusterInfo, eventFileList []string, opts eventReadOptions) error {
 	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
 	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
 	logrus.Debugf("current eventFileList for cluster %s is: %v", clusterInfo.Name, eventFileList)
@@ -1215,15 +1226,14 @@ func (h *EventHandler) readRayEvents(ctx context.Context, clusterInfo utils.Clus
 			logrus.Errorf("Failed to read events for file %s: %v", eventFile, err)
 			continue
 		}
-		rayEventsRead++
-
-		// DecodeEventFileBytes and storeEvent failures are treated as corrupt-data errors:
-		// retrying won't fix bad bytes, accepting partial loss.
 		eventList, err := DecodeEventFileBytes(eventFile, eventbytes)
 		if err != nil {
+			if opts.rejectDecodeErrors {
+				return fmt.Errorf("decode events for %s: %w", clusterSessionKey, err)
+			}
 			logrus.Errorf("Failed to decode events for file %s: %v", eventFile, err)
-			continue
 		}
+		rayEventsRead++
 
 		for _, event := range eventList {
 			if event == nil {
@@ -1236,7 +1246,7 @@ func (h *EventHandler) readRayEvents(ctx context.Context, clusterInfo utils.Clus
 		}
 	}
 
-	if rayEventsRead < rayEventsTotal && (requireAll || rayEventsRead == 0) {
+	if rayEventsRead < rayEventsTotal && (opts.requireAllReads || rayEventsRead == 0) {
 		return fmt.Errorf("read %d of %d event files for %s: likely transient storage outage",
 			rayEventsRead, rayEventsTotal, clusterSessionKey)
 	}

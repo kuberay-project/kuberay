@@ -2,6 +2,7 @@ package eventserver
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -189,6 +190,23 @@ func TestReadEventFile(t *testing.T) {
 }
 
 func TestReadLogEvents(t *testing.T) {
+	t.Run("reports missing chunk and keeps events from the readable prefix", func(t *testing.T) {
+		const dir = "session1/node1/logs/events"
+		const chunks = dir + "/event_JOBS.log.chunks"
+		const first = testJobEvent + "\n"
+		mock := newLogEventMockReader()
+		mock.addDir("session1", []string{"node1/"})
+		mock.addDir(dir, []string{"event_JOBS.log.chunks/"})
+		mock.addDir(chunks, []string{"00000000000000000000", fmt.Sprintf("%020d", len(first))})
+		mock.addFile(chunks+"/00000000000000000000", first)
+
+		store := types.NewClusterLogEventMap()
+		info := utils.ClusterInfo{Name: "cluster", Namespace: "ns", SessionName: "session1"}
+		err := NewLogEventReader(mock).ReadLogEvents(info, "cluster_ns_session1", store)
+		require.ErrorContains(t, err, "read 0 of 1")
+		assert.Len(t, store.GetAllEvents("cluster_ns_session1")["01000000"], 1)
+	})
+
 	t.Run("reads events from multiple nodes, skips non-event files", func(t *testing.T) {
 		mock := newLogEventMockReader()
 

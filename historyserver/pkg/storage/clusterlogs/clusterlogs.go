@@ -145,10 +145,19 @@ func ListLogFiles(reader storage.StorageReader, prefix, dir string) []string {
 //	018 -> [18,24) joined
 //	030 -> [30,36) gap at 24, stop
 func ReadLogFile(reader storage.StorageReader, prefix, logPath string) io.Reader {
+	content, _ := ReadLogFileWithStatus(reader, prefix, logPath)
+	return content
+}
+
+// ReadLogFileWithStatus also reports whether the whole object was opened or
+// all required chunks were joined. On truncation it returns the readable prefix
+// and false so callers can distinguish a failed join from a clean EOF.
+func ReadLogFileWithStatus(reader storage.StorageReader, prefix, logPath string) (io.Reader, bool) {
 	chunkDir := logPath + ChunkDirSuffix
 	names := reader.ListFiles(prefix, chunkDir)
 	if len(names) == 0 {
-		return reader.GetContent(prefix, logPath)
+		content := reader.GetContent(prefix, logPath)
+		return content, content != nil
 	}
 	sort.Strings(names)
 
@@ -162,17 +171,17 @@ func ReadLogFile(reader storage.StorageReader, prefix, logPath string) io.Reader
 		if offset > int64(joined.Len()) {
 			// a real gap, stop here
 			logrus.Warnf("Chunk gap in %s: have %d bytes, next chunk starts at %d, returning truncated log", chunkDir, joined.Len(), offset)
-			break
+			return bytes.NewReader(joined.Bytes()), false
 		}
 		chunk := reader.GetContent(prefix, path.Join(chunkDir, name))
 		if chunk == nil {
 			logrus.Warnf("Failed to get chunk %s/%s, returning truncated log", chunkDir, name)
-			break
+			return bytes.NewReader(joined.Bytes()), false
 		}
 		if _, err := joined.ReadFrom(chunk); err != nil {
 			logrus.Warnf("Failed to read chunk %s/%s: %v, returning truncated log", chunkDir, name, err)
-			break
+			return bytes.NewReader(joined.Bytes()), false
 		}
 	}
-	return bytes.NewReader(joined.Bytes())
+	return bytes.NewReader(joined.Bytes()), true
 }

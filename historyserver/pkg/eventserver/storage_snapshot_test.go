@@ -85,6 +85,36 @@ func TestStorageSnapshotRefresh(t *testing.T) {
 	require.NotEqual(t, old.Nodes, updated.Nodes)
 }
 
+func TestStorageRefreshRejectsTruncatedLegacyFile(t *testing.T) {
+	const (
+		dir  = "session1/node1/node_events/"
+		file = "node1-2026-12-08-18"
+		node = `{"eventType":"NODE_DEFINITION_EVENT","nodeDefinitionEvent":{"nodeId":"YWJjZA=="}}`
+	)
+	info := utils.ClusterInfo{Name: "cluster", Namespace: "ns", SessionName: "session1"}
+	reader := newLogEventMockReader()
+	reader.addDir("session1", []string{"node1/"})
+	reader.addDir(dir, []string{file})
+	reader.addFile(dir+file, "["+node+"]")
+	before, err := NewEventHandler(reader).ReadStorageSnapshot(t.Context(), info, nil, false)
+	require.NoError(t, err)
+	require.Len(t, before.Nodes, 1)
+
+	// A legacy hourly file can be overwritten under the same key.
+	reader.addFile(dir+file, "["+node)
+	for _, force := range []bool{false, true} {
+		_, err = NewEventHandler(reader).ReadStorageSnapshot(t.Context(), info, before, force)
+		require.ErrorContains(t, err, file)
+	}
+	// Without a cached snapshot, still serve any other readable files.
+	const other = "node1-2026-12-08-19"
+	reader.addDir(dir, []string{file, other})
+	reader.addFile(dir+other, "["+node+"]")
+	cold, err := NewEventHandler(reader).ReadStorageSnapshot(t.Context(), info, nil, false)
+	require.NoError(t, err)
+	require.Len(t, cold.Nodes, 1)
+}
+
 func TestStorageRefreshAcceptsLogRetention(t *testing.T) {
 	const dir = "session1/node1/logs/events"
 	info := utils.ClusterInfo{Name: "cluster", Namespace: "ns", SessionName: "session1"}
@@ -115,4 +145,41 @@ func TestStorageRefreshAcceptsLogRetention(t *testing.T) {
 	require.Len(t, events, types.MaxEventsPerJob)
 	require.Equal(t, fmt.Sprintf("%08d", limit), events[len(events)-1].EventID)
 	require.Same(t, after, refresh(after), "equal timestamps should not cause spurious refreshes")
+}
+
+func TestStorageRefreshMissingChunkWithSameEventCount(t *testing.T) {
+	const (
+		chunks   = "session1/node1/logs/events/event_JOBS.log.chunks"
+		chunk    = chunks + "/00000000000000000000"
+		nodeDir  = "session1/node2/node_events/"
+		nodeFile = "node2-2026-12-08-18-200.jsonl"
+	)
+	info := utils.ClusterInfo{Name: "cluster", Namespace: "ns", SessionName: "session1"}
+	reader := newLogEventMockReader()
+	reader.addDir("session1", []string{"node1/"})
+	reader.addDir("session1/node1/logs/events", []string{"event_JOBS.log.chunks/"})
+	reader.addDir(chunks, []string{"00000000000000000000"})
+	reader.addFile(chunk, testJobEvent)
+	refresh := func(old *SessionSnapshot) *SessionSnapshot {
+		t.Helper()
+		snap, err := NewEventHandler(reader).ReadStorageSnapshot(t.Context(), info, old, false)
+		require.NoError(t, err)
+		return snap
+	}
+	before := refresh(nil)
+	require.Len(t, before.LogEventsByJobID["01000000"], 1)
+
+	// Another node adds one event for the same job while the old chunk is unreadable.
+	delete(reader.files[mockClusterID], chunk)
+	reader.addDir("session1", []string{"node1/", "node2/"})
+	reader.addDir("session1/node2/logs/events", []string{"event_JOBS.log"})
+	reader.addFile("session1/node2/logs/events/event_JOBS.log", `{"event_id":"new","timestamp":"1770635706","custom_fields":{"job_id":"01000000"}}`)
+	reader.addDir(nodeDir, []string{nodeFile})
+	reader.addFile(nodeDir+nodeFile, `{"eventType":"NODE_DEFINITION_EVENT","nodeDefinitionEvent":{"nodeId":"YWJjZA=="}}`)
+	after := refresh(before)
+	require.Len(t, after.Nodes, 1)
+	require.Equal(t, before.LogEventsByJobID, after.LogEventsByJobID)
+
+	reader.addFile(chunk, testJobEvent)
+	require.Len(t, refresh(after).LogEventsByJobID["01000000"], 2)
 }

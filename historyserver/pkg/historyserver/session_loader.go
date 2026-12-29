@@ -125,12 +125,23 @@ func NewSessionLoader(serverCtx context.Context, p processor, processTimeout tim
 // GetSnapshot returns the decoded snapshot. It is shared by concurrent callers
 // and must be treated as read-only.
 func (s *SessionLoader) GetSnapshot(clusterSessionKey string) (*eventserver.SessionSnapshot, bool) {
+	snap, entry := s.getSnapshot(clusterSessionKey)
+	return snap, entry != nil
+}
+
+// Return the entry that owns the decoded snapshot so a reload can check it
+// is still current before publishing its result.
+func (s *SessionLoader) getSnapshot(clusterSessionKey string) (*eventserver.SessionSnapshot, *cacheEntry) {
 	entry, ok := s.cache.Get(clusterSessionKey)
 	if !ok {
-		return nil, false
+		return nil, nil
 	}
 	s.renewTTL(clusterSessionKey)
-	return s.decodeSnapshot(clusterSessionKey, entry)
+	snap, ok := s.decodeSnapshot(clusterSessionKey, entry)
+	if !ok {
+		return nil, nil
+	}
+	return snap, entry
 }
 
 func (s *SessionLoader) decodeSnapshot(clusterSessionKey string, entry *cacheEntry) (*eventserver.SessionSnapshot, bool) {
@@ -176,8 +187,8 @@ func (s *SessionLoader) LoadSession(ctx context.Context, info utils.ClusterInfo)
 
 // Reload is LoadSession that ignores any cached snapshot. The old snapshot keeps
 // serving until the new one replaces it, so readers never see a miss. Concurrent
-// LoadSession and Reload calls for the same session share one load, so calling
-// Reload while another load is in flight never processes the session twice.
+// LoadSession and Reload calls for the same session share one load, including
+// any retry needed after a concurrent storage refresh.
 func (s *SessionLoader) Reload(ctx context.Context, info utils.ClusterInfo) (live bool, err error) {
 	return s.load(ctx, info, true)
 }
@@ -266,7 +277,7 @@ func (s *SessionLoader) refreshFromStorage(key string, entry *cacheEntry, p stor
 		defer cancel()
 		next, err := p.readStorageSnapshot(ctx, entry.info, previous, false)
 		if err == nil && next != previous && ctx.Err() == nil {
-			err = s.storeSnapshot(key, next, &cacheEntry{info: entry.info}, entry)
+			_, err = s.storeSnapshot(key, next, &cacheEntry{info: entry.info}, entry)
 		}
 		if err != nil && s.serverCtx.Err() == nil {
 			logrus.Warnf("Storage refresh for %q failed, keeping previous snapshot: %v", key, err)
@@ -340,15 +351,8 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 		}
 	}
 
-	// A forced read bypasses the unchanged-file shortcut, but a partial
-	// listing must not replace the snapshot that was already being served.
 	if p, ok := s.processor.(storageRefresher); force && ok && p.refreshInterval() > 0 {
-		previous, _ := s.GetSnapshot(clusterSessionKey)
-		next, err := p.readStorageSnapshot(ctx, info, previous, true)
-		if err != nil {
-			return false, err
-		}
-		return false, s.putSnapshot(clusterSessionKey, next, info, false, false)
+		return false, s.reloadFromStorage(ctx, clusterSessionKey, info, p)
 	}
 
 	status, snap, err := s.processor.ProcessSession(ctx, info)
@@ -390,24 +394,45 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 	}
 }
 
+func (s *SessionLoader) reloadFromStorage(ctx context.Context, key string, info utils.ClusterInfo, p storageRefresher) error {
+	for {
+		previous, entry := s.getSnapshot(key)
+		next, err := p.readStorageSnapshot(ctx, info, previous, true)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stored, err := s.storeSnapshot(key, next, &cacheEntry{info: info}, entry)
+		if err != nil || stored {
+			return err
+		}
+		// A background refresh won the race. Force a new read against its
+		// file list so a partial listing cannot overwrite the newer snapshot.
+		// If the entry was evicted, the retry loads it from scratch.
+	}
+}
+
 // putSnapshot encodes a snapshot and caches the bytes.
 //
 // Use JSON, not gob since snapshots have map[string]any CustomFields and gob requires
 // registering concrete types and fails to round-trip the arbitrary nested values reliably.
 func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, info utils.ClusterInfo, needsRevalidation, seenDead bool) error {
-	return s.storeSnapshot(clusterSessionKey, snap, &cacheEntry{
+	_, err := s.storeSnapshot(clusterSessionKey, snap, &cacheEntry{
 		info:              info,
 		needsRevalidation: needsRevalidation,
 		seenDead:          seenDead,
 	}, nil)
+	return err
 }
 
-// If expected is set, discard a slow refresh after eviction or a manual reload.
-func (s *SessionLoader) storeSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, entry, expected *cacheEntry) error {
+// If expected is set, return false without writing if it was replaced or evicted.
+func (s *SessionLoader) storeSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, entry, expected *cacheEntry) (bool, error) {
 	encoded, err := json.Marshal(snap)
 	if err != nil {
 		logrus.Errorf("Failed to encode snapshot for session %q: %v", clusterSessionKey, err)
-		return fmt.Errorf("encode snapshot for session %q: %w", clusterSessionKey, err)
+		return false, fmt.Errorf("encode snapshot for session %q: %w", clusterSessionKey, err)
 	}
 
 	entry.encoded = encoded
@@ -418,12 +443,12 @@ func (s *SessionLoader) storeSnapshot(clusterSessionKey string, snap *eventserve
 	defer s.mu.Unlock()
 	if expected != nil {
 		if current, ok := s.cache.Peek(clusterSessionKey); !ok || current != expected {
-			return nil
+			return false, nil
 		}
 	}
 	s.cache.Add(clusterSessionKey, entry)
 	s.evictToByteBudget()
-	return nil
+	return true, nil
 }
 
 // evictToByteBudget evicts LRU entries until the total cached bytes < maxBytes.
