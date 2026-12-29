@@ -398,3 +398,77 @@ func TestRayClusterNetworkResourcesOptions(t *testing.T) {
 
 	assert.Equal(t, expected, result)
 }
+
+func TestRayClusterMultiHostReplicaPodsAssociationOptions(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	instance := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "raycluster-example",
+			Namespace: "default",
+		},
+	}
+
+	opts := RayClusterMultiHostReplicaPodsAssociationOptions(instance, "tpu-group", "tpu-group-abcde")
+	expectedList := []client.ListOption{
+		client.InNamespace("default"),
+		client.MatchingLabels{
+			utils.RayClusterLabelKey:      "raycluster-example",
+			utils.RayNodeTypeLabelKey:     string(rayv1.WorkerNode),
+			utils.RayNodeGroupLabelKey:    "tpu-group",
+			utils.RayWorkerReplicaNameKey: "tpu-group-abcde",
+		},
+	}
+	assert.Equal(t, expectedList, opts.ToListOptions())
+
+	expectedDelete := []client.DeleteAllOfOption{
+		client.InNamespace("default"),
+		client.MatchingLabels{
+			utils.RayClusterLabelKey:      "raycluster-example",
+			utils.RayNodeTypeLabelKey:     string(rayv1.WorkerNode),
+			utils.RayNodeGroupLabelKey:    "tpu-group",
+			utils.RayWorkerReplicaNameKey: "tpu-group-abcde",
+		},
+	}
+	assert.Equal(t, expectedDelete, opts.ToDeleteOptions())
+
+	targetPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "target-pod",
+			Namespace: "default",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:      "raycluster-example",
+				utils.RayNodeTypeLabelKey:     string(rayv1.WorkerNode),
+				utils.RayNodeGroupLabelKey:    "tpu-group",
+				utils.RayWorkerReplicaNameKey: "tpu-group-abcde",
+			},
+		},
+	}
+	otherReplicaPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "other-replica-pod",
+			Namespace: "default",
+			Labels: map[string]string{
+				utils.RayClusterLabelKey:      "raycluster-example",
+				utils.RayNodeTypeLabelKey:     string(rayv1.WorkerNode),
+				utils.RayNodeGroupLabelKey:    "tpu-group",
+				utils.RayWorkerReplicaNameKey: "tpu-group-zzzzz",
+			},
+		},
+	}
+	fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).WithObjects(targetPod, otherReplicaPod).Build()
+
+	ctx := context.Background()
+	listed := &corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, listed, opts.ToListOptions()...))
+	require.Len(t, listed.Items, 1)
+	assert.Equal(t, "target-pod", listed.Items[0].Name)
+
+	require.NoError(t, fakeClient.DeleteAllOf(ctx, &corev1.Pod{}, append(opts.ToDeleteOptions(), client.PropagationPolicy(metav1.DeletePropagationBackground))...))
+	remaining := &corev1.PodList{}
+	require.NoError(t, fakeClient.List(ctx, remaining, client.InNamespace("default")))
+	require.Len(t, remaining.Items, 1)
+	assert.Equal(t, "other-replica-pod", remaining.Items[0].Name)
+}

@@ -3,7 +3,9 @@ package utils
 import (
 	"context"
 	"crypto/sha1" //nolint:gosec // We are not using this for security purposes
+	"crypto/sha256"
 	"encoding/base32"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -383,10 +385,107 @@ func GenerateRayJobId(rayjob string) string {
 	return fmt.Sprintf("%s-%s", rayjob, rand.String(5))
 }
 
-// GenerateRayWorkerReplicaGroupName generates a name for the replica group
-// currently used for RayMultiHostIndexing
-func GenerateRayWorkerReplicaGroupName(workerGroupName string) string {
-	return fmt.Sprintf("%s-%s", workerGroupName, rand.String(5))
+const (
+	maxDNS1123LabelLength                     = 63
+	replicaGroupNameRandLength                = 5
+	maxUnsaltedReplicaGroupNameLength         = maxDNS1123LabelLength - 1 - replicaGroupNameRandLength // 57
+	deterministicHashHexLength                = 8
+	maxHashedReplicaGroupNamePrefixLength     = maxDNS1123LabelLength - 1 - deterministicHashHexLength - 1 - replicaGroupNameRandLength // 48
+	deterministicWorkerPodClusterPrefixMaxLen = 45
+)
+
+func sanitizeDNS1123Segment(s string) string {
+	s = strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// GenerateRayWorkerReplicaGroupName generates a DNS-1123 compliant name (<= 63 chars)
+// for a multi-host worker replica group used by RayMultiHostIndexing.
+func GenerateRayWorkerReplicaGroupName(groupName string) string {
+	sanitized := sanitizeDNS1123Segment(groupName)
+	if sanitized == "" {
+		sanitized = "g"
+	}
+	randSuffix := rand.String(replicaGroupNameRandLength)
+	if len(sanitized) <= maxUnsaltedReplicaGroupNameLength {
+		return fmt.Sprintf("%s-%s", sanitized, randSuffix)
+	}
+	sum := sha256.Sum256([]byte(groupName))
+	hash8 := hex.EncodeToString(sum[:4])
+	prefix := strings.TrimRight(sanitized[:maxHashedReplicaGroupNamePrefixLength], "-")
+	if prefix == "" {
+		prefix = "g"
+	}
+	return fmt.Sprintf("%s-%s-%s", prefix, hash8, randSuffix)
+}
+
+// DeterministicWorkerPodName returns a deterministic DNS-1123 lowercase Pod name (<= 63 chars)
+// for a host within a multi-host worker replica. hostIndex must be >= 0 (negative values are
+// clamped to 0). When <cleanCluster>-<cleanReplica>-<hostIndex> exceeds 63 characters, it hashes
+// clusterName + "/" + replicaName with SHA-256 (8 lowercase hex chars) and formats
+// <trimmedPrefix>-<hash8>-<hostIndex>.
+func DeterministicWorkerPodName(clusterName, replicaName string, hostIndex int) string {
+	if hostIndex < 0 {
+		hostIndex = 0
+	}
+	cleanCluster := sanitizeDNS1123Segment(clusterName)
+	cleanReplica := sanitizeDNS1123Segment(replicaName)
+	hostIndexStr := strconv.Itoa(hostIndex)
+
+	var base string
+	switch {
+	case cleanCluster != "" && cleanReplica != "":
+		base = cleanCluster + "-" + cleanReplica
+	case cleanCluster != "":
+		base = cleanCluster
+	case cleanReplica != "":
+		base = cleanReplica
+	default:
+		base = "w"
+	}
+
+	candidate := fmt.Sprintf("%s-%s", base, hostIndexStr)
+	if len(candidate) <= maxDNS1123LabelLength {
+		return candidate
+	}
+
+	sum := sha256.Sum256([]byte(clusterName + "/" + replicaName))
+	hash8 := hex.EncodeToString(sum[:4])
+	// For non-negative int (at most 19 decimal digits on 64-bit), maxPrefix is always >= 34.
+	maxPrefix := maxDNS1123LabelLength - 1 - len(hash8) - 1 - len(hostIndexStr)
+
+	prefix := base
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	prefix = strings.TrimRight(prefix, "-")
+	if prefix == "" {
+		prefix = "w"
+	}
+	return fmt.Sprintf("%s-%s-%s", prefix, hash8, hostIndexStr)
+}
+
+// DeterministicWorkerPodClusterPrefix returns a prefix guaranteed to match every
+// DeterministicWorkerPodName produced for clusterName across all valid 1..53 char
+// RayCluster names and host indices up to 8 digits.
+func DeterministicWorkerPodClusterPrefix(clusterName string) string {
+	clean := sanitizeDNS1123Segment(clusterName)
+	if clean == "" {
+		return ""
+	}
+	if len(clean) <= deterministicWorkerPodClusterPrefixMaxLen {
+		return clean + "-"
+	}
+	return strings.TrimRight(clean[:deterministicWorkerPodClusterPrefixMaxLen], "-")
 }
 
 // GenerateIdentifier generates identifier of same group pods

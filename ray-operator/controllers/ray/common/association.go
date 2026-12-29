@@ -120,6 +120,18 @@ func RayClusterGroupPodsAssociationOptions(instance *rayv1.RayCluster, group str
 	}
 }
 
+func RayClusterMultiHostReplicaPodsAssociationOptions(instance *rayv1.RayCluster, groupName, replicaName string) AssociationOptions {
+	return AssociationOptions{
+		client.InNamespace(instance.Namespace),
+		client.MatchingLabels{
+			utils.RayClusterLabelKey:      instance.Name,
+			utils.RayNodeTypeLabelKey:     string(rayv1.WorkerNode),
+			utils.RayNodeGroupLabelKey:    groupName,
+			utils.RayWorkerReplicaNameKey: replicaName,
+		},
+	}
+}
+
 func RayClusterAllPodsAssociationOptions(instance *rayv1.RayCluster) AssociationOptions {
 	return AssociationOptions{
 		client.InNamespace(instance.Namespace),
