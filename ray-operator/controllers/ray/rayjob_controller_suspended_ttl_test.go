@@ -11,7 +11,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -30,11 +29,11 @@ func TestSuspendedTTLReconcile(t *testing.T) {
 	}{
 		{name: "unset retains indefinitely", age: 24 * time.Hour},
 		{name: "unset preserves legacy idle behavior", missingTime: true},
-		{name: "wait until expiry", ttl: ptr.To(int32(3600)), age: time.Minute, requeue: true},
-		{name: "expired", ttl: ptr.To(int32(60)), age: time.Hour, deleted: true},
-		{name: "zero", ttl: ptr.To(int32(0)), age: time.Second, deleted: true},
-		{name: "legacy timestamp backfill", ttl: ptr.To(int32(60)), missingTime: true, requeue: true},
-		{name: "resume wins over expiry", ttl: ptr.To(int32(0)), age: time.Hour, resume: true, requeue: true},
+		{name: "wait until expiry", ttl: new(int32(3600)), age: time.Minute, requeue: true},
+		{name: "expired", ttl: new(int32(60)), age: time.Hour, deleted: true},
+		{name: "zero", ttl: new(int32(0)), age: time.Second, deleted: true},
+		{name: "legacy timestamp backfill", ttl: new(int32(60)), missingTime: true, requeue: true},
+		{name: "resume wins over expiry", ttl: new(int32(0)), age: time.Hour, resume: true, requeue: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -108,7 +107,7 @@ func TestSuspendedTTLDeletePreconditions(t *testing.T) {
 	job := rayJobTemplate("delete-race", "default")
 	job.UID = "original-job"
 	job.Spec.Suspend = true
-	job.Spec.TTLSecondsAfterSuspended = ptr.To(int32(0))
+	job.Spec.TTLSecondsAfterSuspended = new(int32(0))
 	job.Status.SuspendedAt = &metav1.Time{Time: time.Now().Add(-time.Hour)}
 	called := false
 	c := clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(job).WithInterceptorFuncs(interceptor.Funcs{
@@ -144,7 +143,7 @@ func TestSuspendedTTLLifecycle(t *testing.T) {
 	require.NoError(t, corev1.AddToScheme(scheme))
 	job := rayJobTemplate("ttl-lifecycle", "default")
 	job.Spec.Suspend = true
-	job.Spec.TTLSecondsAfterSuspended = ptr.To(int32(3600))
+	job.Spec.TTLSecondsAfterSuspended = new(int32(3600))
 	c := clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(job).WithStatusSubresource(job).Build()
 	r := &RayJobReconciler{Client: c, Scheme: scheme, Recorder: events.NewFakeRecorder(100)}
 	key := client.ObjectKeyFromObject(job)
@@ -170,14 +169,14 @@ func TestSuspendedTTLLifecycle(t *testing.T) {
 	require.True(t, baseline.Equal(job.Status.SuspendedAt))
 
 	// Changing the TTL uses the original suspension time.
-	job.Spec.TTLSecondsAfterSuspended = ptr.To(int32(7200))
+	job.Spec.TTLSecondsAfterSuspended = new(int32(7200))
 	require.NoError(t, c.Update(ctx, job))
 	remaining := reconcile().RequeueAfter
 	require.Greater(t, remaining, time.Hour)
 	require.LessOrEqual(t, remaining, 2*time.Hour+2*time.Second)
 	require.NoError(t, c.Get(ctx, key, job))
 	require.True(t, baseline.Equal(job.Status.SuspendedAt))
-	job.Spec.TTLSecondsAfterSuspended = ptr.To(int32(0))
+	job.Spec.TTLSecondsAfterSuspended = new(int32(0))
 	require.NoError(t, c.Update(ctx, job))
 	reconcile()
 	require.NoError(t, c.Get(ctx, key, job))
@@ -190,9 +189,9 @@ func TestSuspendedTTLLifecycle(t *testing.T) {
 func TestSuspendedTTLValidation(t *testing.T) {
 	job := rayJobTemplate("validation", "default")
 	job.Spec.Suspend = true
-	job.Spec.TTLSecondsAfterSuspended = ptr.To(int32(-1))
+	job.Spec.TTLSecondsAfterSuspended = new(int32(-1))
 	require.ErrorContains(t, utils.ValidateRayJobSpec(job), "TTLSecondsAfterSuspended")
-	for _, ttl := range []*int32{nil, ptr.To(int32(0)), ptr.To(int32(60))} {
+	for _, ttl := range []*int32{nil, new(int32(0)), new(int32(60))} {
 		job.Spec.TTLSecondsAfterSuspended = ttl
 		require.NoError(t, utils.ValidateRayJobSpec(job))
 	}
