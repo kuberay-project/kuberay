@@ -116,21 +116,21 @@ The following steps allow you to validate the integration of the KubeRay APIServ
       extraPortMappings:
       - containerPort: 30265
         hostPort: 8265
-        listenAddress: "0.0.0.0"
+        listenAddress: "127.0.0.1"
         protocol: tcp
       - containerPort: 30001
         hostPort: 10001
-        listenAddress: "0.0.0.0"
+        listenAddress: "127.0.0.1"
         protocol: tcp
       - containerPort: 8000
         hostPort: 8000
-        listenAddress: "0.0.0.0"
+        listenAddress: "127.0.0.1"
       - containerPort: 31888
         hostPort: 31888
-        listenAddress: "0.0.0.0"
+        listenAddress: "127.0.0.1"
       - containerPort: 31887
         hostPort: 31887
-        listenAddress: "0.0.0.0"
+        listenAddress: "127.0.0.1"
     - role: worker
       image: kindest/node:v1.29.0
     - role: worker

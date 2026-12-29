@@ -93,11 +93,14 @@ imports: goimports ## Run goimports against code.
 lint: golangci-lint fmt vet fumpt imports ## Run the linter.
 	test -s $(GOLANGCI_LINT) || ($(GOLANGCI_LINT) run --timeout=3m --allow-parallel-runners)
 
+HTTP_BIND_ADDR ?= 127.0.0.1:8888
+RPC_BIND_ADDR ?= 127.0.0.1:8887
+
 build: fmt vet fumpt imports ## Build api server binary.
 	go build -o ${REPO_ROOT_BIN}/kuberay-apiserver cmd/main.go
 
 run: fmt vet fumpt imports lint ## Run the api server from your host.
-	go run -race cmd/main.go -localSwaggerPath ${REPO_ROOT}/proto/swagger
+	go run -race cmd/main.go -localSwaggerPath ${REPO_ROOT}/proto/swagger -rpcPortFlag $(RPC_BIND_ADDR) -httpPortFlag $(HTTP_BIND_ADDR)
 
 .PHONY: build-swagger
 build-swagger: go-bindata
@@ -203,6 +206,7 @@ docker-multi-arch-push: test ## Build and Push multi arch image, amd64 and arm64
 ##@ Deployment
 .PHONY: install
 install: kustomize docker-image load-image  ## Install the kuberay api server without security to the K8s cluster specified in ~/.kube/config.
+	@echo "Note: installing local development overlay (deploy/local/insecure) without authentication."
 	cd deploy/local/insecure && $(KUSTOMIZE) edit set image kuberay/apiserver=$(IMG)
 	$(KUSTOMIZE) build deploy/local/insecure | kubectl create -f -
 

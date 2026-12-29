@@ -137,7 +137,7 @@ Please note that for the local service the directory containing the `*.swagger.f
 
 #### Start Local Service
 
-This will start the api server on your development machine. The golang race detector is turned on when starting the api server this way. It will use Kubernetes configuration file located at `~/.kube/config`. The service will not start if you do not have a connection to a Kubernetes cluster.
+This will start the api server on your development machine. The golang race detector is turned on when starting the api server this way. It will use Kubernetes configuration file located at `~/.kube/config`. The service will not start if you do not have a connection to a Kubernetes cluster. By default, `make run` (and running `kuberay-apiserver` directly outside a cluster) binds to `127.0.0.1:8888` for HTTP and `127.0.0.1:8887` for RPC; override them with `HTTP_BIND_ADDR`/`RPC_BIND_ADDR` or `-httpPortFlag`/`-rpcPortFlag`.
 
 ```bash
 make run
@@ -233,7 +233,7 @@ make uninstall-secure
 
 As a convenience for local development the following `make` targets are provided:
 
-* `make cluster` -- creates a local kind cluster, using the configuration from `hack/kind-cluster-config.yaml`. It creates a port mapping allowing for the service running in the kind cluster to be accessed on  `localhost:31888` for HTTP and `localhost:31887` for RPC.
+* `make cluster` -- creates a local kind cluster, using the configuration from `hack/kind-cluster-config.yaml`. It creates a loopback port mapping (`127.0.0.1`) allowing for the service running in the kind cluster to be accessed on `127.0.0.1:31888` for HTTP and `127.0.0.1:31887` for RPC.
 * `make clean-cluster` -- deletes the local kind cluster created with `make cluster`
 * `load-image` -- loads the docker image defined by the `IMG` make variable into the kind cluster. The default value for variable is: `kuberay/apiserver:latest`. The name of the image can be changed by using `make load-image -e IMG=<your image name and tag>`
 * `operator-image` -- Build the operator image to be loaded in your kind cluster. The operator image build is `kuberay/operator:latest`. The image tag can be overridden from the command line: ( example: `make operator-image -e OPERATOR_IMAGE_TAG=foo`)
