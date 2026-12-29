@@ -658,10 +658,10 @@ func (r *RayServiceReconciler) calculateStatus(
 	// Update RayClusterStatus in RayService status.
 	var activeClusterStatus, pendingClusterStatus rayv1.RayClusterStatus
 	if activeCluster != nil {
-		activeClusterStatus = activeCluster.Status
+		activeClusterStatus = utils.SanitizeRayClusterStatusForEmbedding(activeCluster.Status)
 	}
 	if pendingCluster != nil {
-		pendingClusterStatus = pendingCluster.Status
+		pendingClusterStatus = utils.SanitizeRayClusterStatusForEmbedding(pendingCluster.Status)
 	}
 	rayServiceInstance.Status.ActiveServiceStatus.RayClusterStatus = activeClusterStatus
 	rayServiceInstance.Status.PendingServiceStatus.RayClusterStatus = pendingClusterStatus

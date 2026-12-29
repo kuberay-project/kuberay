@@ -48,6 +48,11 @@ const (
 	// RayHostIndexKey label represents the index of the host within the replica group.
 	RayHostIndexKey = "ray.io/replica-host-index"
 
+	// LegacyTPUWebhookReplicaIndexKey is the legacy replica index label ("<groupName>-<index>")
+	// injected by kuberay-tpu-webhook prior to native RayMultiHostIndexing support. It is inspected
+	// during live upgrades so newly created single-host Pods do not collide with legacy indices.
+	LegacyTPUWebhookReplicaIndexKey = "replicaIndex"
+
 	// In KubeRay, the Ray container must be the first application container in a head or worker Pod.
 	RayContainerIndex = 0
 
@@ -471,10 +476,19 @@ const (
 
 	// Worker Pod event list
 	CreatedWorkerPod                  K8sEventType = "CreatedWorkerPod"
+	CreatedWorkerPodChunk             K8sEventType = "CreatedWorkerPodChunk"
 	FailedToCreateWorkerPod           K8sEventType = "FailedToCreateWorkerPod"
 	DeletedWorkerPod                  K8sEventType = "DeletedWorkerPod"
 	FailedToDeleteWorkerPod           K8sEventType = "FailedToDeleteWorkerPod"
 	FailedToDeleteWorkerPodCollection K8sEventType = "FailedToDeleteWorkerPodCollection"
+
+	// Multi-host replica event and condition reason list
+	MultiHostStatusSchemaMissing        K8sEventType = "MultiHostStatusSchemaMissing"
+	MultiHostReplicaProvisioningStalled K8sEventType = "MultiHostReplicaProvisioningStalled"
+	MultiHostReplicaThrashing           K8sEventType = "MultiHostReplicaThrashing"
+	UnlabeledMultiHostPodsDetected      K8sEventType = "UnlabeledMultiHostPodsDetected"
+	QuotaExceeded                       K8sEventType = "QuotaExceeded"
+	InvalidPodSpec                      K8sEventType = "InvalidPodSpec"
 
 	// Redis Cleanup Job event list
 	CreatedRedisCleanupJob        K8sEventType = "CreatedRedisCleanupJob"

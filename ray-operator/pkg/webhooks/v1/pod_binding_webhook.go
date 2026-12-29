@@ -145,16 +145,36 @@ func (w *PodBindingWebhook) Handle(ctx context.Context, req admission.Request) a
 }
 
 // labelRefsCandidate reports whether podName carries the <cluster>-<group>-worker- prefix of any cached group with
-// labelRefs in the namespace. Prefixes can collide, so the pod's labels decide the group
+// labelRefs in the namespace, or the deterministic multi-host worker pod cluster prefix when RayMultiHostIndexing is
+// enabled for a multi-host group. Prefixes can collide, so the pod's labels decide the group.
 func (w *PodBindingWebhook) labelRefsCandidate(ctx context.Context, namespace, podName string) (bool, error) {
 	clusters := &rayv1.RayClusterList{}
 	if err := w.Client.List(ctx, clusters, client.InNamespace(namespace)); err != nil {
 		return false, err
 	}
+	multiHostIndexingEnabled := features.Enabled(features.RayMultiHostIndexing)
 	for i := range clusters.Items {
+		clusterName := clusters.Items[i].Name
+		// Deterministic multi-host Pod names truncate and hash past 63 characters, so the group name
+		// may not appear in the prefix; lazily compute the truncation-safe cluster prefix once per
+		// cluster when any multi-host group uses LabelRefs.
+		clusterPrefixComputed := false
+		var clusterPrefix string
 		for _, group := range clusters.Items[i].Spec.WorkerGroupSpecs {
-			if len(group.LabelRefs) > 0 && strings.HasPrefix(podName, utils.PodName(clusters.Items[i].Name+"-"+group.GroupName, rayv1.WorkerNode, true)) {
+			if len(group.LabelRefs) == 0 {
+				continue
+			}
+			if strings.HasPrefix(podName, utils.PodName(clusterName+"-"+group.GroupName, rayv1.WorkerNode, true)) {
 				return true, nil
+			}
+			if group.NumOfHosts > 1 && multiHostIndexingEnabled {
+				if !clusterPrefixComputed {
+					clusterPrefix = utils.DeterministicWorkerPodClusterPrefix(clusterName)
+					clusterPrefixComputed = true
+				}
+				if clusterPrefix != "" && strings.HasPrefix(podName, clusterPrefix) {
+					return true, nil
+				}
 			}
 		}
 	}

@@ -189,3 +189,208 @@ func TestInconsistentRayServiceStatuses(t *testing.T) {
 	newStatus = oldStatus.DeepCopy()
 	assert.False(t, InconsistentRayServiceStatuses(oldStatus, *newStatus))
 }
+
+func TestSortMultiHostReplicaStatuses(t *testing.T) {
+	t0 := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	statuses := []rayv1.MultiHostReplicaStatus{
+		{GroupName: "group-b", ReplicaIndex: 0, ReplicaName: "group-b-aaaaa", Phase: rayv1.MultiHostReplicaActive, ExpectedHosts: 4, StartTime: &t0},
+		{GroupName: "group-a", ReplicaIndex: 2, ReplicaName: "group-a-ccccc", Phase: rayv1.MultiHostReplicaProvisioning, ExpectedHosts: 4, StartTime: &t0},
+		{GroupName: "group-a", ReplicaIndex: 1, ReplicaName: "group-a-zzzzz", Phase: rayv1.MultiHostReplicaDeleting, ExpectedHosts: 4, StartTime: &t0},
+		{GroupName: "group-a", ReplicaIndex: 1, ReplicaName: "group-a-aaaaa", Phase: rayv1.MultiHostReplicaActive, ExpectedHosts: 4, StartTime: &t0},
+	}
+
+	SortMultiHostReplicaStatuses(statuses)
+
+	assert.Equal(t, []string{
+		"group-a-aaaaa",
+		"group-a-zzzzz",
+		"group-a-ccccc",
+		"group-b-aaaaa",
+	}, []string{
+		statuses[0].ReplicaName,
+		statuses[1].ReplicaName,
+		statuses[2].ReplicaName,
+		statuses[3].ReplicaName,
+	})
+}
+
+func TestInconsistentRayClusterStatus_MultiHostReplicaStatuses(t *testing.T) {
+	utcTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	plusTwoLoc := time.FixedZone("UTC+2", 2*60*60)
+	sameInstantDifferentLoc := utcTime.In(plusTwoLoc)
+
+	tA := metav1.NewTime(utcTime)
+	tB := metav1.NewTime(utcTime.Add(time.Minute))
+	entryA := rayv1.MultiHostReplicaStatus{
+		GroupName:     "group-a",
+		ReplicaName:   "group-a-11111",
+		ReplicaIndex:  0,
+		Phase:         rayv1.MultiHostReplicaActive,
+		ExpectedHosts: 4,
+		StartTime:     &tA,
+	}
+	entryB := rayv1.MultiHostReplicaStatus{
+		GroupName:     "group-b",
+		ReplicaName:   "group-b-22222",
+		ReplicaIndex:  1,
+		Phase:         rayv1.MultiHostReplicaProvisioning,
+		ExpectedHosts: 8,
+		StartTime:     &tB,
+	}
+
+	t.Run("nil and empty slice are treated as equal", func(t *testing.T) {
+		oldStatus := rayv1.RayClusterStatus{MultiHostReplicaStatuses: nil}
+		newStatus := rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{}}
+		assert.False(t, InconsistentRayClusterStatus(oldStatus, newStatus))
+		assert.False(t, InconsistentRayClusterStatus(newStatus, oldStatus))
+		assert.True(t, EqualMultiHostReplicaStatuses(nil, []rayv1.MultiHostReplicaStatus{}))
+	})
+
+	t.Run("same entries in different order are equal without mutating inputs", func(t *testing.T) {
+		oldStatus := rayv1.RayClusterStatus{
+			MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{entryB, entryA},
+		}
+		newStatus := rayv1.RayClusterStatus{
+			MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{entryA, entryB},
+		}
+
+		assert.False(t, InconsistentRayClusterStatus(oldStatus, newStatus))
+		assert.True(t, EqualMultiHostReplicaStatuses(oldStatus.MultiHostReplicaStatuses, newStatus.MultiHostReplicaStatuses))
+		assert.Equal(t, "group-b-22222", oldStatus.MultiHostReplicaStatuses[0].ReplicaName)
+		assert.Equal(t, "group-a-11111", oldStatus.MultiHostReplicaStatuses[1].ReplicaName)
+		assert.Equal(t, "group-a-11111", newStatus.MultiHostReplicaStatuses[0].ReplicaName)
+		assert.Equal(t, "group-b-22222", newStatus.MultiHostReplicaStatuses[1].ReplicaName)
+	})
+
+	t.Run("same StartTime instant with different timezone, monotonic reading, or sub-second precision is equal", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		tDiffLoc := metav1.NewTime(sameInstantDifferentLoc)
+		tUTC := metav1.NewTime(utcTime)
+		oldEntry := entryA
+		oldEntry.StartTime = &tDiffLoc
+		newEntry := entryA
+		newEntry.StartTime = &tUTC
+
+		assert.False(t, InconsistentRayClusterStatus(
+			rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{oldEntry}},
+			rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{newEntry}},
+		))
+
+		tMonoA := metav1.NewTime(now)
+		tMonoB := metav1.NewTime(now.UTC())
+		monoA := entryA
+		monoA.StartTime = &tMonoA
+		monoB := entryA
+		monoB.StartTime = &tMonoB
+		assert.False(t, InconsistentRayClusterStatus(
+			rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{monoA}},
+			rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{monoB}},
+		))
+
+		// Sub-second differences must be ignored because metav1.Time JSON marshaling
+		// truncates to RFC3339 1-second precision.
+		tSubSec := metav1.NewTime(utcTime.Add(500 * time.Millisecond))
+		subSecEntry := entryA
+		subSecEntry.StartTime = &tSubSec
+		assert.True(t, EqualMultiHostReplicaStatuses(
+			[]rayv1.MultiHostReplicaStatus{entryA},
+			[]rayv1.MultiHostReplicaStatus{subSecEntry},
+		))
+		assert.False(t, InconsistentRayClusterStatus(
+			rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{entryA}},
+			rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{subSecEntry}},
+		))
+
+		// Nil StartTime handling: nil == nil, nil != non-nil.
+		nilA := entryA
+		nilA.StartTime = nil
+		nilB := entryA
+		nilB.StartTime = nil
+		assert.True(t, EqualMultiHostReplicaStatuses(
+			[]rayv1.MultiHostReplicaStatus{nilA},
+			[]rayv1.MultiHostReplicaStatus{nilB},
+		))
+		assert.False(t, EqualMultiHostReplicaStatuses(
+			[]rayv1.MultiHostReplicaStatus{nilA},
+			[]rayv1.MultiHostReplicaStatus{entryA},
+		))
+		assert.False(t, EqualMultiHostReplicaStatuses(
+			[]rayv1.MultiHostReplicaStatus{entryA},
+			[]rayv1.MultiHostReplicaStatus{nilA},
+		))
+	})
+
+	t.Run("field and length differences are detected", func(t *testing.T) {
+		base := rayv1.RayClusterStatus{
+			MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{entryA},
+		}
+
+		diffGroup := entryA
+		diffGroup.GroupName = "group-other"
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{diffGroup}}))
+
+		diffName := entryA
+		diffName.ReplicaName = "group-a-99999"
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{diffName}}))
+
+		diffPhase := entryA
+		diffPhase.Phase = rayv1.MultiHostReplicaDeleting
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{diffPhase}}))
+
+		diffHosts := entryA
+		diffHosts.ExpectedHosts = 8
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{diffHosts}}))
+
+		diffIndex := entryA
+		diffIndex.ReplicaIndex = 2
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{diffIndex}}))
+
+		tDiff := metav1.NewTime(utcTime.Add(time.Second))
+		diffTime := entryA
+		diffTime.StartTime = &tDiff
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{diffTime}}))
+
+		assert.True(t, InconsistentRayClusterStatus(base, rayv1.RayClusterStatus{MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{entryA, entryB}}))
+	})
+}
+
+func TestSanitizeRayClusterStatusForEmbedding(t *testing.T) {
+	t0 := metav1.NewTime(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	original := rayv1.RayClusterStatus{
+		State:                   rayv1.Ready,
+		Reason:                  "all pods ready",
+		ReadyWorkerReplicas:     4,
+		AvailableWorkerReplicas: 4,
+		DesiredWorkerReplicas:   4,
+		Endpoints:               map[string]string{"client": "10001"},
+		Head: rayv1.HeadInfo{
+			PodIP:     "10.0.0.1",
+			ServiceIP: "10.0.0.2",
+		},
+		MultiHostReplicaStatuses: []rayv1.MultiHostReplicaStatus{
+			{
+				GroupName:     "tpu-group",
+				ReplicaName:   "tpu-group-abcde",
+				ReplicaIndex:  0,
+				Phase:         rayv1.MultiHostReplicaActive,
+				ExpectedHosts: 4,
+				StartTime:     &t0,
+			},
+		},
+	}
+
+	sanitized := SanitizeRayClusterStatusForEmbedding(original)
+
+	assert.Nil(t, sanitized.MultiHostReplicaStatuses)
+	assert.Equal(t, original.State, sanitized.State)
+	assert.Equal(t, original.Reason, sanitized.Reason)
+	assert.Equal(t, original.ReadyWorkerReplicas, sanitized.ReadyWorkerReplicas)
+	assert.Equal(t, original.AvailableWorkerReplicas, sanitized.AvailableWorkerReplicas)
+	assert.Equal(t, original.DesiredWorkerReplicas, sanitized.DesiredWorkerReplicas)
+	assert.Equal(t, original.Head, sanitized.Head)
+	assert.Len(t, original.MultiHostReplicaStatuses, 1)
+
+	// Verify deep copy isolation for reference fields.
+	sanitized.Endpoints["client"] = "99999"
+	assert.Equal(t, "10001", original.Endpoints["client"])
+}
