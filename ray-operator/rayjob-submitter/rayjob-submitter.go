@@ -51,8 +51,12 @@ func TailJobLogs(address, submissionId string, authToken string, out io.Writer) 
 		return err
 	}
 	defer func() { _ = c.CloseNow() }()
+	// Ray does not split a log line, so a message can be as long as the longest line. With the
+	// default limit of 32768 bytes the tailing would fail, and so would every retry, because it
+	// starts from the first line again. Messages are streamed to out, not held in memory.
+	c.SetReadLimit(-1)
 	for {
-		_, msg, err := c.Read(context.Background())
+		_, msg, err := c.Reader(context.Background())
 		if err != nil {
 			if websocket.CloseStatus(err) == websocket.StatusNormalClosure {
 				fmt.Fprintf(out, "SUCC -- Job '%s' succeeded\n", submissionId)
@@ -60,8 +64,7 @@ func TailJobLogs(address, submissionId string, authToken string, out io.Writer) 
 			}
 			return err
 		}
-		_, err = out.Write(msg)
-		if err != nil {
+		if _, err = io.Copy(out, msg); err != nil {
 			return err
 		}
 	}
