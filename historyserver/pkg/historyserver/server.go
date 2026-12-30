@@ -68,19 +68,27 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
-				Transport: rt,
+				Timeout:       30 * time.Second,
+				Transport:     rt,
+				CheckRedirect: doNotFollowRedirects,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:       30 * time.Second,
+				CheckRedirect: doNotFollowRedirects,
 			}
 			handler.useKubernetesProxy = false
 		}
 	}
 	return handler, nil
+}
+
+// doNotFollowRedirects prevents user-controlled Ray heads from redirecting
+// operator requests and potentially leaking operator credentials in proxy mode.
+func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {
