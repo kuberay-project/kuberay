@@ -28,7 +28,7 @@ export const Pagination = (props: PaginationProps) => {
     totalCount,
     siblingCount,
     pageSize,
-  }) as string[];
+  });
 
   const onNext = () => {
     onPageChange(currentPage + 1);
@@ -42,10 +42,7 @@ export const Pagination = (props: PaginationProps) => {
     return null;
   }
 
-  // force TS to recognize that last item must be number
-  const lastPage = paginationRange[
-    paginationRange.length - 1
-  ] as unknown as number;
+  const lastPage = paginationRange[paginationRange.length - 1];
   return (
     <Box
       sx={{
@@ -67,20 +64,17 @@ export const Pagination = (props: PaginationProps) => {
       </Button>
       <Box sx={{ flex: 1 }} />
       {paginationRange.map((pageNum, i) => {
-        // currentPage is a number and pageNum is a number or string (...)
-        // using loose equality to make typescript happy
-        const isSelected = currentPage.toString() == pageNum;
+        const isPage = pageNum !== DOTS;
+        const isSelected = currentPage === pageNum;
         return (
           <IconButton
             key={i} // we don't have a better key since the "..." are duplicated
             size="sm"
-            variant={
-              Number(pageNum) ? (isSelected ? "soft" : "outlined") : "plain"
-            }
+            variant={isPage ? (isSelected ? "soft" : "outlined") : "plain"}
             className={isSelected ? "bg-slate-200" : "bg-transparent"}
-            disabled={!Number(pageNum)}
+            disabled={!isPage}
             color="neutral"
-            onClick={() => onPageChange(Number(pageNum))}
+            onClick={isPage ? () => onPageChange(pageNum) : undefined}
           >
             {pageNum}
           </IconButton>
