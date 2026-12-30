@@ -15,9 +15,10 @@ import (
 )
 
 type ServerHandler struct {
-	maxClusters  int
-	rootDir      string
-	dashboardDir string
+	sessionLocation *time.Location
+	maxClusters     int
+	rootDir         string
+	dashboardDir    string
 
 	reader        storage.StorageReader
 	clientManager *ClientManager
@@ -40,9 +41,10 @@ func NewServerHandler(
 	enableLiveClusters bool,
 ) (*ServerHandler, error) {
 	handler := &ServerHandler{
-		reader:        reader,
-		clientManager: clientManager,
-		sessionLoader: sessionLoader,
+		sessionLocation: c.SessionLocation,
+		reader:          reader,
+		clientManager:   clientManager,
+		sessionLoader:   sessionLoader,
 
 		rootDir:      c.RootDir,
 		dashboardDir: dashboardDir,

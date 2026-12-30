@@ -247,6 +247,10 @@
             padding-right: 1.5rem;
         }
 
+        #session-timezone {
+            text-transform: none;
+        }
+
         .w-23 { width: 23%; }
         .w-14 { width: 14%; }
         .w-15 { width: 15%; }
@@ -617,7 +621,9 @@
                                 <th class="w-14">Namespace</th>
                                 <th class="w-15">Session Status</th>
                                 <th class="w-15">Owner</th>
-                                <th class="w-16">Created At</th>
+                                <th class="w-16">
+                                    Created At <span id="session-timezone" class="break-words"></span>
+                                </th>
                                 <th class="w-17 text-right">Action</th>
                             </tr>
                         </thead>
@@ -666,6 +672,8 @@
                         if (!res.ok) {
                             throw new Error(`${res.status}: ${res.statusText || 'Error'}`);
                         }
+                        const timeZone = res.headers.get('X-Ray-Session-Timezone');
+                        document.getElementById('session-timezone').textContent = timeZone ? `(${timeZone})` : '';
                         return res.json();
                     })
                     .then(data => {
@@ -827,7 +835,7 @@
                         // Created At
                         const tdCreated = document.createElement('td');
                         tdCreated.className = 'px-6 text-xs text-slate-400 font-mono break-words';
-                        tdCreated.textContent = c.createTime || '—';
+                        tdCreated.textContent = c.displayCreateTime || c.createTime || '—';
                         tr.appendChild(tdCreated);
 
                         // Action

@@ -57,6 +57,7 @@ var (
 )
 
 type RayLogsHandler struct {
+	sessionLocation     *time.Location
 	Client              objectStorageClient
 	LogFiles            chan string
 	Namespace           string
@@ -237,7 +238,7 @@ func (r *RayLogsHandler) List() []utils.ClusterInfo {
 		if strings.HasSuffix(name, "/") {
 			continue
 		}
-		c, err := clustermetadata.DecodePath(name, r.RootDir)
+		c, err := clustermetadata.DecodePath(name, r.RootDir, r.sessionLocation)
 		if err != nil {
 			logrus.Errorf("Failed to parse meta file path: %s, error: %v", name, err)
 			continue
@@ -293,7 +294,12 @@ func (r *RayLogsHandler) GetContent(prefix string, fileName string) io.Reader {
 func NewReader(c *types.RayHistoryServerConfig, jd map[string]any) (storage.StorageReader, error) {
 	cfg := &config{}
 	cfg.completeHSConfig(c, jd)
-	return New(cfg)
+	reader, err := New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	reader.sessionLocation = c.SessionLocation
+	return reader, nil
 }
 
 func NewWriter(c *types.RayCollectorConfig, jd map[string]any) (storage.StorageWriter, error) {

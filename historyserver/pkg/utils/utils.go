@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -343,7 +344,7 @@ func BuildClusterSessionKey(clusterName, namespace, sessionName string) string {
 }
 
 // GetDateTimeFromSessionID will convert sessionID string i.e. `session_2026-01-27_10-52-59_373533_1` to time.Time
-func GetDateTimeFromSessionID(sessionID string) (time.Time, error) {
+func GetDateTimeFromSessionID(sessionID string, location *time.Location) (time.Time, error) {
 	matches := sessionIDRegex.FindStringSubmatch(sessionID)
 
 	if len(matches) < 4 {
@@ -352,12 +353,7 @@ func GetDateTimeFromSessionID(sessionID string) (time.Time, error) {
 
 	timeStr := fmt.Sprintf("%s_%s.%s", matches[1], matches[2], matches[3])
 
-	t, err := time.Parse(DATETIME_LAYOUT, timeStr)
-	if err != nil {
-		return time.Time{}, err
-	}
-
-	return t, nil
+	return time.ParseInLocation(DATETIME_LAYOUT, timeStr, cmp.Or(location, time.UTC))
 }
 
 // IsAuthEnabled returns whether Ray auth is enabled.

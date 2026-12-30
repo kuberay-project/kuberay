@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
+	_ "time/tzdata" // Include IANA time zones in minimal container images.
 
 	"github.com/sirupsen/logrus"
 
@@ -28,6 +30,7 @@ func main() {
 	enableLiveClusters := false
 	qps := historyserver.DefaultKubeAPIQPS
 	burst := historyserver.DefaultKubeAPIBurst
+	sessionTimezone := "UTC"
 	sessionProcessTimeout := historyserver.DefaultSessionProcessTimeout
 	sessionCacheSize := historyserver.DefaultSessionCacheSize
 	sessionCacheMaxMemory := historyserver.DefaultSessionCacheMaxMemory
@@ -42,6 +45,7 @@ func main() {
 	flag.BoolVar(&enableLiveClusters, "enable-live-clusters", false, "Proxy requests for running RayClusters to their live dashboard. When disabled, running RayClusters are served from storage like dead ones.")
 	flag.Float64Var(&qps, "kube-api-qps", historyserver.DefaultKubeAPIQPS, "The QPS value for the client communicating with the Kubernetes API server.")
 	flag.IntVar(&burst, "kube-api-burst", historyserver.DefaultKubeAPIBurst, "The maximum burst for throttling requests from this client to the Kubernetes API server.")
+	flag.StringVar(&sessionTimezone, "session-timezone", sessionTimezone, "Time zone for parsing session names and displaying creation times. Use an IANA name or Local for the History Server's system time zone.")
 	flag.DurationVar(&sessionProcessTimeout, "session-process-timeout", historyserver.DefaultSessionProcessTimeout, "Timeout duration for processing and loading a single Ray cluster session.")
 	flag.IntVar(&sessionCacheSize, "session-cache-size", historyserver.DefaultSessionCacheSize, "Max number of dead-session snapshots held in the LRU cache.")
 	flag.StringVar(&sessionCacheMaxMemory, "session-cache-max-memory", historyserver.DefaultSessionCacheMaxMemory, `Soft cap on memory held by cached snapshots, as a Kubernetes quantity (e.g. "1Gi"); tune under pod memory. "0" disables the bound.`)
@@ -58,6 +62,11 @@ func main() {
 
 	if val := os.Getenv("STORAGE_ROOT_DIR"); val != "" {
 		storageRootDir = val
+	}
+
+	sessionLocation, err := time.LoadLocation(sessionTimezone)
+	if err != nil {
+		logrus.Fatalf("--session-timezone %q: %v", sessionTimezone, err)
 	}
 
 	if qps <= 0 {
@@ -110,7 +119,8 @@ func main() {
 	}
 
 	globalConfig := types.RayHistoryServerConfig{
-		RootDir: storageRootDir,
+		RootDir:         storageRootDir,
+		SessionLocation: sessionLocation,
 	}
 
 	reader, err := factory(&globalConfig, jsonData)

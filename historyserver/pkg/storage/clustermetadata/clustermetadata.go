@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
@@ -38,7 +39,7 @@ func EncodePath(info utils.ClusterInfo, rootDir, sessionID string) string {
 }
 
 // DecodePath parses the hierarchical path and returns the cluster info.
-func DecodePath(filePath string, rootDir string) (utils.ClusterInfo, error) {
+func DecodePath(filePath, rootDir string, location *time.Location) (utils.ClusterInfo, error) {
 	prefix := Prefix(rootDir)
 	cleanFilePath := strings.Trim(filePath, "/")
 	cleanPrefix := strings.Trim(prefix, "/") + "/"
@@ -81,7 +82,7 @@ func DecodePath(filePath string, rootDir string) (utils.ClusterInfo, error) {
 		return utils.ClusterInfo{}, fmt.Errorf("invalid cluster-metadata segment count %d in path %q", len(metaParts), filePath)
 	}
 
-	createTime, err := utils.GetDateTimeFromSessionID(c.SessionName)
+	createTime, err := utils.GetDateTimeFromSessionID(c.SessionName, location)
 	if err != nil {
 		return utils.ClusterInfo{}, fmt.Errorf("parse session time from %s: %w", c.SessionName, err)
 	}

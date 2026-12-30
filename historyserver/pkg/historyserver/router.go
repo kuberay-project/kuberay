@@ -1,6 +1,7 @@
 package historyserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,11 @@ func RequestLogFilter(req *restful.Request, resp *restful.Response, chain *restf
 	chain.ProcessFilter(req, resp)
 }
 
+type clusterListEntry struct {
+	utils.ClusterInfo
+	DisplayCreateTime string `json:"displayCreateTime"`
+}
+
 func routerClusters(s *ServerHandler) {
 	ws := new(restful.WebService)
 	defer restful.Add(ws)
@@ -76,7 +82,7 @@ func routerClusters(s *ServerHandler) {
 	ws.Path("/clusters").Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON) //.Filter(s.loginWrapper)
 	ws.Route(ws.GET("/").To(s.getClusters).
 		Doc("get all clusters").
-		Writes([]string{}))
+		Writes([]clusterListEntry{}))
 }
 
 func routerTimezone(s *ServerHandler) {
@@ -361,7 +367,7 @@ func routerRayClusterSet(s *ServerHandler) {
 		resolvedSession := resolvedClusterInfo.SessionName
 
 		if resolvedSession != "live" {
-			if ParseSessionTimestamp(resolvedSession).IsZero() {
+			if ParseSessionTimestamp(resolvedSession, s.sessionLocation).IsZero() {
 				logrus.Warnf("Rejecting invalid session name: %s/%s/%s", namespace, resolvedName, resolvedSession)
 				r2.WriteErrorString(http.StatusBadRequest, fmt.Sprintf("invalid session name: %q", resolvedSession))
 				return
@@ -562,8 +568,19 @@ func (s *ServerHandler) redirectRequest(req *restful.Request, resp *restful.Resp
 }
 
 func (s *ServerHandler) getClusters(_ *restful.Request, resp *restful.Response) {
+	// Keep the API timestamps intact and format the selector column with the same
+	// time zone rules used to parse the session name.
+	location := cmp.Or(s.sessionLocation, time.UTC)
 	clusters := s.listClusters(s.maxClusters)
-	resp.WriteAsJson(clusters)
+	entries := make([]clusterListEntry, len(clusters))
+	for i, cluster := range clusters {
+		entries[i].ClusterInfo = cluster
+		if cluster.CreateTime != "" {
+			entries[i].DisplayCreateTime = time.Unix(cluster.CreateTimeStamp, 0).In(location).Format(time.DateTime)
+		}
+	}
+	resp.Header().Set("X-Ray-Session-Timezone", location.String())
+	resp.WriteAsJson(entries)
 }
 
 // getNodes retrieves all node summaries and resource usage information for a specific cluster session.
@@ -1144,7 +1161,7 @@ func (s *ServerHandler) buildFormattedClusterStatus(snap *eventserver.SessionSna
 	// Other options are reading raylet.out or gcs_server.out but the files have 100k+ lines, which is inefficient.
 	if ts := GetLastTimestamp(tasks, actors); !ts.IsZero() {
 		builder.Timestamp = ts
-	} else if ts := ParseSessionTimestamp(sessionName); !ts.IsZero() {
+	} else if ts := ParseSessionTimestamp(sessionName, s.sessionLocation); !ts.IsZero() {
 		builder.Timestamp = ts
 	}
 

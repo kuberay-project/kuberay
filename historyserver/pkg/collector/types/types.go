@@ -7,7 +7,8 @@ import (
 )
 
 type RayHistoryServerConfig struct {
-	RootDir string
+	SessionLocation *time.Location
+	RootDir         string
 }
 
 type RayCollectorConfig struct {
