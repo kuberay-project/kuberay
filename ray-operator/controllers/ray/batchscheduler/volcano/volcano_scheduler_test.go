@@ -2,6 +2,7 @@ package volcano
 
 import (
 	"context"
+	stderrors "errors"
 	"maps"
 	"testing"
 
@@ -46,6 +47,18 @@ func (c *legacyVolcanoClient) Update(ctx context.Context, obj client.Object, opt
 		return c.Client.Update(ctx, legacyPodGroup, opts...)
 	}
 	return c.Client.Update(ctx, obj, opts...)
+}
+
+type listErrorClient struct {
+	client.Client
+	listErr error
+}
+
+func (c *listErrorClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if c.listErr != nil {
+		return c.listErr
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 func createTestRayCluster(numOfHosts int32) rayv1.RayCluster {
@@ -320,6 +333,7 @@ func TestCreatePodGroupForRayJob(t *testing.T) {
 	ctx := context.Background()
 
 	scheme := runtime.NewScheme()
+	a.NoError(corev1.AddToScheme(scheme))
 	a.NoError(rayv1.AddToScheme(scheme))
 	a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 	fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -403,6 +417,7 @@ func TestCreatePodGroupForRayJob_NumOfHosts2(t *testing.T) {
 	ctx := context.Background()
 
 	scheme := runtime.NewScheme()
+	a.NoError(corev1.AddToScheme(scheme))
 	a.NoError(rayv1.AddToScheme(scheme))
 	a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 	fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -664,6 +679,7 @@ func TestSyncPodGroup_SubGroupPolicy(t *testing.T) {
 	cluster.Spec.WorkerGroupSpecs[0].GroupName = "gpu-group"
 
 	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, rayv1.AddToScheme(scheme))
 	require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
 	fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -696,6 +712,7 @@ func TestSyncPodGroup_OlderVolcanoCRDPrunesSubGroupPolicy(t *testing.T) {
 	cluster.Spec.WorkerGroupSpecs[0].GroupName = "gpu-group"
 
 	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, rayv1.AddToScheme(scheme))
 	require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
 	fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -804,6 +821,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 
 		rayCluster := createTestRayCluster(1)
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -828,6 +846,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 
 		rayCluster := createTestRayCluster(1)
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -873,6 +892,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		})
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -904,6 +924,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		rayJob := createTestRayJob(1)
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -925,6 +946,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		rayJob.Finalizers = []string{"test-finalizer"}
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayJob).Build()
@@ -959,6 +981,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		}
 		rayJob.Spec.RayClusterSpec = nil
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayJob).Build()
@@ -981,6 +1004,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		rayJob.Status.RayClusterName = ""
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayJob).Build()
@@ -1001,6 +1025,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		rayJob.Status.RayClusterName = "nonexistent-cluster"
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -1057,6 +1082,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		}
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayCluster).Build()
@@ -1128,6 +1154,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		}
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayCluster).Build()
@@ -1189,6 +1216,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		}
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayCluster).Build()
@@ -1251,6 +1279,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		rayCluster.Finalizers = []string{"test-finalizer"}
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&rayCluster).Build()
@@ -1301,6 +1330,7 @@ func TestCleanupOnCompletion(t *testing.T) {
 		rayJob.Status.RayClusterName = "nonexistent-cluster"
 
 		scheme := runtime.NewScheme()
+		a.NoError(corev1.AddToScheme(scheme))
 		a.NoError(rayv1.AddToScheme(scheme))
 		a.NoError(volcanoschedulingv1beta1.AddToScheme(scheme))
 		fakeCli := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -1355,5 +1385,455 @@ func TestCleanupOnCompletion(t *testing.T) {
 		a.Equal(int32(0), retrievedPg.Spec.MinMember)
 		a.True(retrievedPg.Spec.MinResources.Cpu().IsZero())
 		a.True(retrievedPg.Spec.MinResources.Memory().IsZero())
+	})
+}
+
+func TestSubGroupPolicy_LiveUpgradeUnlabeledPodsGuard(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+
+	newTestScheme := func(t *testing.T) *runtime.Scheme {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, rayv1.AddToScheme(scheme))
+		require.NoError(t, volcanoschedulingv1beta1.AddToScheme(scheme))
+		return scheme
+	}
+
+	makeWorkerPod := func(namespace, name, clusterName, groupName string, extraLabels map[string]string) *corev1.Pod {
+		labels := map[string]string{
+			utils.RayClusterLabelKey:   clusterName,
+			utils.RayNodeTypeLabelKey:  string(rayv1.WorkerNode),
+			utils.RayNodeGroupLabelKey: groupName,
+		}
+		maps.Copy(labels, extraLabels)
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      name,
+				Labels:    labels,
+			},
+		}
+	}
+
+	t.Run("handleRayCluster - unlabeled NumOfHosts > 1 worker Pod skips SubGroupPolicy and recovers after drain", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := createTestRayCluster(2)
+		labeledPod := makeWorkerPod(cluster.Namespace, "worker-labeled", cluster.Name, "small-group", map[string]string{
+			utils.RayWorkerReplicaNameKey: "small-group-abcde",
+		})
+		unlabeledPod := makeWorkerPod(cluster.Namespace, "worker-unlabeled", cluster.Name, "small-group", nil)
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(labeledPod, unlabeledPod).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		assert.Equal(t, int32(5), pg.Spec.MinMember)
+		assert.Nil(t, pg.Spec.SubGroupPolicy)
+
+		// Once unlabeled Pods drain, the next reconcile restores SubGroupPolicy.
+		require.NoError(t, fakeCli.Delete(ctx, unlabeledPod))
+		require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		require.Len(t, pg.Spec.SubGroupPolicy, 2)
+		assert.Equal(t, utils.RayNodeHeadGroupLabelValue, pg.Spec.SubGroupPolicy[0].Name)
+		assert.Equal(t, "small-group", pg.Spec.SubGroupPolicy[1].Name)
+		assert.Equal(t, []string{utils.RayWorkerReplicaNameKey}, pg.Spec.SubGroupPolicy[1].MatchLabelKeys)
+	})
+
+	t.Run("handleRayCluster - unlabeled NumOfHosts == 1 worker Pod skips SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := createTestRayCluster(1)
+		unlabeledPod := makeWorkerPod(cluster.Namespace, "worker-unlabeled", cluster.Name, "small-group", nil)
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(unlabeledPod).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		assert.Equal(t, int32(3), pg.Spec.MinMember)
+		assert.Nil(t, pg.Spec.SubGroupPolicy)
+	})
+
+	t.Run("handleRayCluster - terminating unlabeled worker Pod still skips SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := createTestRayCluster(2)
+		terminatingPod := makeWorkerPod(cluster.Namespace, "worker-terminating", cluster.Name, "small-group", nil)
+		terminatingPod.Finalizers = []string{"test-finalizer"}
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(terminatingPod).Build()
+		require.NoError(t, fakeCli.Delete(ctx, terminatingPod))
+
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+		require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		assert.Nil(t, pg.Spec.SubGroupPolicy)
+	})
+
+	t.Run("handleRayCluster - all properly labeled worker Pods generate SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := createTestRayCluster(2)
+		workerSpec := cluster.Spec.WorkerGroupSpecs[0].Template
+		cluster.Spec.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{
+			{
+				GroupName:  "multi-host",
+				Template:   workerSpec,
+				Replicas:   ptr.To[int32](1),
+				NumOfHosts: 2,
+			},
+			{
+				GroupName:  "single-host",
+				Template:   workerSpec,
+				Replicas:   ptr.To[int32](1),
+				NumOfHosts: 1,
+			},
+			{
+				GroupName:  "suspended-group",
+				Template:   workerSpec,
+				Replicas:   ptr.To[int32](1),
+				NumOfHosts: 2,
+				Suspend:    new(true),
+			},
+			{
+				GroupName:  "zero-hosts-group",
+				Template:   workerSpec,
+				Replicas:   ptr.To[int32](1),
+				NumOfHosts: 0,
+			},
+		}
+
+		headPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: cluster.Namespace,
+				Name:      "head-pod",
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:   cluster.Name,
+					utils.RayNodeTypeLabelKey:  string(rayv1.HeadNode),
+					utils.RayNodeGroupLabelKey: utils.RayNodeHeadGroupLabelValue,
+				},
+			},
+		}
+		redisCleanupPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: cluster.Namespace,
+				Name:      "redis-cleanup-pod",
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:   cluster.Name,
+					utils.RayNodeTypeLabelKey:  string(rayv1.RedisCleanupNode),
+					utils.RayNodeGroupLabelKey: "multi-host",
+				},
+			},
+		}
+		multiHostPod := makeWorkerPod(cluster.Namespace, "worker-mh-0", cluster.Name, "multi-host", map[string]string{
+			utils.RayWorkerReplicaNameKey: "multi-host-abcde",
+		})
+		singleHostPod := makeWorkerPod(cluster.Namespace, "worker-sh-0", cluster.Name, "single-host", map[string]string{
+			utils.RayWorkerReplicaIndexKey: "0",
+		})
+		suspendedUnlabeledPod := makeWorkerPod(cluster.Namespace, "worker-suspended", cluster.Name, "suspended-group", nil)
+		zeroHostsUnlabeledPod := makeWorkerPod(cluster.Namespace, "worker-zero-hosts", cluster.Name, "zero-hosts-group", nil)
+		otherClusterUnlabeledPod := makeWorkerPod(cluster.Namespace, "worker-other-cluster", "other-cluster", "multi-host", nil)
+		otherNamespaceSameClusterUnlabeledPod := makeWorkerPod("other-namespace", "worker-other-ns", cluster.Name, "multi-host", nil)
+
+		fakeCli := fake.NewClientBuilder().
+			WithScheme(newTestScheme(t)).
+			WithObjects(
+				headPod,
+				redisCleanupPod,
+				multiHostPod,
+				singleHostPod,
+				suspendedUnlabeledPod,
+				zeroHostsUnlabeledPod,
+				otherClusterUnlabeledPod,
+				otherNamespaceSameClusterUnlabeledPod,
+			).
+			Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		require.Len(t, pg.Spec.SubGroupPolicy, 3)
+		assert.Equal(t, utils.RayNodeHeadGroupLabelValue, pg.Spec.SubGroupPolicy[0].Name)
+		assert.Equal(t, "multi-host", pg.Spec.SubGroupPolicy[1].Name)
+		assert.Equal(t, []string{utils.RayWorkerReplicaNameKey}, pg.Spec.SubGroupPolicy[1].MatchLabelKeys)
+		assert.Equal(t, "single-host", pg.Spec.SubGroupPolicy[2].Name)
+		assert.Equal(t, []string{utils.RayWorkerReplicaIndexKey}, pg.Spec.SubGroupPolicy[2].MatchLabelKeys)
+	})
+
+	t.Run("handleRayJob - non-empty RayClusterName with unlabeled Pods skips SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		rayJob := createTestRayJob(2)
+		rayJob.Status.RayClusterName = "raycluster-sample"
+		unlabeledPod := makeWorkerPod(rayJob.Namespace, "worker-unlabeled", rayJob.Status.RayClusterName, "small-group", nil)
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(unlabeledPod).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		require.NoError(t, scheduler.handleRayJob(ctx, &rayJob))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		assert.Equal(t, int32(5), pg.Spec.MinMember)
+		assert.Nil(t, pg.Spec.SubGroupPolicy)
+
+		// Labeling the worker Pod allows SubGroupPolicy to be emitted on the next reconcile.
+		unlabeledPod.Labels[utils.RayWorkerReplicaNameKey] = "small-group-abcde"
+		require.NoError(t, fakeCli.Update(ctx, unlabeledPod))
+		require.NoError(t, scheduler.handleRayJob(ctx, &rayJob))
+
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		require.Len(t, pg.Spec.SubGroupPolicy, 2)
+		assert.Equal(t, "small-group", pg.Spec.SubGroupPolicy[1].Name)
+	})
+
+	t.Run("handleRayJob - empty RayClusterName generates normal SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		rayJob := createTestRayJob(2)
+		rayJob.Status.RayClusterName = ""
+		otherClusterUnlabeledPod := makeWorkerPod(rayJob.Namespace, "worker-other", "other-cluster", "small-group", nil)
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(otherClusterUnlabeledPod).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		require.NoError(t, scheduler.handleRayJob(ctx, &rayJob))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		require.Len(t, pg.Spec.SubGroupPolicy, 2)
+		assert.Equal(t, utils.RayNodeHeadGroupLabelValue, pg.Spec.SubGroupPolicy[0].Name)
+		assert.Equal(t, "small-group", pg.Spec.SubGroupPolicy[1].Name)
+	})
+
+	t.Run("cleanupRayJobPodGroup - unlabeled Pods skip SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		rayJob := createTestRayJob(2)
+		rayJob.Status.RayClusterName = "raycluster-sample"
+
+		rayCluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: rayJob.Namespace,
+				Name:      rayJob.Status.RayClusterName,
+			},
+			Spec: *rayJob.Spec.RayClusterSpec,
+		}
+		unlabeledPod := makeWorkerPod(rayJob.Namespace, "worker-unlabeled", rayJob.Status.RayClusterName, "small-group", nil)
+		existingPG := &volcanoschedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: rayJob.Namespace,
+				Name:      getAppPodGroupName(&rayJob),
+			},
+			Spec: volcanoschedulingv1beta1.PodGroupSpec{
+				MinMember: 5,
+				SubGroupPolicy: []volcanoschedulingv1beta1.SubGroupPolicySpec{
+					{Name: utils.RayNodeHeadGroupLabelValue},
+				},
+			},
+		}
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(rayCluster, unlabeledPod, existingPG).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		didUpdate, err := scheduler.cleanupRayJobPodGroup(ctx, &rayJob)
+		require.NoError(t, err)
+		assert.True(t, didUpdate)
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		assert.Equal(t, int32(5), pg.Spec.MinMember)
+		assert.Nil(t, pg.Spec.SubGroupPolicy)
+	})
+
+	t.Run("cleanupRayJobPodGroup - labeled Pods keep SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		rayJob := createTestRayJob(2)
+		rayJob.Status.RayClusterName = "raycluster-sample"
+
+		rayCluster := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: rayJob.Namespace,
+				Name:      rayJob.Status.RayClusterName,
+			},
+			Spec: *rayJob.Spec.RayClusterSpec,
+		}
+		labeledPod := makeWorkerPod(rayJob.Namespace, "worker-labeled", rayJob.Status.RayClusterName, "small-group", map[string]string{
+			utils.RayWorkerReplicaNameKey: "small-group-abcde",
+		})
+		existingPG := &volcanoschedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: rayJob.Namespace,
+				Name:      getAppPodGroupName(&rayJob),
+			},
+			Spec: volcanoschedulingv1beta1.PodGroupSpec{
+				MinMember: 10,
+			},
+		}
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(rayCluster, labeledPod, existingPG).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		didUpdate, err := scheduler.cleanupRayJobPodGroup(ctx, &rayJob)
+		require.NoError(t, err)
+		assert.True(t, didUpdate)
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		require.Len(t, pg.Spec.SubGroupPolicy, 2)
+		assert.Equal(t, "small-group", pg.Spec.SubGroupPolicy[1].Name)
+	})
+
+	t.Run("handleRayCluster - terminal unlabeled worker Pods do not suppress SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		cluster := createTestRayCluster(2)
+		succeededPod := makeWorkerPod(cluster.Namespace, "worker-succeeded", cluster.Name, "small-group", nil)
+		succeededPod.Status.Phase = corev1.PodSucceeded
+		failedPod := makeWorkerPod(cluster.Namespace, "worker-failed", cluster.Name, "small-group", nil)
+		failedPod.Status.Phase = corev1.PodFailed
+
+		fakeCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(succeededPod, failedPod).Build()
+		scheduler := &VolcanoBatchScheduler{cli: fakeCli}
+
+		require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+
+		var pg volcanoschedulingv1beta1.PodGroup
+		pgKey := client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}
+		require.NoError(t, fakeCli.Get(ctx, pgKey, &pg))
+		require.Len(t, pg.Spec.SubGroupPolicy, 2)
+		assert.Equal(t, utils.RayNodeHeadGroupLabelValue, pg.Spec.SubGroupPolicy[0].Name)
+		assert.Equal(t, "small-group", pg.Spec.SubGroupPolicy[1].Name)
+	})
+
+	t.Run("short-circuit paths issue zero Pod List calls", func(t *testing.T) {
+		ctx := context.Background()
+		injectedErr := stderrors.New("unexpected pod list call")
+
+		t.Run("RayMultiHostIndexing disabled", func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, false)
+			cluster := createTestRayCluster(2)
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+			var pg volcanoschedulingv1beta1.PodGroup
+			require.NoError(t, baseCli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}, &pg))
+			assert.Nil(t, pg.Spec.SubGroupPolicy)
+		})
+
+		t.Run("NetworkTopologyModeLabelKey configured", func(t *testing.T) {
+			cluster := createTestRayCluster(2)
+			cluster.Labels = map[string]string{NetworkTopologyModeLabelKey: "hard"}
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+			var pg volcanoschedulingv1beta1.PodGroup
+			require.NoError(t, baseCli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}, &pg))
+			assert.Nil(t, pg.Spec.SubGroupPolicy)
+		})
+
+		t.Run("all worker groups suspended", func(t *testing.T) {
+			cluster := createTestRayCluster(2)
+			cluster.Spec.WorkerGroupSpecs[0].Suspend = new(true)
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			require.NoError(t, scheduler.handleRayCluster(ctx, &cluster))
+			var pg volcanoschedulingv1beta1.PodGroup
+			require.NoError(t, baseCli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}, &pg))
+			require.Len(t, pg.Spec.SubGroupPolicy, 1)
+			assert.Equal(t, utils.RayNodeHeadGroupLabelValue, pg.Spec.SubGroupPolicy[0].Name)
+		})
+
+		t.Run("handleRayJob with empty RayClusterName", func(t *testing.T) {
+			rayJob := createTestRayJob(2)
+			rayJob.Status.RayClusterName = ""
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			require.NoError(t, scheduler.handleRayJob(ctx, &rayJob))
+			var pg volcanoschedulingv1beta1.PodGroup
+			require.NoError(t, baseCli.Get(ctx, client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}, &pg))
+			require.Len(t, pg.Spec.SubGroupPolicy, 2)
+		})
+	})
+
+	t.Run("List error propagates and fails closed without emitting SubGroupPolicy", func(t *testing.T) {
+		ctx := context.Background()
+		injectedErr := stderrors.New("pod list failed")
+
+		t.Run("handleRayCluster", func(t *testing.T) {
+			cluster := createTestRayCluster(2)
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			err := scheduler.handleRayCluster(ctx, &cluster)
+			require.ErrorIs(t, err, injectedErr)
+
+			var pg volcanoschedulingv1beta1.PodGroup
+			err = baseCli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: getAppPodGroupName(&cluster)}, &pg)
+			assert.True(t, errors.IsNotFound(err), "PodGroup must not be created when Pod list fails")
+		})
+
+		t.Run("handleRayJob", func(t *testing.T) {
+			rayJob := createTestRayJob(2)
+			rayJob.Status.RayClusterName = "raycluster-sample"
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			err := scheduler.handleRayJob(ctx, &rayJob)
+			require.ErrorIs(t, err, injectedErr)
+
+			var pg volcanoschedulingv1beta1.PodGroup
+			err = baseCli.Get(ctx, client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}, &pg)
+			assert.True(t, errors.IsNotFound(err), "PodGroup must not be created when Pod list fails")
+		})
+
+		t.Run("cleanupRayJobPodGroup", func(t *testing.T) {
+			rayJob := createTestRayJob(2)
+			rayJob.Status.RayClusterName = "raycluster-sample"
+			rayCluster := &rayv1.RayCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: rayJob.Namespace,
+					Name:      rayJob.Status.RayClusterName,
+				},
+				Spec: *rayJob.Spec.RayClusterSpec,
+			}
+			existingPG := &volcanoschedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: rayJob.Namespace,
+					Name:      getAppPodGroupName(&rayJob),
+				},
+				Spec: volcanoschedulingv1beta1.PodGroupSpec{
+					MinMember: 5,
+				},
+			}
+			baseCli := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(rayCluster, existingPG).Build()
+			scheduler := &VolcanoBatchScheduler{cli: &listErrorClient{Client: baseCli, listErr: injectedErr}}
+
+			didUpdate, err := scheduler.cleanupRayJobPodGroup(ctx, &rayJob)
+			require.ErrorIs(t, err, injectedErr)
+			assert.False(t, didUpdate)
+
+			var pg volcanoschedulingv1beta1.PodGroup
+			require.NoError(t, baseCli.Get(ctx, client.ObjectKey{Namespace: rayJob.Namespace, Name: getAppPodGroupName(&rayJob)}, &pg))
+			assert.Nil(t, pg.Spec.SubGroupPolicy)
+		})
 	})
 }
