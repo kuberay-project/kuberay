@@ -92,7 +92,7 @@ env_vars:
 			To(WithTransform(RayJobStatus, Equal(rayv1.JobStatusFailed)))
 	})
 
-	t.Run("Deleting a running RayJob stops the job on the shared cluster", func(t *testing.T) {
+	test.T().Run("Deleting a running RayJob stops the job on the shared cluster", func(t *testing.T) {
 		g := NewWithT(t)
 		head, err := GetHeadPod(test, rayCluster)
 		g.Expect(err).NotTo(HaveOccurred())
