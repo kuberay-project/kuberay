@@ -96,6 +96,7 @@ func RequireJSONContentType(next http.Handler) http.Handler {
 				http.Error(w, "failed to read request body", http.StatusBadRequest)
 				return
 			}
+			_ = r.Body.Close()
 			r.Body = http.NoBody
 		}
 

@@ -89,13 +89,16 @@ func TestNewRuntimeServeMuxMarshalers(t *testing.T) {
 	})
 }
 
-type eofReader struct{}
+type eofReader struct {
+	closed bool
+}
 
-func (eofReader) Read([]byte) (int, error) {
+func (*eofReader) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
-func (eofReader) Close() error {
+func (r *eofReader) Close() error {
+	r.closed = true
 	return nil
 }
 
@@ -173,7 +176,7 @@ func TestRequireJSONContentType(t *testing.T) {
 				return req
 			},
 			func() *http.Request {
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", eofReader{})
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", &eofReader{})
 				req.ContentLength = -1
 				return req
 			},
@@ -182,6 +185,24 @@ func TestRequireJSONContentType(t *testing.T) {
 			handler.ServeHTTP(rec, makeReq())
 			assert.Equal(t, http.StatusOK, rec.Code)
 		}
+	})
+
+	t.Run("closes original empty body when replacing with http.NoBody", func(t *testing.T) {
+		body := &eofReader{}
+		var nextBody io.ReadCloser
+		h := RequireJSONContentType(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextBody = r.Body
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", body)
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, body.closed)
+		assert.Equal(t, http.NoBody, nextBody)
 	})
 
 	t.Run("allows non-mutating methods regardless of Content-Type", func(t *testing.T) {
