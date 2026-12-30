@@ -4,7 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -487,6 +490,7 @@ func TestDownloadRayLogFiles(t *testing.T) {
 type tarEntry struct {
 	name     string
 	body     string
+	linkname string
 	typeflag byte
 	mode     int64
 }
@@ -500,6 +504,7 @@ func createTarBuffer(t *testing.T, entries []tarEntry) *bytes.Buffer {
 	for _, entry := range entries {
 		hdr := &tar.Header{
 			Name:     entry.name,
+			Linkname: entry.linkname,
 			Mode:     entry.mode,
 			ModTime:  time.Now(),
 			Size:     int64(len(entry.body)),
@@ -514,6 +519,18 @@ func createTarBuffer(t *testing.T, entries []tarEntry) *bytes.Buffer {
 
 	require.NoError(t, tw.Close())
 	return tarbuff
+}
+
+type funcExecutor struct {
+	streamWithContext func(ctx context.Context, options remotecommand.StreamOptions) error
+}
+
+func (f *funcExecutor) Stream(_ remotecommand.StreamOptions) error {
+	return nil
+}
+
+func (f *funcExecutor) StreamWithContext(ctx context.Context, options remotecommand.StreamOptions) error {
+	return f.streamWithContext(ctx, options)
 }
 
 func TestDownloadRayLogFilesPathValidation(t *testing.T) {
@@ -545,8 +562,42 @@ func TestDownloadRayLogFilesPathValidation(t *testing.T) {
 			},
 		},
 		{
+			name:    "valid nested file without preceding directory entry",
+			entries: []tarEntry{{name: "subdir/nested.log", body: "nested log\n", typeflag: tar.TypeReg, mode: 0o644}},
+		},
+		{
 			name:    "valid dot-prefixed file",
 			entries: []tarEntry{{name: "..valid.log", body: "dot log\n", typeflag: tar.TypeReg, mode: 0o644}},
+		},
+		{
+			name:    "empty directory path",
+			entries: []tarEntry{{name: "", typeflag: tar.TypeDir, mode: 0o755}},
+			wantErr: true,
+		},
+		{
+			name:    "empty regular file path",
+			entries: []tarEntry{{name: "", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
+		},
+		{
+			name:    "absolute file path",
+			entries: []tarEntry{{name: "/etc/passwd", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
+		},
+		{
+			name:    "absolute directory path",
+			entries: []tarEntry{{name: "/tmp/outside", typeflag: tar.TypeDir, mode: 0o755}},
+			wantErr: true,
+		},
+		{
+			name:    "absolute parent traversal",
+			entries: []tarEntry{{name: "/../outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
+		},
+		{
+			name:    "deep relative traversal",
+			entries: []tarEntry{{name: "../../../../../../tmp/outside.txt", body: "log content\n", typeflag: tar.TypeReg, mode: 0o644}},
+			wantErr: true,
 		},
 		{
 			name:    "parent relative file path",
@@ -597,6 +648,7 @@ func TestDownloadRayLogFilesPathValidation(t *testing.T) {
 				assert.Contains(t, err.Error(), "invalid file path in tar archive")
 				assert.NoFileExists(t, filepath.Join(fakeDir, "outside.txt"))
 				assert.NoFileExists(t, filepath.Join(fakeDir, "test-cluster-kuberay-head-1-other", "outside.txt"))
+				assert.NoFileExists(t, filepath.Join(nodeDir, "etc", "passwd"))
 				return
 			}
 
@@ -610,9 +662,279 @@ func TestDownloadRayLogFilesPathValidation(t *testing.T) {
 				content, err := os.ReadFile(extractedPath)
 				require.NoError(t, err)
 				assert.Equal(t, entry.body, string(content))
+
+				info, err := os.Stat(extractedPath)
+				require.NoError(t, err)
+				assert.Zero(t, info.Mode().Perm()&0o111)
 			}
 		})
 	}
+
+	t.Run("root slash as regular file", func(t *testing.T) {
+		_, err := resolveTarPath(t.TempDir(), &tar.Header{Name: "/", Typeflag: tar.TypeReg})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid file path in tar archive")
+	})
+}
+
+func TestDownloadRayLogFilesPermissionsAndTruncation(t *testing.T) {
+	rayHead := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster-kuberay-head-1",
+			Namespace: "test",
+		},
+	}
+
+	fakeDir := t.TempDir()
+	nodeDir := filepath.Join(fakeDir, rayHead.Name)
+	require.NoError(t, os.MkdirAll(nodeDir, 0o755))
+
+	existingPath := filepath.Join(nodeDir, "existing.log")
+	require.NoError(t, os.WriteFile(existingPath, []byte("much longer previous content\n"), 0o600))
+
+	entries := []tarEntry{
+		{name: "exec.log", body: "exec content\n", typeflag: tar.TypeReg, mode: 0o755},
+		{name: "neg.log", body: "neg content\n", typeflag: tar.TypeReg, mode: -1},
+		{name: "large.log", body: "large content\n", typeflag: tar.TypeReg, mode: math.MaxUint32 + 1},
+		{name: "existing.log", body: "short\n", typeflag: tar.TypeReg, mode: 0o644},
+	}
+
+	testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+	opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+	opts.outputDir = fakeDir
+
+	executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, createTarBuffer(t, entries))
+	require.NoError(t, opts.downloadRayLogFiles(context.Background(), executor, rayHead))
+
+	for _, entry := range entries {
+		extractedPath := filepath.Join(nodeDir, entry.name)
+		content, err := os.ReadFile(extractedPath)
+		require.NoError(t, err)
+		assert.Equal(t, entry.body, string(content))
+
+		info, err := os.Stat(extractedPath)
+		require.NoError(t, err)
+		assert.Zero(t, info.Mode().Perm()&0o111)
+	}
+}
+
+func TestDownloadRayLogFilesSymlinkContainment(t *testing.T) {
+	rayHead := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster-kuberay-head-1",
+			Namespace: "test",
+		},
+	}
+
+	t.Run("rejects pre-existing symlink directory pointing outside node dir", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		externalDir := t.TempDir()
+		nodeDir := filepath.Join(fakeDir, rayHead.Name)
+		require.NoError(t, os.MkdirAll(nodeDir, 0o755))
+		require.NoError(t, os.Symlink(externalDir, filepath.Join(nodeDir, "linked-dir")))
+
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		fakeTar := createTarBuffer(t, []tarEntry{
+			{name: "linked-dir/outside.log", body: "content\n", typeflag: tar.TypeReg, mode: 0o644},
+		})
+		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
+
+		err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
+		require.Error(t, err)
+		assert.NoFileExists(t, filepath.Join(externalDir, "outside.log"))
+	})
+
+	t.Run("rejects pre-existing symlink file pointing outside node dir", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		externalDir := t.TempDir()
+		externalFile := filepath.Join(externalDir, "keep.txt")
+		require.NoError(t, os.WriteFile(externalFile, []byte("original\n"), 0o600))
+
+		nodeDir := filepath.Join(fakeDir, rayHead.Name)
+		require.NoError(t, os.MkdirAll(nodeDir, 0o755))
+		require.NoError(t, os.Symlink(externalFile, filepath.Join(nodeDir, "linked.log")))
+
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		fakeTar := createTarBuffer(t, []tarEntry{
+			{name: "linked.log", body: "updated\n", typeflag: tar.TypeReg, mode: 0o644},
+		})
+		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
+
+		err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
+		require.Error(t, err)
+
+		content, readErr := os.ReadFile(externalFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "original\n", string(content))
+	})
+
+	t.Run("skips symlink entries in archive and continues", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		nodeDir := filepath.Join(fakeDir, rayHead.Name)
+		require.NoError(t, os.MkdirAll(nodeDir, 0o755))
+
+		testStreams, _, _, errOut := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		fakeTar := createTarBuffer(t, []tarEntry{
+			{name: "link.log", linkname: "/etc/passwd", typeflag: tar.TypeSymlink, mode: 0o777},
+			{name: "regular.log", body: "ok\n", typeflag: tar.TypeReg, mode: 0o644},
+		})
+		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
+
+		require.NoError(t, opts.downloadRayLogFiles(context.Background(), executor, rayHead))
+		assert.Contains(t, errOut.String(), "Ignoring unsupported file type")
+		_, lstatErr := os.Lstat(filepath.Join(nodeDir, "link.log"))
+		assert.True(t, os.IsNotExist(lstatErr))
+
+		content, err := os.ReadFile(filepath.Join(nodeDir, "regular.log"))
+		require.NoError(t, err)
+		assert.Equal(t, "ok\n", string(content))
+	})
+}
+
+func TestDownloadRayLogFilesInvalidNodeName(t *testing.T) {
+	for _, nodeName := range []string{"", ".", "..", "../other", "a/b"} {
+		t.Run(fmt.Sprintf("name_%q", nodeName), func(t *testing.T) {
+			testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+			opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+			opts.outputDir = t.TempDir()
+
+			executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, createTarBuffer(t, nil))
+			err := opts.downloadRayLogFiles(context.Background(), executor, v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid Ray node name")
+		})
+	}
+}
+
+func TestDownloadRayLogFilesStreamHandling(t *testing.T) {
+	rayHead := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster-kuberay-head-1",
+			Namespace: "test",
+		},
+	}
+
+	t.Run("extracts many files", func(t *testing.T) {
+		const fileCount = 256
+		entries := make([]tarEntry, 0, fileCount)
+		for i := range fileCount {
+			entries = append(entries, tarEntry{
+				name:     fmt.Sprintf("log-%03d.log", i),
+				body:     fmt.Sprintf("line %d\n", i),
+				typeflag: tar.TypeReg,
+				mode:     0o644,
+			})
+		}
+
+		fakeDir := t.TempDir()
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, createTarBuffer(t, entries))
+		require.NoError(t, opts.downloadRayLogFiles(context.Background(), executor, rayHead))
+
+		files, err := os.ReadDir(filepath.Join(fakeDir, rayHead.Name))
+		require.NoError(t, err)
+		assert.Len(t, files, fileCount)
+	})
+
+	t.Run("drains trailing tar block padding without deadlock", func(t *testing.T) {
+		fakeTar := createTarBuffer(t, []tarEntry{
+			{name: "raylet.out", body: "raylet log\n", typeflag: tar.TypeReg, mode: 0o644},
+		})
+		fakeTar.Write(make([]byte, 8192))
+
+		fakeDir := t.TempDir()
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		executor, _ := fakeNewSPDYExecutor("GET", &url.URL{}, fakeTar)
+		require.NoError(t, opts.downloadRayLogFiles(context.Background(), executor, rayHead))
+
+		content, err := os.ReadFile(filepath.Join(fakeDir, rayHead.Name, "raylet.out"))
+		require.NoError(t, err)
+		assert.Equal(t, "raylet log\n", string(content))
+	})
+
+	t.Run("propagates executor error", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		execErr := errors.New("remote command failed")
+		executor := &funcExecutor{
+			streamWithContext: func(_ context.Context, options remotecommand.StreamOptions) error {
+				fakeTar := createTarBuffer(t, []tarEntry{
+					{name: "raylet.out", body: "raylet log\n", typeflag: tar.TypeReg, mode: 0o644},
+				})
+				if _, err := io.Copy(options.Stdout, fakeTar); err != nil {
+					return err
+				}
+				return execErr
+			},
+		}
+
+		err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, execErr)
+	})
+
+	t.Run("unblocks streaming executor on early path error", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		testStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+		opts := NewClusterLogOptions(cmdutil.NewFactory(genericclioptions.NewConfigFlags(true)), testStreams)
+		opts.outputDir = fakeDir
+
+		largePayload := bytes.Repeat([]byte("x"), 256*1024)
+		done := make(chan struct{})
+		executor := &funcExecutor{
+			streamWithContext: func(ctx context.Context, options remotecommand.StreamOptions) error {
+				defer close(done)
+				tw := tar.NewWriter(options.Stdout)
+				if err := tw.WriteHeader(&tar.Header{
+					Name:     "../outside.txt",
+					Mode:     0o644,
+					Size:     int64(len(largePayload)),
+					Typeflag: tar.TypeReg,
+				}); err != nil {
+					return err
+				}
+				if _, err := tw.Write(largePayload); err != nil {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				default:
+					return tw.Close()
+				}
+			},
+		}
+
+		err := opts.downloadRayLogFiles(context.Background(), executor, rayHead)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid file path in tar archive")
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("streaming executor did not exit after early extraction error")
+		}
+	})
 }
 
 // createTempKubeConfigFile creates a temporary kubeconfig file with the given current context.

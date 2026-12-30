@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"math"
 	"net/url"
 	"os"
 	"path"
@@ -356,7 +354,7 @@ func (options *ClusterLogOptions) Run(ctx context.Context, factory cmdutil.Facto
 			Param("container", containerName).
 			VersionedParams(&corev1.PodExecOptions{
 				Command: []string{"tar", "--warning=no-file-changed", "-cf", "-", "-C", filePathInPod, "."},
-				Stdin:   true,
+				Stdin:   false,
 				Stdout:  true,
 				Stderr:  true,
 				TTY:     false,
@@ -394,23 +392,38 @@ func (dre *DefaultRemoteExecutor) CreateExecutor(restConfig *rest.Config, url *u
 
 // downloadRayLogFiles will use to the executor and retrieve the logs file from the inputted Ray head
 func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec remotecommand.Executor, rayNode corev1.Pod) error {
+	if rayNode.Name == "" || rayNode.Name == "." || rayNode.Name == ".." || strings.ContainsAny(rayNode.Name, `/\`) {
+		return fmt.Errorf("invalid Ray node name: %q", rayNode.Name)
+	}
+
 	basePath, err := filepath.Abs(filepath.Join(options.outputDir, rayNode.Name))
 	if err != nil {
 		return fmt.Errorf("failed to resolve output directory path: %w", err)
 	}
+	if err := os.MkdirAll(basePath, 0o755); err != nil {
+		return fmt.Errorf("failed to create output directory: %w", err)
+	}
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
+		return fmt.Errorf("failed to open output directory: %w", err)
+	}
+	defer root.Close()
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	outreader, outStream := io.Pipe()
+	defer outreader.Close()
+
+	streamErrCh := make(chan error, 1)
 	go func() {
-		defer outStream.Close()
-		err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-			Stdin:  options.ioStreams.In,
+		err := exec.StreamWithContext(streamCtx, remotecommand.StreamOptions{
 			Stdout: outStream,
 			Stderr: options.ioStreams.ErrOut,
 			Tty:    false,
 		})
-		if err != nil {
-			log.Fatalf("Error occurred while calling remote command: %v", err)
-		}
+		_ = outStream.CloseWithError(err)
+		streamErrCh <- err
 	}()
 
 	// Goes through the tar and create/copy them one by one into the destination dir
@@ -426,43 +439,25 @@ func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec 
 			return fmt.Errorf("Error reading tar archive: %w", err)
 		}
 
-		// Construct the full local path and verify it stays within the output directory
-		localFilePath, pathErr := resolveTarPath(basePath, header)
+		// Construct the relative path and verify it stays within the output directory
+		relPath, pathErr := resolveTarPath(basePath, header)
 		if pathErr != nil {
 			return pathErr
 		}
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(localFilePath, 0o755); err != nil {
-				return fmt.Errorf("Error creating directory: %w", err)
+			if relPath != "." {
+				if err := root.MkdirAll(relPath, 0o755); err != nil {
+					return fmt.Errorf("error creating directory: %w", err)
+				}
 			}
 		case tar.TypeReg:
-			// Check for overflow: G115
-			if header.Mode < 0 || header.Mode > math.MaxUint32 {
-				fmt.Fprintf(options.ioStreams.Out, "file mode out side of acceptable value %d skipping file\n", header.Mode)
-			}
-			// Create file and write contents
-			outFile, err := os.OpenFile(localFilePath, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode)) //nolint:gosec // overflow is guarded by bounds check above
-			if err != nil {
-				return fmt.Errorf("Error creating file: %w", err)
-			}
-			defer outFile.Close()
-			// This is to limit the copy size for a decompression bomb, currently set arbitrarily
-			for {
-				n, err := io.CopyN(outFile, tarReader, 1000000)
-				if err != nil {
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					return fmt.Errorf("failed while writing to file: %w", err)
-				}
-				if n == 0 {
-					break
-				}
+			if err := extractTarFile(root, relPath, tarReader); err != nil {
+				return err
 			}
 		default:
-			fmt.Printf("Ignoring unsupported file type: %b", header.Typeflag)
+			fmt.Fprintf(options.ioStreams.ErrOut, "Ignoring unsupported file type: %q\n", header.Typeflag)
 		}
 
 		header, err = tarReader.Next()
@@ -471,16 +466,76 @@ func (options *ClusterLogOptions) downloadRayLogFiles(ctx context.Context, exec 
 		}
 	}
 
+	const maxTrailingBytes = 1 << 20
+	if _, drainErr := io.CopyN(io.Discard, outreader, maxTrailingBytes); drainErr == nil {
+		cancel()
+		_ = outreader.Close()
+		<-streamErrCh
+		return nil
+	}
+	if streamErr := <-streamErrCh; streamErr != nil {
+		return fmt.Errorf("error occurred while calling remote command: %w", streamErr)
+	}
+
+	return nil
+}
+
+func extractTarFile(root *os.Root, relPath string, tarReader io.Reader) (retErr error) {
+	if parentDir := filepath.Dir(relPath); parentDir != "." {
+		if err := root.MkdirAll(parentDir, 0o755); err != nil {
+			return fmt.Errorf("error creating directory: %w", err)
+		}
+	}
+
+	outFile, err := root.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("error creating file: %w", err)
+	}
+	defer func() {
+		if closeErr := outFile.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("failed while closing file: %w", closeErr)
+		}
+	}()
+
+	// This is to limit the copy size for a decompression bomb, currently set arbitrarily
+	for {
+		n, err := io.CopyN(outFile, tarReader, 1000000)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return fmt.Errorf("failed while writing to file: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+
 	return nil
 }
 
 func resolveTarPath(basePath string, header *tar.Header) (string, error) {
-	localFilePath := filepath.Join(basePath, path.Clean(header.Name))
-	relPath, err := filepath.Rel(basePath, localFilePath)
-	if err != nil || !filepath.IsLocal(relPath) || (header.Typeflag == tar.TypeReg && relPath == ".") {
+	if header.Name == "" {
 		return "", fmt.Errorf("invalid file path in tar archive: %s", header.Name)
 	}
-	return localFilePath, nil
+	if strings.HasPrefix(header.Name, "/") {
+		if header.Name == "/" && header.Typeflag == tar.TypeDir {
+			return ".", nil
+		}
+		return "", fmt.Errorf("invalid file path in tar archive: %s", header.Name)
+	}
+
+	cleanRel := filepath.FromSlash(path.Clean(header.Name))
+	if !filepath.IsLocal(cleanRel) {
+		return "", fmt.Errorf("invalid file path in tar archive: %s", header.Name)
+	}
+
+	localFilePath := filepath.Join(basePath, cleanRel)
+	verifiedRel, err := filepath.Rel(basePath, localFilePath)
+	if err != nil || !filepath.IsLocal(verifiedRel) || (header.Typeflag == tar.TypeReg && verifiedRel == ".") {
+		return "", fmt.Errorf("invalid file path in tar archive: %s", header.Name)
+	}
+	return verifiedRel, nil
 }
 
 func (options *ClusterLogOptions) gcpLink(ctx context.Context, clientSet client.Client, clusterName string) error {
