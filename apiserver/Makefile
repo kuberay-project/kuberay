@@ -135,7 +135,6 @@ local-e2e-test: clean-cluster start-local-apiserver-e2e load-ray-test-image e2e-
 KIND_CONFIG ?= hack/kind-cluster-config.yaml
 KIND_CLUSTER_NAME ?= ray-api-server-cluster
 OPERATOR_IMAGE_TAG ?= latest
-SECURITY_IMAGE_TAG ?= latest
 .PHONY: cluster
 cluster: kind ## Start kind development cluster.
 	@if kind get clusters | grep -q "^$(KIND_CLUSTER_NAME)$$"; then \
@@ -175,13 +174,6 @@ ifneq ($(OPERATOR_IMAGE_TAG), latest)
 endif
 	$(KIND) load docker-image quay.io/kuberay/operator:$(OPERATOR_IMAGE_TAG) -n $(KIND_CLUSTER_NAME)
 
-.PHONY: load-security-proxy-image
-load-security-proxy-image: ## Load the security proxy image to the kind cluster created with make cluster.
-ifneq ($(SECURITY_IMAGE_TAG), latest)
-	$(ENGINE) pull quay.io/kuberay/security-proxy:$(SECURITY_IMAGE_TAG)
-endif
-	$(KIND) load docker-image quay.io/kuberay/security-proxy:$(SECURITY_IMAGE_TAG) -n $(KIND_CLUSTER_NAME)
-
 .PHONY: load-ray-test-image
 load-ray-test-image: ## Load the ray test images.
 	$(ENGINE) pull $(E2E_API_SERVER_RAY_IMAGE)
@@ -219,15 +211,6 @@ uninstall: ## Remove the kuberay api server without security server from the K8s
 .PHONY: uninstall-apiserver-e2e
 uninstall-apiserver-e2e: ## Remove the kuberay api server for e2e from the K8s cluster specified in ~/.kube/config.
 	$(KUSTOMIZE) build deploy/local/e2e | kubectl delete -f -
-
-.PHONY: install-secure
-install-secure: kustomize docker-image security-proxy-image load-image load-security-proxy-image  ## Install the kuberay api server with security to the K8s cluster specified in ~/.kube/config.
-	cd deploy/local/secure && $(KUSTOMIZE) edit set image kuberay/apiserver=$(IMG) && $(KUSTOMIZE) edit set image kuberay/security-proxy=kuberay/security-proxy:latest
-	$(KUSTOMIZE) build deploy/local/secure | kubectl create -f -
-
-.PHONY: uninstall-secure
-uninstall-secure: ## Remove the kuberay api server with security server from the K8s cluster specified in ~/.kube/config.
-	$(KUSTOMIZE) build deploy/local/secure | kubectl delete -f -
 
 .PHONY: deploy
 deploy: ## Deploy via helm the kuberay api server to the K8s cluster specified in ~/.kube/config.

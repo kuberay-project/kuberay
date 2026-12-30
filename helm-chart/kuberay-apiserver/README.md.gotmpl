@@ -14,7 +14,6 @@ This document provides instructions to install the KubeRay APIServer with a Helm
 KubeRay APIServer V2 is enabled by default, for more information,
 please refer to the [KubeRay APIServer V2 documentation].
 
-
 ## Helm
 
 Make sure the version of Helm is v3+. Currently, [existing CI tests] are based on Helm v3.4.1 and
@@ -26,37 +25,13 @@ helm version
 
 ## Install KubeRay APIServer
 
-### Without security proxy
+By default, the chart deploys only the `kuberay-apiserver` container with no proxy sidecar.
 
 - Install a stable version via Helm repository
 
 ```sh
 helm repo add kuberay https://ray-project.github.io/kuberay-helm/
 helm repo update
-# Install KubeRay APIServer without security proxy
-helm install kuberay-apiserver kuberay/kuberay-apiserver --version 1.4.2 --set security=null
-```
-
-- Install the nightly version
-
-```sh
-# Step1: Clone KubeRay repository
-
-# Step2: Navigate to `helm-chart/kuberay-apiserver`
-cd helm-chart/kuberay-apiserver
-
-# Step3: Install the KubeRay APIServer
-helm install kuberay-apiserver . --set security=null
-```
-
-### With security proxy
-
-- Install a stable version via Helm repository
-
-```sh
-helm repo add kuberay https://ray-project.github.io/kuberay-helm/
-helm repo update
-# Install KubeRay APIServer
 helm install kuberay-apiserver kuberay/kuberay-apiserver --version 1.4.2
 ```
 
@@ -72,10 +47,21 @@ cd helm-chart/kuberay-apiserver
 helm install kuberay-apiserver .
 ```
 
-> [!IMPORTANT]
-> If you receive an "Unauthorized" error when making a request, please add an
-> authorization header to the request: `-H 'Authorization: 12345'` or install the
-> APIServer without a security proxy.
+### Running behind a sidecar proxy
+
+To place a reverse or auth proxy sidecar (such as [oauth2-proxy]) in front of the APIServer:
+
+- Set `bindAddress: "127.0.0.1"` so the APIServer HTTP and gRPC listeners only bind to loopback
+  (this happens automatically when `security` is configured). When binding to a loopback address,
+  liveness and readiness probes switch to the dedicated `/healthz` port configured via
+  `healthProbe.port` (default `8889`).
+- Configure your sidecar via `sidecarContainers` (and point `service.ports[*].targetPort` to the
+  sidecar ports), or configure a custom proxy image via `security.proxy.repository` and
+  `security.proxy.tag`.
+- Optionally set `networkPolicy.enabled: true` (and `networkPolicy.from` if needed) to create a
+  `NetworkPolicy` admitting ingress only to the exposed Service target ports.
+
+See [Setup APIServer with Security] for an example configuration.
 
 ## List the chart
 
@@ -100,5 +86,7 @@ kubectl get pods
 
 [existing CI tests]: https://github.com/ray-project/kuberay/blob/master/.github/workflows/helm.yaml
 [KubeRay APIServer V2 documentation]: https://github.com/ray-project/kuberay/blob/master/apiserversdk/README.md
+[oauth2-proxy]: https://github.com/oauth2-proxy/oauth2-proxy
+[Setup APIServer with Security]: https://github.com/ray-project/kuberay/blob/master/apiserver/SecuringImplementation.md
 
 {{ template "chart.valuesSection" . }}

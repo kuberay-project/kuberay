@@ -36,14 +36,13 @@ Refer to [this document](https://docs.ray.io/en/master/cluster/kubernetes/gettin
 
 #### Install KubeRay APIServer
 
-Refer to [this document](../helm-chart/kuberay-apiserver/README.md#without-security-proxy) to install the latest
-stable KubeRay operator and APIServer (without the security proxy) from the Helm
-repository.
+Refer to [this document](../helm-chart/kuberay-apiserver/README.md#install-kuberay-apiserver) to install the latest
+stable KubeRay operator and APIServer from the Helm repository.
 
 > [!IMPORTANT]
-> If you install APIServer with security proxy, you may receive an "Unauthorized" error
-> when making a request. Please add an authorization header to the request: `-H 'Authorization: 12345'`
-> or install the APIServer without a security proxy.
+> The KubeRay APIServer does not provide built-in authentication. See
+> [Setup APIServer with Security](./SecuringImplementation.md) to run it behind a
+> reverse or authorization proxy sidecar.
 
 #### Port-forwarding the APIServer service
 

@@ -58,6 +58,8 @@ tests:
     set:
       security:
         proxy:
+          repository: test-repository/test-image
+          tag: test-tag
           pullPolicy: Always
     asserts:
       - equal:
@@ -134,14 +136,12 @@ tests:
           cpu: 500m
       security:
         proxy:
-          repository: quay.io/kuberay/security-proxy
-          tag: nightly
+          repository: test-repository/test-image
+          tag: test-tag
           pullPolicy: IfNotPresent
         env:
           HTTP_LOCAL_PORT: 8988
           GRPC_LOCAL_PORT: 8987
-          SECURITY_TOKEN: "12345"
-          SECURITY_PREFIX: "/"
           ENABLE_GRPC: "true"
     asserts:
       - equal:
@@ -239,3 +239,162 @@ tests:
       - equal:
           path: spec.template.spec.serviceAccountName
           value: test-sa
+
+  - it: Should render only the APIServer container with default values
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--health-probe-bind-address=:8889"
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.port
+          value: http
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.port
+          value: http
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: http
+              containerPort: 8888
+              protocol: TCP
+            - name: grpc
+              containerPort: 8887
+              protocol: TCP
+
+  - it: Should configure loopback bind flags and dedicated health probe port when `bindAddress` is 127.0.0.1
+    set:
+      bindAddress: "127.0.0.1"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --enable-api-server-v2=true
+            - --httpPortFlag=127.0.0.1:8888
+            - --rpcPortFlag=127.0.0.1:8887
+            - --health-probe-bind-address=:8889
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: healthz
+              containerPort: 8889
+              protocol: TCP
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.port
+          value: healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.port
+          value: healthz
+
+  - it: Should bracket IPv6 loopback `bindAddress` and enable health probe port
+    set:
+      bindAddress: "::1"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --enable-api-server-v2=true
+            - --httpPortFlag=[::1]:8888
+            - --rpcPortFlag=[::1]:8887
+            - --health-probe-bind-address=:8889
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.port
+          value: healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.port
+          value: healthz
+
+  - it: Should use custom container and health probe ports with loopback `bindAddress`
+    set:
+      bindAddress: "127.0.0.1"
+      containerPort:
+        - name: http
+          containerPort: 9888
+          protocol: TCP
+        - name: grpc
+          containerPort: 9887
+          protocol: TCP
+      healthProbe:
+        port: 9999
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --enable-api-server-v2=true
+            - --httpPortFlag=127.0.0.1:9888
+            - --rpcPortFlag=127.0.0.1:9887
+            - --health-probe-bind-address=:9999
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: healthz
+              containerPort: 9999
+              protocol: TCP
+
+  - it: Should automatically bind APIServer to 127.0.0.1 when `security` is configured
+    set:
+      security:
+        proxy:
+          repository: test-repository/test-image
+          tag: test-tag
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="kuberay-apiserver-container")].args
+          value:
+            - --enable-api-server-v2=true
+            - --httpPortFlag=127.0.0.1:8888
+            - --rpcPortFlag=127.0.0.1:8887
+            - --health-probe-bind-address=:8889
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="kuberay-apiserver-container")].livenessProbe.httpGet.port
+          value: healthz
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="kuberay-apiserver-container")].readinessProbe.httpGet.port
+          value: healthz
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="security-proxy-container")].ports
+          value:
+            - name: http
+              containerPort: 8988
+              protocol: TCP
+            - name: grpc
+              containerPort: 8987
+              protocol: TCP
+
+  - it: Should honor explicit `bindAddress` when `security` is configured
+    set:
+      bindAddress: "0.0.0.0"
+      security:
+        proxy:
+          repository: test-repository/test-image
+          tag: test-tag
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="kuberay-apiserver-container")].args
+          value:
+            - --enable-api-server-v2=true
+            - --httpPortFlag=0.0.0.0:8888
+            - --rpcPortFlag=0.0.0.0:8887
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="kuberay-apiserver-container")].livenessProbe.httpGet.port
+          value: http
+
+  - it: Should fail rendering when `security` is set without `security.proxy.repository`
+    set:
+      security:
+        proxy:
+          tag: test-tag
+    asserts:
+      - failedTemplate:
+          errorMessage: "security.proxy.repository must be set when security is enabled"
+
+  - it: Should fail rendering when `security` is set without `security.proxy`
+    set:
+      security:
+        env:
+          HTTP_LOCAL_PORT: 8988
+    asserts:
+      - failedTemplate:
+          errorMessage: "security.proxy must be set when security is enabled"
