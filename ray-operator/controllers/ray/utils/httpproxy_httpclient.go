@@ -29,6 +29,9 @@ func (r *RayHttpProxyClient) CheckProxyActorHealth(ctx context.Context) error {
 	if r.httpProxyURL == "" {
 		return fmt.Errorf("CheckProxyActorHealth fails: empty httpProxyURL")
 	}
+	if r.client == nil {
+		return fmt.Errorf("CheckProxyActorHealth fails: http client is nil")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.httpProxyURL+RayServeProxyHealthPath, nil)
 	if err != nil {
 		return err

@@ -3135,6 +3135,11 @@ type readCloserString struct{ *strings.Reader }
 
 func (*readCloserString) Close() error { return nil }
 
+func TestRayHttpProxyClientNilClient(t *testing.T) {
+	c := &RayHttpProxyClient{httpProxyURL: "http://127.0.0.1:8000/"}
+	require.ErrorContains(t, c.CheckProxyActorHealth(context.Background()), "http client is nil")
+}
+
 func TestGetRayHttpProxyClientFunc(t *testing.T) {
 	t.Run("direct mode IPv4 succeeds", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
