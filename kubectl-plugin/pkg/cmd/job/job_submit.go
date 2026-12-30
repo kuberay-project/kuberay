@@ -1,7 +1,6 @@
 package job
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -501,51 +500,13 @@ func (options *SubmitJobOptions) Run(ctx context.Context, factory cmdutil.Factor
 		return fmt.Errorf("failed to create Ray submit command with error: %w", err)
 	}
 	fmt.Printf("Ray command: %v\n", raySubmitCmd)
-	cmd := exec.CommandContext(ctx, raySubmitCmd[0], raySubmitCmd[1:]...) //nolint:gosec // command is sanitized in raySubmitCmd() and file paths are cleaned in Complete()
-
-	// Get the outputs/pipes for `ray job submit` outputs
-	rayCmdStdOut, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("Error while setting up `ray job submit` stdout: %w", err)
-	}
-	rayCmdStdErr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("Error while setting up `ray job submit` stderr: %w", err)
-	}
-
 	fmt.Printf("Running Ray submit job command...\n")
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("error occurred while running command %s: %w", fmt.Sprint(raySubmitCmd), err)
+	cmd, err := options.startRaySubmitCmd(ctx, raySubmitCmd)
+	if err != nil {
+		return err
 	}
 
 	rayJobID := options.submissionID
-
-	rayCmdStdOutScanner := bufio.NewScanner(rayCmdStdOut)
-	rayCmdStdErrScanner := bufio.NewScanner(rayCmdStdErr)
-	go func() {
-		for {
-			currStdToken := rayCmdStdOutScanner.Text()
-			if currStdToken != "" {
-				fmt.Println(currStdToken)
-			}
-			scanNotDone := rayCmdStdOutScanner.Scan()
-			if !scanNotDone {
-				break
-			}
-		}
-	}()
-	go func() {
-		for {
-			currErrToken := rayCmdStdErrScanner.Text()
-			if currErrToken != "" {
-				fmt.Fprintf(options.ioStreams.ErrOut, "%s\n", currErrToken)
-			}
-			scanNotDone := rayCmdStdErrScanner.Scan()
-			if !scanNotDone {
-				break
-			}
-		}
-	}()
 
 	// Wait for Ray job submit to finish.
 	err = cmd.Wait()
@@ -751,6 +712,18 @@ func (options *SubmitJobOptions) raySubmitCmd() ([]string, error) {
 	raySubmitCmd = append(raySubmitCmd, entryPointSanitized...)
 
 	return raySubmitCmd, nil
+}
+
+// startRaySubmitCmd starts the Ray CLI with its output connected to the plugin's own streams. The output is not read
+// line by line here, so its lines can have any length.
+func (options *SubmitJobOptions) startRaySubmitCmd(ctx context.Context, raySubmitCmd []string) (*exec.Cmd, error) {
+	cmd := exec.CommandContext(ctx, raySubmitCmd[0], raySubmitCmd[1:]...) //nolint:gosec // command is sanitized in raySubmitCmd() and file paths are cleaned in Complete()
+	cmd.Stdout = options.ioStreams.Out
+	cmd.Stderr = options.ioStreams.ErrOut
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("error occurred while running command %s: %w", fmt.Sprint(raySubmitCmd), err)
+	}
+	return cmd, nil
 }
 
 // Decode RayJob YAML if we decide to submit job using kube client

@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -747,6 +749,38 @@ func TestRaySubmitCmd(t *testing.T) {
 	}
 
 	assert.Equal(t, expectedCmd, actualCmd)
+}
+
+func TestStartRaySubmitCmdCopiesAllOutput(t *testing.T) {
+	// On each stream: one line longer than bufio.MaxScanTokenSize, an empty line, then more than a pipe can hold.
+	const script = `
+emit() {
+	head -c 70000 /dev/zero | tr '\0' x
+	printf '\n\n'
+	yes tail | head -n 20000
+	echo "last line"
+}
+emit
+emit >&2`
+	want := strings.Repeat("x", 70000) + "\n\n" + strings.Repeat("tail\n", 20000) + "last line\n"
+
+	// The script blocks if nobody reads its output. The timeout turns that into a failure.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	testStreams, _, stdout, stderr := genericclioptions.NewTestIOStreams()
+	options := &SubmitJobOptions{ioStreams: &testStreams}
+
+	cmd, err := options.startRaySubmitCmd(ctx, []string{"sh", "-c", script})
+	require.NoError(t, err)
+	require.NoError(t, cmd.Wait())
+
+	// assert.Equal would print the whole output on failure.
+	if got := stdout.String(); got != want {
+		t.Errorf("stdout is incomplete: got %d bytes, want %d", len(got), len(want))
+	}
+	if got := stderr.String(); got != want {
+		t.Errorf("stderr is incomplete: got %d bytes, want %d", len(got), len(want))
+	}
 }
 
 func TestRayJobSubmit_FlagsHaveDefaults(t *testing.T) {
