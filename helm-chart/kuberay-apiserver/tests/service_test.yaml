@@ -84,3 +84,44 @@ tests:
       - equal:
           path: spec.ports[1].targetPort
           value: 8987
+
+  - it: Should map `grpc` to the sidecar port and preserve custom `targetPort` values when `security` is set
+    set:
+      security:
+        proxy:
+          repository: test-repository/test-image
+          tag: test-tag
+        env:
+          HTTP_LOCAL_PORT: 9088
+          GRPC_LOCAL_PORT: 9087
+      service:
+        ports:
+          - name: http
+            protocol: TCP
+            port: 8888
+            targetPort: 8888
+          - name: grpc
+            protocol: TCP
+            port: 8887
+            targetPort: 8887
+          - name: metrics
+            protocol: TCP
+            port: 9090
+            targetPort: 9090
+          - name: custom
+            protocol: TCP
+            port: 9091
+            targetPort: custom
+    asserts:
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 9088
+      - equal:
+          path: spec.ports[1].targetPort
+          value: 9087
+      - equal:
+          path: spec.ports[2].targetPort
+          value: 9090
+      - equal:
+          path: spec.ports[3].targetPort
+          value: custom

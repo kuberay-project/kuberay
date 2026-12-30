@@ -20,8 +20,10 @@ spec:
           {{- if $.Values.security }}
             {{- if eq $port.name "http" }}
           port: {{ include "kuberay-apiserver.securityHttpLocalPort" $ | trim | int }}
-            {{- else }}
+            {{- else if or (eq $port.name "rpc") (eq $port.name "grpc") }}
           port: {{ include "kuberay-apiserver.securityGrpcLocalPort" $ | trim | int }}
+            {{- else }}
+          port: {{ $port.targetPort }}
             {{- end }}
           {{- else }}
           port: {{ $port.targetPort }}
