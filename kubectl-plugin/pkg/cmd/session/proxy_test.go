@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -459,4 +461,109 @@ func (l *channelListener) Close() error {
 
 func (l *channelListener) Addr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8265}
+}
+
+type stubAcceptListener struct {
+	accept func() (net.Conn, error)
+}
+
+func (l *stubAcceptListener) Accept() (net.Conn, error) {
+	return l.accept()
+}
+
+func (l *stubAcceptListener) Close() error {
+	return nil
+}
+
+func (l *stubAcceptListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001}
+}
+
+func TestServeTCPListener(t *testing.T) {
+	t.Run("retries temporary accept errors and serves subsequent connection", func(t *testing.T) {
+		clientConn, serverConn := net.Pipe()
+		defer func() {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+		}()
+
+		var attempts atomic.Int32
+		tempErr := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+		ln := &stubAcceptListener{
+			accept: func() (net.Conn, error) {
+				switch attempts.Add(1) {
+				case 1, 2:
+					return nil, tempErr
+				case 3:
+					return serverConn, nil
+				default:
+					return nil, net.ErrClosed
+				}
+			},
+		}
+
+		handled := make(chan net.Conn, 1)
+		serveTCPListener(t.Context(), ln, func(conn net.Conn) {
+			handled <- conn
+		})
+
+		assert.Equal(t, int32(4), attempts.Load())
+		select {
+		case got := <-handled:
+			assert.Same(t, serverConn, got)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for accepted connection to be handled")
+		}
+	})
+
+	t.Run("returns immediately on non-temporary accept error", func(t *testing.T) {
+		var attempts atomic.Int32
+		var handled atomic.Bool
+		permErr := errors.New("permanent accept failure")
+		ln := &stubAcceptListener{
+			accept: func() (net.Conn, error) {
+				attempts.Add(1)
+				return nil, permErr
+			},
+		}
+
+		serveTCPListener(t.Context(), ln, func(net.Conn) {
+			handled.Store(true)
+		})
+		assert.Equal(t, int32(1), attempts.Load())
+		assert.False(t, handled.Load())
+	})
+
+	t.Run("stops retrying when context is canceled during backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var attempts atomic.Int32
+		tempErr := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+		reachedBackoff := make(chan struct{})
+		ln := &stubAcceptListener{
+			accept: func() (net.Conn, error) {
+				if attempts.Add(1) == 4 {
+					close(reachedBackoff)
+				}
+				return nil, tempErr
+			},
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			serveTCPListener(ctx, ln, func(net.Conn) {})
+		}()
+
+		<-reachedBackoff
+		time.Sleep(5 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for serveTCPListener to exit after cancellation")
+		}
+	})
 }

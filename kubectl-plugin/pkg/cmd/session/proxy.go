@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ray-project/kuberay/kubectl-plugin/pkg/util"
 )
@@ -136,15 +137,41 @@ func listenLoopback(ctx context.Context, port int) ([]net.Listener, error) {
 	return listeners, nil
 }
 
+type temporaryError interface {
+	error
+	Temporary() bool
+}
+
 func serveTCPListener(ctx context.Context, ln net.Listener, handle func(net.Conn)) {
+	const (
+		initialAcceptDelay = 5 * time.Millisecond
+		maxAcceptDelay     = time.Second
+	)
+	var tempDelay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			return
+			if tempErr, ok := errors.AsType[temporaryError](err); !ok || !tempErr.Temporary() {
+				return
+			}
+			if tempDelay == 0 {
+				tempDelay = initialAcceptDelay
+			} else {
+				tempDelay = min(tempDelay*2, maxAcceptDelay)
+			}
+			timer := time.NewTimer(tempDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		tempDelay = 0
 		go handle(conn)
 	}
 }
