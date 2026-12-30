@@ -73,9 +73,12 @@ helm install kuberay-apiserver .
 ```
 
 > [!IMPORTANT]
-> If you receive an "Unauthorized" error when making a request, please add an
-> authorization header to the request: `-H 'Authorization: 12345'` or install the
-> APIServer without a security proxy.
+> By default, the APIServer runs with `authMode: "passthrough"` and forwards each
+> caller's Kubernetes Bearer token (`-H 'Authorization: Bearer <token>'`) so
+> Kubernetes RBAC governs API requests. Because requests do not use the APIServer
+> ServiceAccount, `rbacEnable` defaults to `false`. Set `authMode: "service-account"`
+> and `rbacEnable: true` only when you want the APIServer to use its own
+> ServiceAccount credentials.
 
 ## List the chart
 

@@ -8,6 +8,11 @@ release:
   namespace: kuberay-system
 
 tests:
+  - it: Should not create cluster role with default values
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: Should not create cluster role if `rbacEnable` is `false`
     set:
       rbacEnable: false

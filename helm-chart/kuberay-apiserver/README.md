@@ -68,9 +68,12 @@ helm install kuberay-apiserver .
 ```
 
 > [!IMPORTANT]
-> If you receive an "Unauthorized" error when making a request, please add an
-> authorization header to the request: `-H 'Authorization: 12345'` or install the
-> APIServer without a security proxy.
+> By default, the APIServer runs with `authMode: "passthrough"` and forwards each
+> caller's Kubernetes Bearer token (`-H 'Authorization: Bearer <token>'`) so
+> Kubernetes RBAC governs API requests. Because requests do not use the APIServer
+> ServiceAccount, `rbacEnable` defaults to `false`. Set `authMode: "service-account"`
+> and `rbacEnable: true` only when you want the APIServer to use its own
+> ServiceAccount credentials.
 
 ## List the chart
 
@@ -129,8 +132,9 @@ kubectl get pods
 | ingress.tls | list | `[]` |  |
 | route.enabled | bool | `false` |  |
 | route.annotations | object | `{}` |  |
-| rbacEnable | bool | `true` | Install Default RBAC roles and bindings |
+| rbacEnable | bool | `false` | Install Default RBAC roles and bindings (only needed when authMode is "service-account") |
 | singleNamespaceInstall | bool | `false` | The chart can be installed by users with permissions to a single namespace only |
 | enableAPIServerV2 | bool | `true` | If set to true, APIServer v2 would be served on the same port as the APIServer v1. |
+| authMode | string | `"passthrough"` | Kubernetes authentication mode for API requests ("passthrough" or "service-account"). |
 | security.proxy | object | `{"pullPolicy":"IfNotPresent","repository":"quay.io/kuberay/security-proxy","tag":"nightly"}` | security proxy image. |
 | security.env | object | `{"ENABLE_GRPC":"true","GRPC_LOCAL_PORT":8987,"HTTP_LOCAL_PORT":8988,"SECURITY_PREFIX":"/"}` | security proxy environment variables. |

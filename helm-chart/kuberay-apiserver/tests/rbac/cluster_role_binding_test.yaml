@@ -8,6 +8,11 @@ release:
   namespace: kuberay-system
 
 tests:
+  - it: Should not create cluster role binding with default values
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: Should not create cluster role binding if `rbacEnable` is `false`
     set:
       rbacEnable: false

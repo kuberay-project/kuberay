@@ -1,6 +1,9 @@
 package client
 
 import (
+	"net/http"
+
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
@@ -19,6 +22,14 @@ type RayJobClient struct {
 
 func (cc RayJobClient) RayJobClient(namespace string) rayv1.RayJobInterface {
 	return cc.client.RayJobs(namespace)
+}
+
+func NewRayJobClientForConfig(cfg *rest.Config, httpClient *http.Client) (JobClientInterface, error) {
+	rayJobClient, err := rayclient.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return &RayJobClient{client: rayJobClient.RayV1()}, nil
 }
 
 func NewRayJobClientOrFatal(options util.ClientOptions) JobClientInterface {

@@ -1,9 +1,12 @@
 package client
 
 import (
+	"net/http"
+
 	"k8s.io/client-go/kubernetes"
 	v1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
@@ -38,6 +41,14 @@ func (c *KubernetesClient) EventsClient(namespace string) eventsv1.EventInterfac
 
 func (c *KubernetesClient) NamespaceClient() v1.NamespaceInterface {
 	return c.coreV1Client.Namespaces()
+}
+
+func NewKubernetesClientForConfig(cfg *rest.Config, httpClient *http.Client) (KubernetesClientInterface, error) {
+	clientSet, err := kubernetes.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return &KubernetesClient{coreV1Client: clientSet.CoreV1(), eventsV1Client: clientSet.EventsV1()}, nil
 }
 
 // CreateKubernetesCoreOrFatal creates a new client for the Kubernetes pod.

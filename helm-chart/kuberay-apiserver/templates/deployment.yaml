@@ -36,6 +36,11 @@ spec:
         args:
           {{- $argList := list -}}
           {{- $argList = append $argList (printf "--enable-api-server-v2=%t" .Values.enableAPIServerV2) -}}
+          {{- $authMode := .Values.authMode | default "passthrough" -}}
+          {{- if and (ne $authMode "passthrough") (ne $authMode "service-account") -}}
+            {{- fail (printf "invalid authMode %q: expected \"passthrough\" or \"service-account\"" $authMode) -}}
+          {{- end -}}
+          {{- $argList = append $argList (printf "--auth-mode=%s" $authMode) -}}
           {{- if .Values.cors }}
             {{- with .Values.cors.allowOrigin }}
               {{- $argList = append $argList (printf "--cors-allow-origin=%s" .) -}}

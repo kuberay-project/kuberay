@@ -63,12 +63,13 @@ make start-local-apiserver
 
 ### Verify the installation
 
-The APIServer supports HTTP requests, so you can easily verify its successful startup by issuing two simple curl commands.
+The APIServer supports HTTP requests, so you can easily verify its successful startup by issuing two simple curl commands. By default, pass a Kubernetes Bearer token (`Authorization: Bearer <token>`) with permissions in the target namespace:
 
 ```sh
-# Create complete template.
+# Create compute template.
 curl --silent -X 'POST' \
     'http://localhost:31888/apis/v1/namespaces/ray-system/compute_templates' \
+    -H "Authorization: Bearer ${TOKEN}" \
     -H 'accept: application/json' \
     -H 'Content-Type: application/json' \
     -d '{
@@ -81,6 +82,7 @@ curl --silent -X 'POST' \
 # Check whether compute template is created successfully.
 curl --silent -X 'GET' \
     'http://localhost:31888/apis/v1/namespaces/ray-system/compute_templates' \
+    -H "Authorization: Bearer ${TOKEN}" \
     -H 'accept: application/json'
 ```
 

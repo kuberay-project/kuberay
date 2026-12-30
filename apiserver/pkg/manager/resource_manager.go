@@ -62,7 +62,7 @@ func (r *ResourceManager) CreateCluster(ctx context.Context, apiCluster *api.Clu
 	// populate cluster map
 	computeTemplateDict, err := r.PopulateComputeTemplate(ctx, apiCluster.ClusterSpec, apiCluster.Namespace)
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to populate compute template for (%s/%s)", apiCluster.Namespace, apiCluster.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to populate compute template for (%s/%s)", apiCluster.Namespace, apiCluster.Name)
 	}
 
 	// convert *api.Cluster to rayv1api.RayCluster
@@ -77,7 +77,7 @@ func (r *ResourceManager) CreateCluster(ctx context.Context, apiCluster *api.Clu
 
 	newRayCluster, err := r.getRayClusterClient(apiCluster.Namespace).Create(ctx, rayCluster.Get(), metav1.CreateOptions{})
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to create a cluster for (%s/%s)", rayCluster.Namespace, rayCluster.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to create a cluster for (%s/%s)", rayCluster.Namespace, rayCluster.Name)
 	}
 
 	return newRayCluster, nil
@@ -150,7 +150,7 @@ func (r *ResourceManager) DeleteCluster(ctx context.Context, clusterName string,
 	// Delete Kubernetes resources
 	if err := client.Delete(ctx, cluster.Name, metav1.DeleteOptions{}); err != nil {
 		// API won't need to delete the ray cluster CR
-		return util.NewInternalServerError(err, "Failed to delete cluster %v.", clusterName)
+		return util.WrapKubernetesError(err, "Failed to delete cluster %v.", clusterName)
 	}
 
 	return nil
@@ -164,7 +164,7 @@ func (r *ResourceManager) CreateJob(ctx context.Context, apiJob *api.RayJob) (*r
 	if apiJob.ClusterSpec != nil {
 		computeTemplateMap, err = r.PopulateComputeTemplate(ctx, apiJob.ClusterSpec, apiJob.Namespace)
 		if err != nil {
-			return nil, util.NewInternalServerError(err, "Failed to populate compute template for (%s/%s)", apiJob.Namespace, apiJob.JobId)
+			return nil, util.WrapKubernetesError(err, "Failed to populate compute template for (%s/%s)", apiJob.Namespace, apiJob.JobId)
 		}
 	}
 
@@ -176,7 +176,7 @@ func (r *ResourceManager) CreateJob(ctx context.Context, apiJob *api.RayJob) (*r
 
 	newRayJob, err := r.getRayJobClient(apiJob.Namespace).Create(ctx, rayJob.Get(), metav1.CreateOptions{})
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to create a job for (%s/%s)", apiJob.Namespace, apiJob.JobId)
+		return nil, util.WrapKubernetesError(err, "Failed to create a job for (%s/%s)", apiJob.Namespace, apiJob.JobId)
 	}
 
 	return newRayJob, nil
@@ -221,7 +221,7 @@ func (r *ResourceManager) DeleteJob(ctx context.Context, jobName string, namespa
 	// Delete Kubernetes resources
 	if err := client.Delete(ctx, job.Name, metav1.DeleteOptions{}); err != nil {
 		// API won't need to delete the ray cluster CR
-		return util.NewInternalServerError(err, "Failed to delete cluster %v.", jobName)
+		return util.WrapKubernetesError(err, "Failed to delete cluster %v.", jobName)
 	}
 
 	return nil
@@ -231,7 +231,7 @@ func (r *ResourceManager) CreateService(ctx context.Context, apiService *api.Ray
 	// populate cluster map
 	computeTemplateDict, err := r.PopulateComputeTemplate(ctx, apiService.ClusterSpec, apiService.Namespace)
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to populate compute template for (%s/%s)", apiService.Namespace, apiService.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to populate compute template for (%s/%s)", apiService.Namespace, apiService.Name)
 	}
 	rayService, err := util.NewRayService(apiService, computeTemplateDict)
 	if err != nil {
@@ -241,7 +241,7 @@ func (r *ResourceManager) CreateService(ctx context.Context, apiService *api.Ray
 	rayService.Annotations["ray.io/creation-timestamp"] = createdAt
 	newRayService, err := r.getRayServiceClient(apiService.Namespace).Create(ctx, rayService.Get(), metav1.CreateOptions{})
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to create service for (%s/%s)", rayService.Namespace, rayService.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to create service for (%s/%s)", rayService.Namespace, rayService.Name)
 	}
 
 	return newRayService, nil
@@ -258,7 +258,7 @@ func (r *ResourceManager) UpdateRayService(ctx context.Context, apiService *api.
 	// populate cluster map
 	computeTemplateDict, err := r.PopulateComputeTemplate(ctx, apiService.ClusterSpec, apiService.Namespace)
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to populate compute template for (%s/%s)", apiService.Namespace, apiService.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to populate compute template for (%s/%s)", apiService.Namespace, apiService.Name)
 	}
 	rayService, err := util.NewRayService(apiService, computeTemplateDict)
 	if err != nil {
@@ -268,7 +268,7 @@ func (r *ResourceManager) UpdateRayService(ctx context.Context, apiService *api.
 	rayService.ResourceVersion = oldService.DeepCopy().ResourceVersion
 	newRayService, err := client.Update(ctx, rayService.Get(), metav1.UpdateOptions{})
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to update service for (%s/%s)", rayService.Namespace, rayService.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to update service for (%s/%s)", rayService.Namespace, rayService.Name)
 	}
 	return newRayService, nil
 }
@@ -307,7 +307,7 @@ func (r *ResourceManager) DeleteService(ctx context.Context, serviceName, namesp
 		return util.Wrap(err, "delete ray service failure")
 	}
 	if err := client.Delete(ctx, service.Name, metav1.DeleteOptions{}); err != nil {
-		return util.NewInternalServerError(err, "failed to delete ray service %s.", service.Name)
+		return util.WrapKubernetesError(err, "failed to delete ray service %s.", service.Name)
 	}
 
 	return nil
@@ -328,7 +328,7 @@ func (r *ResourceManager) CreateComputeTemplate(ctx context.Context, runtime *ap
 	client := r.getKubernetesConfigMapClient(runtime.Namespace)
 	newRuntime, err := client.Create(ctx, computeTemplate, metav1.CreateOptions{})
 	if err != nil {
-		return nil, util.NewInternalServerError(err, "Failed to create a compute runtime for (%s/%s)", runtime.Namespace, runtime.Name)
+		return nil, util.WrapKubernetesError(err, "Failed to create a compute runtime for (%s/%s)", runtime.Namespace, runtime.Name)
 	}
 
 	return newRuntime, nil
@@ -386,7 +386,7 @@ func (r *ResourceManager) DeleteComputeTemplate(ctx context.Context, name string
 	}
 
 	if err := client.Delete(ctx, configMap.Name, metav1.DeleteOptions{}); err != nil {
-		return util.NewInternalServerError(err, "failed to delete compute template %v.", name)
+		return util.WrapKubernetesError(err, "failed to delete compute template %v.", name)
 	}
 
 	return nil

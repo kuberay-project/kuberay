@@ -1,6 +1,9 @@
 package client
 
 import (
+	"net/http"
+
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
@@ -21,6 +24,14 @@ type RayClusterClient struct {
 
 func (cc RayClusterClient) RayClusterClient(namespace string) rayv1.RayClusterInterface {
 	return cc.client.RayClusters(namespace)
+}
+
+func NewRayClusterClientForConfig(cfg *rest.Config, httpClient *http.Client) (ClusterClientInterface, error) {
+	rayClusterClient, err := rayclient.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return &RayClusterClient{client: rayClusterClient.RayV1()}, nil
 }
 
 func NewRayClusterClientOrFatal(options util.ClientOptions) ClusterClientInterface {
