@@ -26,6 +26,9 @@ func ValidateClusterSpec(clusterSpec *api.ClusterSpec) error {
 	}
 
 	for index, spec := range clusterSpec.WorkerGroupSpec {
+		if spec == nil {
+			return util.NewInvalidInputError("WorkerNodeSpec %d is empty. Please specify a valid value.", index)
+		}
 		if len(spec.GroupName) == 0 {
 			return util.NewInvalidInputError("WorkerNodeSpec %d group name is empty. Please specify a valid value.", index)
 		}

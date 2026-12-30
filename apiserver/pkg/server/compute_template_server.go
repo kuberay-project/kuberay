@@ -100,8 +100,16 @@ func (s *ComputeTemplateServer) DeleteComputeTemplate(ctx context.Context, reque
 }
 
 func ValidateCreateComputeTemplateRequest(request *api.CreateComputeTemplateRequest) error {
+	if request == nil {
+		return util.NewInvalidInputError("A non-nil request is expected.")
+	}
+
 	if request.Namespace == "" {
 		return util.NewInvalidInputError("Namespace is empty. Please specify a valid value.")
+	}
+
+	if request.ComputeTemplate == nil {
+		return util.NewInvalidInputError("Compute template is empty, please input a valid payload.")
 	}
 
 	if request.Namespace != request.ComputeTemplate.Namespace {

@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/yaml"
 
+	"github.com/ray-project/kuberay/apiserver/pkg/util"
 	api "github.com/ray-project/kuberay/proto/go_client"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -47,6 +48,9 @@ func NewRayJobSubmissionServiceServer(clusterServer *ClusterServer, options *Ray
 // Submit Ray job
 func (s *RayJobSubmissionServiceServer) SubmitRayJob(ctx context.Context, req *api.SubmitRayJobRequest) (*api.SubmitRayJobReply, error) {
 	s.log.Info("RayJobSubmissionService submit job")
+	if req == nil || req.Jobsubmission == nil {
+		return nil, util.NewInvalidInputError("Job submission is empty. Please specify a valid value.")
+	}
 	clusterRequest := api.GetClusterRequest{Name: req.Clustername, Namespace: req.Namespace}
 	url, err := s.getRayClusterURL(ctx, &clusterRequest)
 	if err != nil {
@@ -158,6 +162,9 @@ func (s *RayJobSubmissionServiceServer) ListJobDetails(ctx context.Context, req 
 	if err != nil {
 		return nil, err
 	}
+	if nodesInfo == nil {
+		return &api.ListJobSubmissionInfo{}, nil
+	}
 	submissions := make([]*api.JobSubmissionInfo, 0)
 	for _, nodeInfo := range *nodesInfo {
 		submissions = append(submissions, convertNodeInfo(&nodeInfo))
@@ -208,6 +215,9 @@ func (s *RayJobSubmissionServiceServer) getRayClusterURL(ctx context.Context, re
 	cls, err := s.clusterServer.GetCluster(ctx, request)
 	if err != nil {
 		return nil, err
+	}
+	if cls == nil {
+		return nil, errors.New("cluster not found")
 	}
 	if strings.ToLower(cls.ClusterState) != "ready" {
 		return nil, errors.New("cluster is not ready")

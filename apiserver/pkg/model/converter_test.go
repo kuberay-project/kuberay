@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -831,4 +832,196 @@ func TestPopulateRayServiceEvent(t *testing.T) {
 	assert.Equal(t, expectedEvent.Note, serviceEvent.Message)
 	assert.Equal(t, expectedEvent.Type, serviceEvent.Type)
 	assert.Equal(t, expectedEvent.DeprecatedCount, serviceEvent.Count)
+}
+
+func TestFromCrdToAPIClusterIncompleteSpecs(t *testing.T) {
+	autoscalingEnabled := true
+	cluster := &rayv1api.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "incomplete-cluster",
+			Namespace: "default",
+		},
+		Spec: rayv1api.RayClusterSpec{
+			EnableInTreeAutoscaling: &autoscalingEnabled,
+			AutoscalerOptions: &rayv1api.AutoscalerOptions{
+				EnvFrom:   []corev1.EnvFromSource{{}},
+				Resources: &corev1.ResourceRequirements{},
+			},
+			HeadGroupSpec: rayv1api.HeadGroupSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{},
+						Volumes: []corev1.Volume{
+							{
+								Name: "scratch",
+								VolumeSource: corev1.VolumeSource{
+									EmptyDir: &corev1.EmptyDirVolumeSource{},
+								},
+							},
+						},
+					},
+				},
+			},
+			WorkerGroupSpecs: []rayv1api.WorkerGroupSpec{
+				{
+					GroupName: "workers",
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{},
+							Volumes: []corev1.Volume{
+								{
+									Name: "eph",
+									VolumeSource: corev1.VolumeSource{
+										Ephemeral: &corev1.EphemeralVolumeSource{},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	apiCluster := FromCrdToAPICluster(cluster, nil)
+	require.NotNil(t, apiCluster)
+	require.NotNil(t, apiCluster.ClusterSpec)
+	require.NotNil(t, apiCluster.ClusterSpec.HeadGroupSpec)
+	assert.Empty(t, apiCluster.ClusterSpec.HeadGroupSpec.Volumes)
+	require.Len(t, apiCluster.ClusterSpec.WorkerGroupSpec, 1)
+	assert.Equal(t, int32(0), apiCluster.ClusterSpec.WorkerGroupSpec[0].Replicas)
+	assert.Equal(t, int32(0), apiCluster.ClusterSpec.WorkerGroupSpec[0].MinReplicas)
+	assert.Equal(t, int32(0), apiCluster.ClusterSpec.WorkerGroupSpec[0].MaxReplicas)
+	require.NotNil(t, apiCluster.ClusterSpec.AutoscalerOptions)
+	require.NotNil(t, apiCluster.ClusterSpec.AutoscalerOptions.Envs)
+	assert.Empty(t, apiCluster.ClusterSpec.AutoscalerOptions.Envs.ValuesFrom)
+
+	assert.Nil(t, FromCrdToAPICluster(nil, nil))
+}
+
+func TestFromCrdToAPIClusterSecretWithItems(t *testing.T) {
+	cluster := &rayv1api.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "secret-items-cluster",
+			Namespace: "default",
+		},
+		Spec: rayv1api.RayClusterSpec{
+			HeadGroupSpec: rayv1api.HeadGroupSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Name:         "ray-head",
+								Image:        "img",
+								VolumeMounts: []corev1.VolumeMount{{Name: "sec", MountPath: "/etc/sec"}},
+							},
+						},
+						Volumes: []corev1.Volume{
+							{
+								Name: "sec",
+								VolumeSource: corev1.VolumeSource{
+									Secret: &corev1.SecretVolumeSource{
+										SecretName: "my-secret",
+										Items:      []corev1.KeyToPath{{Key: "k", Path: "p"}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	apiCluster := FromCrdToAPICluster(cluster, nil)
+	require.NotNil(t, apiCluster)
+	require.Len(t, apiCluster.ClusterSpec.HeadGroupSpec.Volumes, 1)
+	assert.Equal(t, map[string]string{"k": "p"}, apiCluster.ClusterSpec.HeadGroupSpec.Volumes[0].Items)
+}
+
+func TestListConvertersSkipNil(t *testing.T) {
+	clusters := FromCrdToAPIClusters([]*rayv1api.RayCluster{nil, &ClusterSpecTest}, nil)
+	require.Len(t, clusters, 1)
+	assert.Equal(t, ClusterSpecTest.Name, clusters[0].Name)
+
+	assert.Nil(t, FromKubeToAPIComputeTemplate(nil))
+	templates := FromKubeToAPIComputeTemplates([]*corev1.ConfigMap{nil, &configMapWithoutTolerations})
+	require.Len(t, templates, 1)
+	assert.Equal(t, uint32(4), templates[0].Cpu)
+
+	assert.Nil(t, FromCrdToAPIJob(nil))
+	jobs := FromCrdToAPIJobs([]*rayv1api.RayJob{nil, &JobNewClusterTest})
+	require.Len(t, jobs, 1)
+	assert.Equal(t, JobNewClusterTest.Name, jobs[0].Name)
+
+	assert.Nil(t, FromCrdToAPIService(nil, nil))
+	services := FromCrdToAPIServices([]*rayv1api.RayService{nil, &ServiceV2Test}, nil)
+	require.Len(t, services, 1)
+	assert.Equal(t, ServiceV2Test.Name, services[0].Name)
+}
+
+func TestFromCrdToAPIJobIncompleteSpecs(t *testing.T) {
+	job := &rayv1api.RayJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "incomplete-job",
+			Namespace: "default",
+		},
+		Spec: rayv1api.RayJobSpec{
+			SubmitterPodTemplate: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{}},
+			},
+			RayClusterSpec: &rayv1api.RayClusterSpec{
+				HeadGroupSpec: rayv1api.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{},
+							Volumes: []corev1.Volume{
+								{
+									Name:         "scratch",
+									VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	apiJob := FromCrdToAPIJob(job)
+	require.NotNil(t, apiJob)
+	assert.Nil(t, apiJob.JobSubmitter)
+	require.NotNil(t, apiJob.ClusterSpec)
+	assert.Empty(t, apiJob.ClusterSpec.HeadGroupSpec.Volumes)
+}
+
+func TestFromCrdToAPIServiceIncompleteSpecs(t *testing.T) {
+	service := &rayv1api.RayService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "incomplete-service",
+			Namespace: "default",
+		},
+		Spec: rayv1api.RayServiceSpec{
+			RayClusterSpec: rayv1api.RayClusterSpec{
+				HeadGroupSpec: rayv1api.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{},
+							Volumes: []corev1.Volume{
+								{
+									Name:         "scratch",
+									VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	apiService := FromCrdToAPIService(service, nil)
+	require.NotNil(t, apiService)
+	require.NotNil(t, apiService.ClusterSpec)
+	assert.Empty(t, apiService.ClusterSpec.HeadGroupSpec.Volumes)
 }

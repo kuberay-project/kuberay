@@ -7,12 +7,15 @@ import (
 )
 
 func PopulateVolumes(podTemplate *corev1.PodTemplateSpec) []*api.Volume {
-	if len(podTemplate.Spec.Volumes) == 0 {
+	if podTemplate == nil || len(podTemplate.Spec.Volumes) == 0 {
 		return nil
 	}
 	var volumes []*api.Volume
 	for _, vol := range podTemplate.Spec.Volumes {
 		mount := GetVolumeMount(podTemplate, vol.Name)
+		if mount == nil {
+			continue
+		}
 		if vol.VolumeSource.ConfigMap != nil {
 			volume := api.Volume{
 				Name:       vol.Name,
@@ -39,7 +42,7 @@ func PopulateVolumes(podTemplate *corev1.PodTemplateSpec) []*api.Volume {
 			}
 			if len(vol.Secret.Items) > 0 {
 				items := make(map[string]string)
-				for _, element := range vol.ConfigMap.Items {
+				for _, element := range vol.Secret.Items {
 					items[element.Key] = element.Path
 				}
 				volume.Items = items
@@ -66,7 +69,7 @@ func PopulateVolumes(podTemplate *corev1.PodTemplateSpec) []*api.Volume {
 				MountPath:            mount.MountPath,
 				Source:               vol.VolumeSource.HostPath.Path,
 				MountPropagationMode: GetVolumeMountPropagation(mount),
-				VolumeType:           api.Volume_VolumeType(api.Volume_HOSTTOCONTAINER),
+				VolumeType:           api.Volume_HOST_PATH,
 				HostPathType:         GetVolumeHostPathType(&vol),
 			})
 			continue
@@ -85,18 +88,21 @@ func PopulateVolumes(podTemplate *corev1.PodTemplateSpec) []*api.Volume {
 			continue
 		}
 		if vol.VolumeSource.Ephemeral != nil {
-			// Ephimeral
-			request := vol.VolumeSource.Ephemeral.VolumeClaimTemplate.Spec.Resources.Requests[corev1.ResourceStorage]
+			// Ephemeral
 			volume := api.Volume{
 				Name:                 vol.Name,
 				MountPath:            mount.MountPath,
 				MountPropagationMode: GetVolumeMountPropagation(mount),
 				VolumeType:           api.Volume_EPHEMERAL,
 				AccessMode:           GetAccessMode(&vol),
-				Storage:              request.String(),
 			}
-			if vol.VolumeSource.Ephemeral.VolumeClaimTemplate.Spec.StorageClassName != nil {
-				volume.StorageClassName = *vol.VolumeSource.Ephemeral.VolumeClaimTemplate.Spec.StorageClassName
+			if vct := vol.VolumeSource.Ephemeral.VolumeClaimTemplate; vct != nil {
+				if request, ok := vct.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+					volume.Storage = request.String()
+				}
+				if vct.Spec.StorageClassName != nil {
+					volume.StorageClassName = *vct.Spec.StorageClassName
+				}
 			}
 			volumes = append(volumes, &volume)
 			continue
@@ -106,6 +112,9 @@ func PopulateVolumes(podTemplate *corev1.PodTemplateSpec) []*api.Volume {
 }
 
 func GetVolumeMount(podTemplate *corev1.PodTemplateSpec, vol string) *corev1.VolumeMount {
+	if podTemplate == nil {
+		return nil
+	}
 	for _, container := range podTemplate.Spec.Containers {
 		for _, mount := range container.VolumeMounts {
 			if mount.Name == vol {
@@ -117,7 +126,7 @@ func GetVolumeMount(podTemplate *corev1.PodTemplateSpec, vol string) *corev1.Vol
 }
 
 func GetVolumeMountPropagation(mount *corev1.VolumeMount) api.Volume_MountPropagationMode {
-	if mount.MountPropagation == nil {
+	if mount == nil || mount.MountPropagation == nil {
 		return api.Volume_NONE
 	}
 	if *mount.MountPropagation == corev1.MountPropagationHostToContainer {
@@ -130,7 +139,7 @@ func GetVolumeMountPropagation(mount *corev1.VolumeMount) api.Volume_MountPropag
 }
 
 func GetVolumeHostPathType(vol *corev1.Volume) api.Volume_HostPathType {
-	if vol.VolumeSource.HostPath.Type == nil {
+	if vol == nil || vol.VolumeSource.HostPath == nil || vol.VolumeSource.HostPath.Type == nil {
 		return api.Volume_DIRECTORY
 	}
 	if *vol.VolumeSource.HostPath.Type == corev1.HostPathFile {
@@ -140,6 +149,9 @@ func GetVolumeHostPathType(vol *corev1.Volume) api.Volume_HostPathType {
 }
 
 func GetAccessMode(vol *corev1.Volume) api.Volume_AccessMode {
+	if vol == nil || vol.VolumeSource.Ephemeral == nil || vol.VolumeSource.Ephemeral.VolumeClaimTemplate == nil {
+		return api.Volume_RWO
+	}
 	modes := vol.VolumeSource.Ephemeral.VolumeClaimTemplate.Spec.AccessModes
 	if len(modes) == 0 {
 		return api.Volume_RWO

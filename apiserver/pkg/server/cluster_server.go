@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 	eventsv1 "k8s.io/api/events/v1"
@@ -43,7 +44,11 @@ func (s *ClusterServer) CreateCluster(ctx context.Context, request *api.CreateCl
 		klog.Warningf("Failed to get cluster's event, cluster: %s/%s, err: %v", cluster.Namespace, cluster.Name, err)
 	}
 
-	return model.FromCrdToAPICluster(cluster, events), nil
+	apiCluster := model.FromCrdToAPICluster(cluster, events)
+	if apiCluster == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert cluster %s/%s", cluster.Namespace, cluster.Name), "Failed to convert cluster (%s/%s)", cluster.Namespace, cluster.Name)
+	}
+	return apiCluster, nil
 }
 
 // Finds a specific Cluster by cluster name.
@@ -65,7 +70,11 @@ func (s *ClusterServer) GetCluster(ctx context.Context, request *api.GetClusterR
 		klog.Warningf("Failed to get cluster's event, cluster: %s/%s, err: %v", cluster.Namespace, cluster.Name, err)
 	}
 
-	return model.FromCrdToAPICluster(cluster, events), nil
+	apiCluster := model.FromCrdToAPICluster(cluster, events)
+	if apiCluster == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert cluster %s/%s", cluster.Namespace, cluster.Name), "Failed to convert cluster (%s/%s)", cluster.Namespace, cluster.Name)
+	}
+	return apiCluster, nil
 }
 
 // Finds all Clusters in a given namespace.
@@ -138,8 +147,16 @@ func (s *ClusterServer) DeleteCluster(ctx context.Context, request *api.DeleteCl
 }
 
 func ValidateCreateClusterRequest(request *api.CreateClusterRequest) error {
+	if request == nil {
+		return util.NewInvalidInputError("A non-nil request is expected.")
+	}
+
 	if request.Namespace == "" {
 		return util.NewInvalidInputError("Namespace is empty. Please specify a valid value.")
+	}
+
+	if request.Cluster == nil {
+		return util.NewInvalidInputError("Cluster is empty, please input a valid payload.")
 	}
 
 	if request.Namespace != request.Cluster.Namespace {

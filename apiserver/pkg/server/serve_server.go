@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 	eventsv1 "k8s.io/api/events/v1"
@@ -45,7 +46,11 @@ func (s *RayServiceServer) CreateRayService(ctx context.Context, request *api.Cr
 	if err != nil {
 		klog.Warningf("failed to get rayService's event, service: %s/%s, err: %v", rayService.Namespace, rayService.Name, err)
 	}
-	return model.FromCrdToAPIService(rayService, events), nil
+	apiService := model.FromCrdToAPIService(rayService, events)
+	if apiService == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert ray service %s/%s", rayService.Namespace, rayService.Name), "Failed to convert ray service (%s/%s)", rayService.Namespace, rayService.Name)
+	}
+	return apiService, nil
 }
 
 func (s *RayServiceServer) UpdateRayService(ctx context.Context, request *api.UpdateRayServiceRequest) (*api.RayService, error) {
@@ -62,7 +67,11 @@ func (s *RayServiceServer) UpdateRayService(ctx context.Context, request *api.Up
 	if err != nil {
 		klog.Warningf("failed to get rayService's event, service: %s/%s, err: %v", rayService.Namespace, rayService.Name, err)
 	}
-	return model.FromCrdToAPIService(rayService, events), nil
+	apiService := model.FromCrdToAPIService(rayService, events)
+	if apiService == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert ray service %s/%s", rayService.Namespace, rayService.Name), "Failed to convert ray service (%s/%s)", rayService.Namespace, rayService.Name)
+	}
+	return apiService, nil
 }
 
 func (s *RayServiceServer) GetRayService(ctx context.Context, request *api.GetRayServiceRequest) (*api.RayService, error) {
@@ -81,7 +90,11 @@ func (s *RayServiceServer) GetRayService(ctx context.Context, request *api.GetRa
 	if err != nil {
 		klog.Warningf("failed to get rayService's event, service: %s/%s, err: %v", service.Namespace, service.Name, err)
 	}
-	return model.FromCrdToAPIService(service, events), nil
+	apiService := model.FromCrdToAPIService(service, events)
+	if apiService == nil {
+		return nil, util.NewInternalServerError(fmt.Errorf("failed to convert ray service %s/%s", service.Namespace, service.Name), "Failed to convert ray service (%s/%s)", service.Namespace, service.Name)
+	}
+	return apiService, nil
 }
 
 func (s *RayServiceServer) ListRayServices(ctx context.Context, request *api.ListRayServicesRequest) (*api.ListRayServicesResponse, error) {
@@ -171,6 +184,9 @@ func ValidateCreateServiceRequest(request *api.CreateRayServiceRequest) error {
 }
 
 func ValidateUpdateServiceRequest(request *api.UpdateRayServiceRequest) error {
+	if request == nil {
+		return util.NewInvalidInputError("A non-nil request is expected.")
+	}
 	if request.Name == "" {
 		return util.NewInvalidInputError("Name is empty. Please specify a valid value.")
 	}
