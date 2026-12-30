@@ -1,10 +1,16 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,13 +34,7 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		cmd := exec.CommandContext(ctx, "kubectl", "ray", "session", "--namespace", namespace, "raycluster-kuberay")
-		// Set the command to run in a new process group
-		// This is necessary to ensure that the signal is sent to all child processes
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-		err := cmd.Start()
-		Expect(err).NotTo(HaveOccurred())
+		cmd, dashboardURLCh := startSessionWithDashboardURL(ctx, namespace, "raycluster-kuberay")
 		// Make sure we kill the whole process group, even if the test is failure
 		defer cleanUpCmdProcessAndCheckPortForwarding(cmd)
 
@@ -43,11 +43,21 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 			done <- cmd.Wait()
 		}()
 
-		// Send a request to localhost:8265, it should succeed
-		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
-			return err
-		}, 3*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+		dashboardURL := waitForDashboardURL(dashboardURLCh)
+		httpClient := newLocalhostLoopbackClient()
+
+		// Send a request to the per-resource dashboard URL, it should succeed
+		Eventually(func(g Gomega) {
+			status, err := httpGetStatus(ctx, httpClient, dashboardURL)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(status).To(Equal(http.StatusOK))
+		}, 10*time.Second, 500*time.Millisecond).Should(Succeed())
+
+		// Requests with bare localhost Host should be rejected with 421 Misdirected Request
+		status, err := httpGetStatus(ctx, httpClient, "http://localhost:8265")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status).To(Equal(http.StatusMisdirectedRequest))
+
 		pgid, err := syscall.Getpgid(cmd.Process.Pid)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -73,24 +83,20 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		sessionCmd := exec.CommandContext(ctx, "kubectl", "ray", "session", "--namespace", namespace, "raycluster-kuberay")
-		// Set the command to run in a new process group
-		// This is necessary to ensure that the signal is sent to all child processes
-		sessionCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		sessionCmd.Stdout = GinkgoWriter
-		sessionCmd.Stderr = GinkgoWriter
-		err := sessionCmd.Start()
-		Expect(err).NotTo(HaveOccurred())
-
+		sessionCmd, dashboardURLCh := startSessionWithDashboardURL(ctx, namespace, "raycluster-kuberay")
 		// Make sure we kill the whole process group, even if the test is failure
 		defer cleanUpCmdProcessAndCheckPortForwarding(sessionCmd)
 		GinkgoWriter.Printf("[%s] session started pid=%d namespace=%s\n", time.Now().Format(time.RFC3339Nano), sessionCmd.Process.Pid, namespace)
 
-		// Send a request to localhost:8265, it should succeed
-		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
-			return err
-		}, 3*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+		dashboardURL := waitForDashboardURL(dashboardURLCh)
+		httpClient := newLocalhostLoopbackClient()
+
+		// Send a request to the per-resource dashboard URL, it should succeed
+		Eventually(func(g Gomega) {
+			status, err := httpGetStatus(ctx, httpClient, dashboardURL)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(status).To(Equal(http.StatusOK))
+		}, 10*time.Second, 500*time.Millisecond).Should(Succeed())
 
 		// Get the current head pod name
 		cmd := exec.Command("kubectl", "get", "--namespace", namespace, "raycluster/raycluster-kuberay", "-o", "jsonpath={.status.head.podName}")
@@ -130,11 +136,12 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 		}, 180*time.Second, 1*time.Second).Should(Succeed())
 		GinkgoWriter.Printf("[%s] replacement head pod ready=%q\n", time.Now().Format(time.RFC3339Nano), newPodName)
 
-		// Send a request to localhost:8265, it should succeed
-		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
-			return err
-		}, 60*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+		// Send a request to the per-resource dashboard URL, it should succeed
+		Eventually(func(g Gomega) {
+			status, err := httpGetStatus(ctx, httpClient, dashboardURL)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(status).To(Equal(http.StatusOK))
+		}, 60*time.Second, 500*time.Millisecond).Should(Succeed())
 	})
 
 	It("should not succeed", func() {
@@ -148,17 +155,11 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 		Expect(output).ToNot(ContainElements("fakeclustername"))
 	})
 
-	It("should not leak the port-forward child when only the session PID is signaled", func() {
+	It("should stop forwarding cleanly when only the session PID is signaled", func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		cmd := exec.CommandContext(ctx, "kubectl", "ray", "session", "--namespace", namespace, "raycluster-kuberay")
-		// Run in its own process group so the deferred cleanup can kill the group
-		// without signaling the test process itself.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-		err := cmd.Start()
-		Expect(err).NotTo(HaveOccurred())
+		cmd, dashboardURLCh := startSessionWithDashboardURL(ctx, namespace, "raycluster-kuberay")
 		defer cleanUpCmdProcessAndCheckPortForwarding(cmd)
 
 		done := make(chan error, 1)
@@ -166,13 +167,17 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 			done <- cmd.Wait()
 		}()
 
-		Eventually(func() error {
-			_, err := exec.CommandContext(ctx, "curl", "http://localhost:8265").CombinedOutput()
-			return err
-		}, 30*time.Second, 500*time.Millisecond).ShouldNot(HaveOccurred())
+		dashboardURL := waitForDashboardURL(dashboardURLCh)
+		httpClient := newLocalhostLoopbackClient()
+
+		Eventually(func(g Gomega) {
+			status, err := httpGetStatus(ctx, httpClient, dashboardURL)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(status).To(Equal(http.StatusOK))
+		}, 30*time.Second, 500*time.Millisecond).Should(Succeed())
 
 		// Signal the session PID only, not the process group.
-		err = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+		err := syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
 		Expect(err).NotTo(HaveOccurred())
 
 		select {
@@ -182,6 +187,102 @@ var _ = Describe("Calling ray plugin `session` command", Ordered, func() {
 		}
 	})
 })
+
+type dashboardURLWriter struct {
+	ch   chan string
+	buf  bytes.Buffer
+	mu   sync.Mutex
+	sent bool
+}
+
+func (w *dashboardURLWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sent {
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	for {
+		line, err := w.buf.ReadString('\n')
+		if err != nil {
+			// Incomplete line; put it back and wait for the next Write.
+			w.buf.WriteString(line)
+			break
+		}
+		if rawURL, ok := strings.CutPrefix(strings.TrimSpace(line), "Ray Dashboard: "); ok {
+			w.ch <- rawURL
+			w.sent = true
+			close(w.ch)
+			w.buf.Reset()
+			break
+		}
+	}
+	return len(p), nil
+}
+
+func startSessionWithDashboardURL(ctx context.Context, namespace, resource string) (*exec.Cmd, <-chan string) {
+	GinkgoHelper()
+	cmd := exec.CommandContext(ctx, "kubectl", "ray", "session", "--namespace", namespace, resource)
+	// Run in its own process group so the deferred cleanup can kill the group
+	// without signaling the test process itself.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	watcher := &dashboardURLWriter{ch: make(chan string, 1)}
+	cmd.Stdout = io.MultiWriter(GinkgoWriter, watcher)
+	cmd.Stderr = GinkgoWriter
+
+	err := cmd.Start()
+	Expect(err).NotTo(HaveOccurred())
+	return cmd, watcher.ch
+}
+
+func waitForDashboardURL(ch <-chan string) string {
+	GinkgoHelper()
+	var dashboardURL string
+	Eventually(ch, 30*time.Second, 100*time.Millisecond).Should(Receive(&dashboardURL))
+	parsed, err := url.Parse(dashboardURL)
+	Expect(err).NotTo(HaveOccurred())
+	host := parsed.Hostname()
+	Expect(host).To(HaveSuffix(".localhost"))
+	Expect(host).NotTo(Equal("localhost"))
+	return dashboardURL
+}
+
+// newLocalhostLoopbackClient resolves localhost and *.localhost directly to loopback
+// so tests do not depend on the container's OS DNS configuration.
+func newLocalhostLoopbackClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err == nil && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
+					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+					if dialErr == nil {
+						return conn, nil
+					}
+					return dialer.DialContext(ctx, network, net.JoinHostPort("::1", port))
+				}
+				return dialer.DialContext(ctx, network, addr)
+			},
+		},
+	}
+}
+
+func httpGetStatus(ctx context.Context, client *http.Client, targetURL string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	return resp.StatusCode, nil
+}
 
 func cleanUpCmdProcessAndCheckPortForwarding(cmd *exec.Cmd) {
 	pgid, _ := syscall.Getpgid(cmd.Process.Pid)
