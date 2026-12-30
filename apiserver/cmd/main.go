@@ -18,14 +18,13 @@ import (
 	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/rs/cors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
-	"google.golang.org/protobuf/encoding/protojson"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
+	kuberayHTTP "github.com/ray-project/kuberay/apiserver/pkg/http"
 	"github.com/ray-project/kuberay/apiserver/pkg/interceptor"
 	"github.com/ray-project/kuberay/apiserver/pkg/manager"
 	"github.com/ray-project/kuberay/apiserver/pkg/server"
@@ -131,18 +130,7 @@ func startHttpProxy() {
 	defer cancel()
 
 	// Create gRPC HTTP MUX and register services.
-	runtimeMux := runtime.NewServeMux(
-		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{
-			MarshalOptions: protojson.MarshalOptions{
-				UseProtoNames:  false,
-				UseEnumNumbers: true,
-			},
-			UnmarshalOptions: protojson.UnmarshalOptions{
-				DiscardUnknown: true,
-			},
-		}),
-		runtime.WithErrorHandler(runtime.DefaultHTTPErrorHandler),
-	)
+	runtimeMux := kuberayHTTP.NewRuntimeServeMux()
 	// Register endpoints
 	registerHttpHandlerFromEndpoint(ctx, api.RegisterClusterServiceHandlerFromEndpoint, "ClusterService", runtimeMux)
 	registerHttpHandlerFromEndpoint(ctx, api.RegisterComputeTemplateServiceHandlerFromEndpoint, "ComputeTemplateService", runtimeMux)
@@ -151,22 +139,12 @@ func startHttpProxy() {
 	registerHttpHandlerFromEndpoint(ctx, api.RegisterRayJobSubmissionServiceHandlerFromEndpoint, "RayJobSubmissionService", runtimeMux)
 
 	// Create a top level mux to include both Http gRPC servers and other endpoints like metrics
-	var corsHandler func(http.Handler) http.Handler
 	if *corsAllowOrigin != "" {
 		klog.Info("Enabling CORS with Access-Control-Allow-Origin:", *corsAllowOrigin)
-		c := cors.New(cors.Options{
-			AllowedOrigins: []string{*corsAllowOrigin},
-			AllowedMethods: []string{
-				http.MethodGet, http.MethodPost,
-				http.MethodPut, http.MethodPatch,
-				http.MethodDelete, http.MethodOptions,
-			},
-		})
-		corsHandler = c.Handler
 	} else {
 		klog.Info("Access-Control-Allow-Origin not set, CORS is disabled.")
-		corsHandler = func(h http.Handler) http.Handler { return h }
 	}
+	crossOriginMiddleware := kuberayHTTP.NewCrossOriginMiddleware(*corsAllowOrigin)
 
 	var topMux *http.ServeMux
 	if *enableAPIServerV2 {
@@ -177,7 +155,6 @@ func startHttpProxy() {
 
 		muxConfig := apiserversdk.MuxConfig{
 			KubernetesConfig: kubernetesConfig,
-			Middleware:       corsHandler, // Always set, even if it's a no-op
 		}
 		clientManager := manager.NewClientManager()
 		topMux, err = apiserversdk.NewMux(muxConfig, &clientManager)
@@ -188,8 +165,7 @@ func startHttpProxy() {
 		topMux = http.NewServeMux()
 	}
 
-	// Always wrap the runtimeMux with the CORS handler (no-op if not enabled)
-	topMux.Handle("/", corsHandler(runtimeMux))
+	topMux.Handle("/", kuberayHTTP.RequireJSONContentType(runtimeMux))
 
 	topMux.Handle("/metrics", promhttp.Handler())
 	topMux.HandleFunc("/swagger/", serveSwaggerFile)
@@ -199,7 +175,7 @@ func startHttpProxy() {
 	// Create a custom HTTP server with timeouts.
 	srv := &http.Server{
 		Addr:         *httpPortFlag,
-		Handler:      topMux,
+		Handler:      crossOriginMiddleware(topMux),
 		ReadTimeout:  0, // No timeout
 		WriteTimeout: 0, // No timeout
 		IdleTimeout:  0, // No timeout
