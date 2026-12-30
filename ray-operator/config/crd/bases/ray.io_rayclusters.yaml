@@ -9694,6 +9694,44 @@ spec:
               minWorkerReplicas:
                 format: int32
                 type: integer
+              multiHostReplicaStatuses:
+                items:
+                  properties:
+                    expectedHosts:
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    groupName:
+                      minLength: 1
+                      type: string
+                    phase:
+                      enum:
+                      - Provisioning
+                      - Active
+                      - Deleting
+                      type: string
+                    replicaIndex:
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    replicaName:
+                      minLength: 1
+                      type: string
+                    startTime:
+                      format: date-time
+                      nullable: true
+                      type: string
+                  required:
+                  - expectedHosts
+                  - groupName
+                  - phase
+                  - replicaIndex
+                  - replicaName
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - replicaName
+                x-kubernetes-list-type: map
               observedGeneration:
                 format: int64
                 type: integer

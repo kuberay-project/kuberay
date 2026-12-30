@@ -224,7 +224,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 				// The nonready RayCluster status should be reflected in the RayJob's status.
 				// Breaking from the switch statement will drop directly to the status update code
 				// and return a default requeue duration and no error.
-				rayJobInstance.Status.RayClusterStatus = rayClusterInstance.Status
+				rayJobInstance.Status.RayClusterStatus = utils.SanitizeRayClusterStatusForEmbedding(rayClusterInstance.Status)
 				break
 			}
 
@@ -362,7 +362,7 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		}
 
 		// Always update RayClusterStatus along with JobStatus and JobDeploymentStatus updates.
-		rayJobInstance.Status.RayClusterStatus = rayClusterInstance.Status
+		rayJobInstance.Status.RayClusterStatus = utils.SanitizeRayClusterStatusForEmbedding(rayClusterInstance.Status)
 		rayJobInstance.Status.JobStatus = jobInfo.JobStatus
 		rayJobInstance.Status.JobDeploymentStatus = jobDeploymentStatus
 		rayJobInstance.Status.Reason = reason

@@ -61,6 +61,10 @@ type RayClusterStatusApplyConfiguration struct {
 	// observedGeneration is the most recent generation observed for this RayCluster. It corresponds to the
 	// RayCluster's generation, which is updated on mutation by the API Server.
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
+	// MultiHostReplicaStatuses is controller-managed and tracks lifecycle phases for multi-host
+	// worker replicas (NumOfHosts > 1) when the RayMultiHostIndexing feature gate is enabled.
+	// It is intentionally omitted when RayClusterStatus is embedded in RayJob or RayService status.
+	MultiHostReplicaStatuses []MultiHostReplicaStatusApplyConfiguration `json:"multiHostReplicaStatuses,omitempty"`
 }
 
 // RayClusterStatusApplyConfiguration constructs a declarative configuration of the RayClusterStatus type for use with
@@ -219,5 +223,18 @@ func (b *RayClusterStatusApplyConfiguration) WithMaxWorkerReplicas(value int32) 
 // If called multiple times, the ObservedGeneration field is set to the value of the last call.
 func (b *RayClusterStatusApplyConfiguration) WithObservedGeneration(value int64) *RayClusterStatusApplyConfiguration {
 	b.ObservedGeneration = &value
+	return b
+}
+
+// WithMultiHostReplicaStatuses adds the given value to the MultiHostReplicaStatuses field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the MultiHostReplicaStatuses field.
+func (b *RayClusterStatusApplyConfiguration) WithMultiHostReplicaStatuses(values ...*MultiHostReplicaStatusApplyConfiguration) *RayClusterStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithMultiHostReplicaStatuses")
+		}
+		b.MultiHostReplicaStatuses = append(b.MultiHostReplicaStatuses, *values[i])
+	}
 	return b
 }
