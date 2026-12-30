@@ -3917,6 +3917,101 @@ func TestReconcileHTTPRouteRecreatesOnParentRefsChange(t *testing.T) {
 		assert.True(t, errors.IsAlreadyExists(err))
 	})
 
+	t.Run("finalizer-backed HTTPRoute deletes once and waits until gone before recreating", func(t *testing.T) {
+		rs := newRS(&rayv1.GatewayReference{Name: "gw-b", Namespace: "team-a"})
+		existing := newExistingRoute(rs, baseRef)
+		existing.Finalizers = []string{"example.com/keep"}
+		var deletes, creates int
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+			WithRuntimeObjects(rs, activeCluster, gwA, gwB, existing).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					return c.Delete(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					creates++
+					obj.SetUID("new-uid")
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+		recorder := events.NewFakeRecorder(10)
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: recorder}
+		key := types.NamespacedName{Name: existing.Name, Namespace: existing.Namespace}
+
+		got, err := r.reconcileHTTPRoute(ctx, rs, false)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		assert.Equal(t, 1, deletes)
+		assert.Zero(t, creates)
+		assert.Contains(t, <-recorder.Events, string(utils.DeletedHTTPRoute))
+		assert.Empty(t, recorder.Events)
+
+		terminating := &gwv1.HTTPRoute{}
+		require.NoError(t, fakeClient.Get(ctx, key, terminating))
+		assert.False(t, terminating.DeletionTimestamp.IsZero())
+
+		// While terminating, a subsequent reconcile does not re-delete or attempt Create.
+		got, err = r.reconcileHTTPRoute(ctx, rs, false)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		assert.Equal(t, 1, deletes)
+		assert.Zero(t, creates)
+		assert.Empty(t, recorder.Events)
+
+		// Once the finalizer is cleared and the object is purged, the next reconcile recreates it.
+		terminating.Finalizers = nil
+		require.NoError(t, fakeClient.Update(ctx, terminating))
+
+		got, err = r.reconcileHTTPRoute(ctx, rs, false)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, 1, deletes)
+		assert.Equal(t, 1, creates)
+		assert.Equal(t, types.UID("new-uid"), got.UID)
+		assert.True(t, metav1.IsControlledBy(got, rs))
+		assert.Contains(t, <-recorder.Events, string(utils.CreatedHTTPRoute))
+	})
+
+	t.Run("NotFound on delete recreates immediately even if cached route had finalizer", func(t *testing.T) {
+		rs := newRS(&rayv1.GatewayReference{Name: "gw-b", Namespace: "team-a"})
+		existing := newExistingRoute(rs, baseRef)
+		existing.Finalizers = []string{"example.com/keep"}
+		var deletes, creates int
+		fakeClient := clientFake.NewClientBuilder().WithScheme(newScheme).
+			WithRuntimeObjects(rs, activeCluster, gwA, gwB, existing).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+					deletes++
+					stored := &gwv1.HTTPRoute{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), stored); err == nil {
+						stored.Finalizers = nil
+						if err := c.Update(ctx, stored); err != nil {
+							return err
+						}
+						if err := c.Delete(ctx, stored); err != nil && !errors.IsNotFound(err) {
+							return err
+						}
+					}
+					return errors.NewNotFound(schema.GroupResource{Group: gwv1.GroupName, Resource: "httproutes"}, obj.GetName())
+				},
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					creates++
+					obj.SetUID("new-uid")
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+		r := &RayServiceReconciler{Client: fakeClient, Scheme: newScheme, Recorder: events.NewFakeRecorder(10)}
+
+		got, err := r.reconcileHTTPRoute(ctx, rs, false)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, 1, deletes)
+		assert.Equal(t, 1, creates)
+		assert.Equal(t, types.UID("new-uid"), got.UID)
+		assert.True(t, metav1.IsControlledBy(got, rs))
+	})
+
 	t.Run("weight-only change updates in place without deleting", func(t *testing.T) {
 		rs := newRS(&rayv1.GatewayReference{Name: "gw-a", Namespace: "team-a", SectionName: "http", Port: new(int32(80))})
 		rs.Status.PendingServiceStatus = rayv1.RayServiceStatus{

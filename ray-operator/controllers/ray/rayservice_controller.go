@@ -1258,6 +1258,10 @@ func (r *RayServiceReconciler) reconcileHTTPRoute(ctx context.Context, rayServic
 
 	// Recreate the HTTPRoute when ParentRefs change so the route starts with a fresh creation lifecycle.
 	if !utils.IsHTTPRouteParentRefsEqual(existingHTTPRoute.Spec.ParentRefs, desiredHTTPRoute.Spec.ParentRefs, rayServiceInstance.Namespace) {
+		if !existingHTTPRoute.DeletionTimestamp.IsZero() {
+			logger.Info("Waiting for existing HTTPRoute deletion to complete before recreating", "name", existingHTTPRoute.Name)
+			return nil, nil
+		}
 		logger.Info("Recreating existing HTTPRoute because ParentRefs changed", "name", desiredHTTPRoute.Name)
 		if err := ctrl.SetControllerReference(rayServiceInstance, desiredHTTPRoute, r.Scheme); err != nil {
 			return nil, err
@@ -1269,6 +1273,10 @@ func (r *RayServiceReconciler) reconcileHTTPRoute(ctx context.Context, rayServic
 			}
 		} else {
 			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeNormal, string(utils.DeletedHTTPRoute), string(utils.DeleteAction), "Deleted the HTTPRoute %s/%s", existingHTTPRoute.Namespace, existingHTTPRoute.Name)
+			if len(existingHTTPRoute.Finalizers) > 0 {
+				logger.Info("Waiting for existing HTTPRoute with finalizers to finish deleting before recreating", "name", existingHTTPRoute.Name)
+				return nil, nil
+			}
 		}
 		if err := r.Create(ctx, desiredHTTPRoute); err != nil {
 			r.Recorder.Eventf(rayServiceInstance, nil, corev1.EventTypeWarning, string(utils.FailedToCreateHTTPRoute), string(utils.CreateAction), "Failed to create the HTTPRoute for RayService %s/%s: %v", desiredHTTPRoute.Namespace, desiredHTTPRoute.Name, err)
