@@ -4,15 +4,18 @@ import (
 	errstd "errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata" // For RayCronJob time zone support
+	"unicode"
 
 	"github.com/robfig/cron/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/utils/ptr"
@@ -1218,4 +1221,196 @@ func validateWorkerGroupPriority(workerGroup rayv1.WorkerGroupSpec, spec *rayv1.
 	}
 
 	return fmt.Errorf("worker group %s: priority is set to %d, but autoscaler v2 is not enabled. Priority is only supported with autoscaler v2 enabled", workerGroup.GroupName, *priority)
+}
+
+// ValidateIngressConfig validates operator-level Ingress and Route allow-list settings.
+func ValidateIngressConfig(allowedAnnotations, allowedClasses []string, hostPattern string) error {
+	for _, entry := range allowedAnnotations {
+		if entry == "*" {
+			continue
+		}
+		if entry == "" {
+			return errstd.New("allowedIngressAnnotations entry must not be empty")
+		}
+		if errs := validation.IsQualifiedName(entry); len(errs) > 0 {
+			return fmt.Errorf("allowedIngressAnnotations entry %q: %s", entry, strings.Join(errs, "; "))
+		}
+	}
+	for _, entry := range allowedClasses {
+		if entry == "*" {
+			continue
+		}
+		if entry == "" {
+			return errstd.New("allowedIngressClasses entry must not be empty")
+		}
+		if errs := validation.IsDNS1123Subdomain(entry); len(errs) > 0 {
+			return fmt.Errorf("allowedIngressClasses entry %q: %s", entry, strings.Join(errs, "; "))
+		}
+	}
+	return ValidateIngressHostPattern(hostPattern)
+}
+
+// ValidateIngressHostPattern validates the operator-level allowedIngressHostPattern value.
+func ValidateIngressHostPattern(hostPattern string) error {
+	if hostPattern == "" || hostPattern == "*" {
+		return nil
+	}
+	for _, r := range hostPattern {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("allowedIngressHostPattern %q must not contain whitespace or control characters", hostPattern)
+		}
+		if unicode.IsUpper(r) {
+			return fmt.Errorf("allowedIngressHostPattern %q must be lowercase", hostPattern)
+		}
+	}
+	candidate := strings.TrimPrefix(hostPattern, "*.")
+	if strings.Contains(candidate, "*") {
+		return fmt.Errorf("allowedIngressHostPattern %q may only use '*' as the full pattern or a single leading '*.'", hostPattern)
+	}
+	expanded := strings.ReplaceAll(candidate, "{namespace}", "ns")
+	expanded = strings.ReplaceAll(expanded, "{name}", "name")
+	if strings.ContainsAny(expanded, "{}") {
+		return fmt.Errorf("allowedIngressHostPattern %q only supports {namespace} and {name} placeholders", hostPattern)
+	}
+	if errs := validation.IsDNS1123Subdomain(expanded); len(errs) > 0 {
+		return fmt.Errorf("allowedIngressHostPattern %q: %s", hostPattern, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// FilterIngressAnnotations returns a copy of annotations containing only keys allowed by the
+// operator allow-list (or all keys when allowed contains "*"). When excludeIngressClass is true,
+// kubernetes.io/ingress.class is always omitted. Returns nil when no annotations remain.
+func FilterIngressAnnotations(annotations map[string]string, allowed []string, excludeIngressClass bool) map[string]string {
+	if len(annotations) == 0 || len(allowed) == 0 {
+		return nil
+	}
+	allowAll := slices.Contains(allowed, "*")
+	var allowedSet sets.Set[string]
+	if !allowAll {
+		allowedSet = sets.New(allowed...)
+	}
+	var filtered map[string]string
+	for key, value := range annotations {
+		if excludeIngressClass && key == IngressClassAnnotationKey {
+			continue
+		}
+		if !allowAll && !allowedSet.Has(key) {
+			continue
+		}
+		if filtered == nil {
+			filtered = make(map[string]string)
+		}
+		filtered[key] = value
+	}
+	return filtered
+}
+
+// ValidateIngressForPolicy checks a RayCluster's Kubernetes Ingress class, path, host, and TLS
+// host values against the operator's allowedIngressClasses and allowedIngressHostPattern settings.
+func ValidateIngressForPolicy(cluster *rayv1.RayCluster, allowedClasses []string, hostPattern string) error {
+	className, hasClass := cluster.Annotations[IngressClassAnnotationKey]
+	if hasClass && className == "" {
+		return errstd.New("annotation kubernetes.io/ingress.class must not be empty")
+	}
+	if !slices.Contains(allowedClasses, "*") {
+		if len(allowedClasses) == 0 {
+			return errstd.New("no ingress classes are allowed; configure --allowed-ingress-classes")
+		}
+		if !hasClass {
+			return errstd.New("annotation kubernetes.io/ingress.class is required by operator configuration")
+		}
+		if !slices.Contains(allowedClasses, className) {
+			return fmt.Errorf("ingress class %q is not in allowedIngressClasses", className)
+		}
+	}
+
+	ingressOptions := cluster.Spec.HeadGroupSpec.IngressOptions
+	if ingressOptions != nil && ingressOptions.Path != nil {
+		if err := validateIngressPath(*ingressOptions.Path); err != nil {
+			return err
+		}
+	}
+
+	if hostPattern == "" {
+		return errstd.New("no ingress host pattern is configured; configure --allowed-ingress-host-pattern")
+	}
+	if hostPattern == "*" {
+		if ingressOptions == nil {
+			return nil
+		}
+		if ingressOptions.Host != nil && hasControlOrSpace(*ingressOptions.Host) {
+			return fmt.Errorf("ingressOptions.host %q must not contain whitespace or control characters", *ingressOptions.Host)
+		}
+		for i, tls := range ingressOptions.TLS {
+			for j, host := range tls.Hosts {
+				if host == "" {
+					return fmt.Errorf("ingressOptions.tls[%d].hosts[%d] must not be empty", i, j)
+				}
+				if hasControlOrSpace(host) {
+					return fmt.Errorf("ingressOptions.tls[%d].hosts[%d] %q must not contain whitespace or control characters", i, j, host)
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := ValidateIngressHostPattern(hostPattern); err != nil {
+		return err
+	}
+	if ingressOptions == nil || ingressOptions.Host == nil || *ingressOptions.Host == "" {
+		return fmt.Errorf("ingressOptions.host is required to match allowed host pattern %q", hostPattern)
+	}
+	expanded := strings.ReplaceAll(hostPattern, "{namespace}", cluster.Namespace)
+	expanded = strings.ReplaceAll(expanded, "{name}", cluster.Name)
+	if err := matchIngressHost(*ingressOptions.Host, expanded); err != nil {
+		return fmt.Errorf("ingressOptions.host %w (pattern %q)", err, hostPattern)
+	}
+	for i, tls := range ingressOptions.TLS {
+		for j, host := range tls.Hosts {
+			if err := matchIngressHost(host, expanded); err != nil {
+				return fmt.Errorf("ingressOptions.tls[%d].hosts[%d] %w (pattern %q)", i, j, err, hostPattern)
+			}
+		}
+	}
+	return nil
+}
+
+func validateIngressPath(path string) error {
+	if path == "" {
+		return errstd.New("ingressOptions.path must not be empty")
+	}
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("ingressOptions.path %q must start with '/'", path)
+	}
+	if hasControlOrSpace(path) {
+		return fmt.Errorf("ingressOptions.path %q must not contain whitespace or control characters", path)
+	}
+	return nil
+}
+
+func matchIngressHost(host, expandedPattern string) error {
+	if errs := validation.IsDNS1123Subdomain(host); len(errs) > 0 {
+		return fmt.Errorf("%q is not a valid hostname: %s", host, strings.Join(errs, "; "))
+	}
+	if rest, isWildcard := strings.CutPrefix(expandedPattern, "*."); isWildcard {
+		suffix := "." + rest
+		if len(host) <= len(suffix) || !strings.HasSuffix(host, suffix) {
+			return fmt.Errorf("%q does not match allowed host pattern", host)
+		}
+		return nil
+	}
+	if host != expandedPattern {
+		return fmt.Errorf("%q does not match allowed host pattern", host)
+	}
+	return nil
+}
+
+func hasControlOrSpace(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }

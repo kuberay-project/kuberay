@@ -574,3 +574,69 @@ tests:
       - equal:
           path: spec.template.spec.volumes[?(@.name=="cert")].secret.secretName
           value: kuberay-operator-webhook-server-cert
+
+  - it: Should not include ingress creation flags by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--enable-ingress-creation=true"
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--enable-ingress-creation=false"
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-annotations="
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-classes="
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-host-pattern="
+
+  - it: Should include ingress creation flags when configured (command-line mode)
+    set:
+      enableIngressCreation: true
+      allowedIngressAnnotations:
+        - nginx.ingress.kubernetes.io/rewrite-target
+        - nginx.ingress.kubernetes.io/ssl-redirect
+      allowedIngressClasses:
+        - nginx
+        - internal
+      allowedIngressHostPattern: "*.{namespace}.example.com"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--enable-ingress-creation=true"
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-annotations=nginx.ingress.kubernetes.io/rewrite-target,nginx.ingress.kubernetes.io/ssl-redirect"
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-classes=nginx,internal"
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-host-pattern=*.{namespace}.example.com"
+
+  - it: Should not include ingress creation flags when configuration is enabled (ConfigMap mode)
+    set:
+      configuration:
+        enabled: true
+      enableIngressCreation: true
+      allowedIngressAnnotations:
+        - nginx.ingress.kubernetes.io/ssl-redirect
+      allowedIngressClasses:
+        - nginx
+      allowedIngressHostPattern: "*.{namespace}.example.com"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--enable-ingress-creation=true"
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-annotations=nginx.ingress.kubernetes.io/ssl-redirect"
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-classes=nginx"
+      - notContains:
+          path: spec.template.spec.containers[?(@.name=="kuberay-operator")].args
+          content: "--allowed-ingress-host-pattern=*.{namespace}.example.com"

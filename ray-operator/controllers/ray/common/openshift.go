@@ -4,8 +4,6 @@
 package common
 
 import (
-	"maps"
-
 	routev1 "github.com/openshift/api/route/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -16,7 +14,7 @@ import (
 
 // BuildRouteForHeadService Builds the Route (OpenShift) for head service dashboard.
 // This is used to expose dashboard and remote submit service apis or external traffic.
-func BuildRouteForHeadService(cluster rayv1.RayCluster) (*routev1.Route, error) {
+func BuildRouteForHeadService(cluster rayv1.RayCluster, allowedAnnotations []string) (*routev1.Route, error) {
 	labels := map[string]string{
 		utils.RayClusterLabelKey:                cluster.Name,
 		utils.RayIDLabelKey:                     utils.CheckLabel(utils.GenerateIdentifier(cluster.Name, rayv1.HeadNode)),
@@ -24,10 +22,8 @@ func BuildRouteForHeadService(cluster rayv1.RayCluster) (*routev1.Route, error) 
 		utils.KubernetesCreatedByLabelKey:       utils.ComponentName,
 	}
 
-	// Copy other configurations from cluster annotations to provide a generic way
-	// for user to customize their route settings.
-	annotation := map[string]string{}
-	maps.Copy(annotation, cluster.Annotations)
+	// Copy only operator-allowed cluster annotations onto the Route.
+	annotation := utils.FilterIngressAnnotations(cluster.Annotations, allowedAnnotations, false)
 
 	servicePorts := getServicePorts(cluster)
 	dashboardPort := utils.DefaultDashboardPort

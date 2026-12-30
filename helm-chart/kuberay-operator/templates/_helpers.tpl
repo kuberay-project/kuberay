@@ -92,6 +92,15 @@ true
 {{- end -}}
 {{- end }}
 
+{{/*
+Whether operator-managed Ingress and OpenShift Route creation is enabled.
+*/}}
+{{- define "kuberay.ingressCreationEnabled" -}}
+{{- if .Values.enableIngressCreation -}}
+true
+{{- end -}}
+{{- end }}
+
 {{- /* Names shared by the admission webhook templates and the Deployment. */ -}}
 {{- define "kuberay-operator.webhook.serviceName" -}}
 {{- include "kuberay-operator.fullname" . -}}-webhook
@@ -344,6 +353,7 @@ rules:
   verbs:
   - create
   - patch
+{{- if .enableIngressCreation }}
 - apiGroups:
   - extensions
   - networking.k8s.io
@@ -357,6 +367,7 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
@@ -369,6 +380,7 @@ rules:
   - list
   - update
   - watch
+{{- if .enableIngressCreation }}
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -377,6 +389,7 @@ rules:
   - get
   - list
   - watch
+{{- end }}
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -444,6 +457,7 @@ rules:
   - list
   - update
   - watch
+{{- if .enableIngressCreation }}
 - apiGroups:
   - route.openshift.io
   resources:
@@ -456,6 +470,7 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
 {{- if .kubernetesWASEnabled }}
 - apiGroups:
   - scheduling.k8s.io

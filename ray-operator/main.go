@@ -82,6 +82,10 @@ func main() {
 	var nodeEventForwarderReasons string
 	var nodeEventForwarderTypes string
 	var allowedNodeLabels string
+	var enableIngressCreation bool
+	var allowedIngressAnnotations string
+	var allowedIngressClasses string
+	var allowedIngressHostPattern string
 	var collectorImage string
 
 	// TODO: remove flag-based config once Configuration API graduates to v1.
@@ -127,6 +131,14 @@ func main() {
 		"Comma-separated list of event types to forward (Warning, Normal). Empty means all types.")
 	flag.StringVar(&allowedNodeLabels, "allowed-node-labels", "",
 		"Comma-separated list of node label keys worker groups may deliver as Ray node labels through workerGroupSpecs[].labelRefs. If left empty, every labelRef is rejected.")
+	flag.BoolVar(&enableIngressCreation, "enable-ingress-creation", false,
+		"Enable operator-managed Ingress and OpenShift Route creation and updates when spec.headGroupSpec.enableIngress is true.")
+	flag.StringVar(&allowedIngressAnnotations, "allowed-ingress-annotations", "",
+		"Comma-separated list of exact RayCluster annotation keys copied to operator-managed Ingress and OpenShift Route resources, or '*' to copy all keys (kubernetes.io/ingress.class is always excluded on Ingress). Empty copies no annotations.")
+	flag.StringVar(&allowedIngressClasses, "allowed-ingress-classes", "",
+		"Comma-separated list of exact IngressClass names allowed in kubernetes.io/ingress.class for operator-managed Kubernetes Ingresses, or '*' to allow any class (including omitted class). Empty disallows all Kubernetes Ingresses.")
+	flag.StringVar(&allowedIngressHostPattern, "allowed-ingress-host-pattern", "",
+		"Allowed host pattern for ingressOptions.host and ingressOptions.tls[].hosts on operator-managed Kubernetes Ingresses. Supports exact hosts, {namespace} and {name} placeholders, an optional single leading '*.', or '*' for any host (including omitted host). Empty disallows all Kubernetes Ingresses.")
 	flag.StringVar(&collectorImage, "collector-image", configapi.DefaultCollectorImage,
 		"The image of the History Server collector sidecar injected into Ray Pods. "+
 			"A RayCluster can override it with spec.historyServerOptions.collectorOptions.image.")
@@ -166,6 +178,10 @@ func main() {
 		config.NodeEventForwarder.Reasons = splitCommaSeparated(nodeEventForwarderReasons)
 		config.NodeEventForwarder.Types = splitCommaSeparated(nodeEventForwarderTypes)
 		config.AllowedNodeLabels = splitCommaSeparated(allowedNodeLabels)
+		config.EnableIngressCreation = enableIngressCreation
+		config.AllowedIngressAnnotations = splitCommaSeparatedWithEmpty(allowedIngressAnnotations)
+		config.AllowedIngressClasses = splitCommaSeparatedWithEmpty(allowedIngressClasses)
+		config.AllowedIngressHostPattern = allowedIngressHostPattern
 		config.CollectorImage = collectorImage
 	}
 
@@ -225,6 +241,9 @@ func main() {
 		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
 			exitOnError(fmt.Errorf("allowedNodeLabels entry %q: %s", key, strings.Join(errs, "; ")), "allowedNodeLabels validation failed")
 		}
+	}
+	if err := utils.ValidateIngressConfig(config.AllowedIngressAnnotations, config.AllowedIngressClasses, config.AllowedIngressHostPattern); err != nil {
+		exitOnError(err, "ingress configuration validation failed")
 	}
 
 	if features.Enabled(features.RayServiceIncrementalUpgrade) {
@@ -346,18 +365,22 @@ func main() {
 	exitOnError(err, "unable to detect cluster type (OpenShift vs Kubernetes)")
 
 	rayClusterOptions := ray.RayClusterReconcilerOptions{
-		HeadSidecarContainers:    config.HeadSidecarContainers,
-		WorkerSidecarContainers:  config.WorkerSidecarContainers,
-		IsOpenShift:              isOpenShift,
-		UseIngressOnOpenShift:    utils.ShouldUseIngressOnOpenShift(),
-		RayClusterMetricsManager: rayClusterMetricsManager,
-		BatchSchedulerManager:    batchSchedulerManager,
-		DefaultContainerEnvs:     config.DefaultContainerEnvs,
-		DefaultPodAnnotations:    config.DefaultPodAnnotations,
-		DefaultPodLabels:         config.DefaultPodLabels,
-		AllowedNodeLabels:        config.AllowedNodeLabels,
-		CollectorImage:           config.CollectorImage,
-		CertManagerAvailable:     certManagerAvailable,
+		HeadSidecarContainers:     config.HeadSidecarContainers,
+		WorkerSidecarContainers:   config.WorkerSidecarContainers,
+		IsOpenShift:               isOpenShift,
+		UseIngressOnOpenShift:     utils.ShouldUseIngressOnOpenShift(),
+		RayClusterMetricsManager:  rayClusterMetricsManager,
+		BatchSchedulerManager:     batchSchedulerManager,
+		DefaultContainerEnvs:      config.DefaultContainerEnvs,
+		DefaultPodAnnotations:     config.DefaultPodAnnotations,
+		DefaultPodLabels:          config.DefaultPodLabels,
+		AllowedNodeLabels:         config.AllowedNodeLabels,
+		EnableIngressCreation:     config.EnableIngressCreation,
+		AllowedIngressAnnotations: config.AllowedIngressAnnotations,
+		AllowedIngressClasses:     config.AllowedIngressClasses,
+		AllowedIngressHostPattern: config.AllowedIngressHostPattern,
+		CollectorImage:            config.CollectorImage,
+		CertManagerAvailable:      certManagerAvailable,
 	}
 	exitOnError(ray.NewReconciler(mgr, rayClusterOptions).SetupWithManager(mgr, config.ReconcileConcurrency),
 		"unable to create controller", "controller", "RayCluster")
@@ -473,6 +496,20 @@ func splitCommaSeparated(value string) []string {
 		if item = strings.TrimSpace(item); item != "" {
 			items = append(items, item)
 		}
+	}
+	return items
+}
+
+// splitCommaSeparatedWithEmpty splits a comma-separated flag value into trimmed items,
+// preserving empty entries so startup validation rejects blank elements such as "a,,b".
+// An empty raw value returns nil.
+func splitCommaSeparatedWithEmpty(value string) []string {
+	if value == "" {
+		return nil
+	}
+	items := strings.Split(value, ",")
+	for i, item := range items {
+		items[i] = strings.TrimSpace(item)
 	}
 	return items
 }

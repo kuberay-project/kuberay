@@ -101,4 +101,18 @@ data:
     allowedNodeLabels:
     {{- toYaml .Values.configuration.allowedNodeLabels | nindent 4 }}
     {{- end }}
+    {{- if .Values.enableIngressCreation }}
+    enableIngressCreation: true
+    {{- end }}
+    {{- if .Values.allowedIngressAnnotations }}
+    allowedIngressAnnotations:
+    {{- toYaml .Values.allowedIngressAnnotations | nindent 4 }}
+    {{- end }}
+    {{- if .Values.allowedIngressClasses }}
+    allowedIngressClasses:
+    {{- toYaml .Values.allowedIngressClasses | nindent 4 }}
+    {{- end }}
+    {{- if .Values.allowedIngressHostPattern }}
+    allowedIngressHostPattern: {{ .Values.allowedIngressHostPattern | quote }}
+    {{- end }}
 {{- end }}

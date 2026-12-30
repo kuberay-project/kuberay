@@ -154,6 +154,26 @@ configuration:
   # - topology.kubernetes.io/zone
   allowedNodeLabels: []
 
+# -- Whether the operator creates or updates Ingress or OpenShift Route resources for RayCluster head services
+# when spec.headGroupSpec.enableIngress is true. Also controls whether the corresponding RBAC rules are rendered.
+enableIngressCreation: false
+
+# -- Exact RayCluster metadata annotation keys copied to operator-managed Ingress and OpenShift Route resources,
+# or ["*"] to copy all keys (kubernetes.io/ingress.class is always excluded from Ingress annotations).
+# Empty copies no annotations.
+allowedIngressAnnotations: []
+
+# -- Exact IngressClass names permitted for kubernetes.io/ingress.class on operator-managed Kubernetes Ingresses,
+# or ["*"] to allow any class (including omitted class).
+# Empty disallows all Kubernetes Ingresses when enableIngressCreation is true.
+allowedIngressClasses: []
+
+# -- Allowed host pattern for ingressOptions.host and ingressOptions.tls[].hosts on operator-managed Kubernetes Ingresses.
+# Supports exact hosts, {namespace} and {name} placeholders, an optional single leading "*." (for example,
+# "*.{namespace}.example.com" for namespace-scoped hosts), or "*" to allow any host (including omitted host).
+# Empty disallows all Kubernetes Ingresses when enableIngressCreation is true.
+allowedIngressHostPattern: ""
+
 # Admission webhooks: validating webhooks for RayCluster, RayJob and RayService, and the pod mutating webhooks
 # that deliver node labels to Ray workers (workerGroupSpecs[].labelRefs, NodeLabelDelivery feature gate).
 webhooks:

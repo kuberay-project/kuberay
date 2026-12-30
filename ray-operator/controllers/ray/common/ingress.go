@@ -11,11 +11,11 @@ import (
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 )
 
-const IngressClassAnnotationKey = "kubernetes.io/ingress.class"
+const IngressClassAnnotationKey = utils.IngressClassAnnotationKey
 
 // BuildIngressForHeadService Builds the ingress for head service dashboard.
 // This is used to expose dashboard for external traffic.
-func BuildIngressForHeadService(ctx context.Context, cluster rayv1.RayCluster) (*networkingv1.Ingress, error) {
+func BuildIngressForHeadService(ctx context.Context, cluster rayv1.RayCluster, allowedAnnotations []string) (*networkingv1.Ingress, error) {
 	log := ctrl.LoggerFrom(ctx)
 
 	labels := map[string]string{
@@ -25,19 +25,10 @@ func BuildIngressForHeadService(ctx context.Context, cluster rayv1.RayCluster) (
 		utils.KubernetesCreatedByLabelKey:       utils.ComponentName,
 	}
 
-	// Copy other ingress configurations from cluster annotations to provide a generic way
-	// for user to customize their ingress settings. The `excludeSet` is used to avoid setting
-	// both IngressClassAnnotationKey annotation which is deprecated and `Spec.IngressClassName`
-	// at the same time.
-	excludeSet := map[string]struct{}{
-		IngressClassAnnotationKey: {},
-	}
-	annotation := map[string]string{}
-	for key, value := range cluster.Annotations {
-		if _, ok := excludeSet[key]; !ok {
-			annotation[key] = value
-		}
-	}
+	// Copy only operator-allowed cluster annotations onto the Ingress. Always exclude
+	// IngressClassAnnotationKey so the deprecated annotation is not set alongside
+	// Spec.IngressClassName.
+	annotation := utils.FilterIngressAnnotations(cluster.Annotations, allowedAnnotations, true)
 
 	ingressOptions := cluster.Spec.HeadGroupSpec.IngressOptions
 
