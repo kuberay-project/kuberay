@@ -781,4 +781,126 @@ var _ = Describe("Caller bearer token passthrough", func() {
 		}, nil)
 		Expect(err).To(HaveOccurred())
 	})
+
+	It("does not mutate http.DefaultClient for plain HTTP configs without timeout", func() {
+		origTransport := http.DefaultClient.Transport
+		origTimeout := http.DefaultClient.Timeout
+
+		mux, err := NewMux(MuxConfig{
+			KubernetesConfig: &rest.Config{Host: upstream.URL},
+		}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(mux).ToNot(BeNil())
+		if origTransport == nil {
+			Expect(http.DefaultClient.Transport).To(BeNil())
+		} else {
+			Expect(http.DefaultClient.Transport).To(BeIdenticalTo(origTransport))
+		}
+		Expect(http.DefaultClient.Timeout).To(Equal(origTimeout))
+	})
+
+	It("replaces a typed-nil or service-account ClientManager in passthrough mode", func() {
+		baseCfg := &rest.Config{ //nolint:gosec // test fixture credential used to verify stripping
+			Host:        upstream.URL,
+			BearerToken: "server-sa-credential",
+		}
+		saCM, err := manager.NewClientManagerWithAuthMode(baseCfg, auth.ModeServiceAccount)
+		Expect(err).ToNot(HaveOccurred())
+
+		ctBody := `{"spec":{"headGroupSpec":{"computeTemplate":"team-b-ct","template":{"spec":{"containers":[{"name":"ray-head"}]}}}}}`
+		for _, cm := range []manager.ClientManagerInterface{(*manager.ClientManager)(nil), saCM} {
+			resetSeenAuthHeaders()
+			mux, err := NewMux(MuxConfig{KubernetesConfig: baseCfg}, cm)
+			Expect(err).ToNot(HaveOccurred())
+			srv := httptest.NewServer(mux)
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", strings.NewReader(ctBody))
+			Expect(err).ToNot(HaveOccurred())
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer caller-ct-cred")
+			resp, err := srv.Client().Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			srv.Close()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusOK))
+			Expect(getSeenAuthHeaders()).To(Equal([]string{"Bearer caller-ct-cred", "Bearer caller-ct-cred"}))
+		}
+	})
+
+	It("applies KubernetesConfig.Timeout to the service lookup client in passthrough mode", func() {
+		slowUpstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer slowUpstream.Close()
+
+		mux, err := NewMux(MuxConfig{
+			KubernetesConfig: &rest.Config{
+				Host:    slowUpstream.URL,
+				Timeout: 25 * time.Millisecond,
+			},
+		}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/namespaces/team-b/services/http:head-svc:8265/proxy/", nil)
+		Expect(err).ToNot(HaveOccurred())
+		req.Header.Set("Authorization", "Bearer caller-cred")
+		resp, err := srv.Client().Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusInternalServerError))
+	})
+
+	It("initializes a service-account ClientManager when nil, typed-nil, or passthrough-scoped", func() {
+		baseCfg := &rest.Config{ //nolint:gosec // test fixture credential used to verify service-account mode
+			Host:        upstream.URL,
+			BearerToken: "server-sa-credential",
+		}
+		passthroughCM, err := manager.NewClientManagerWithAuthMode(baseCfg, auth.ModePassthrough)
+		Expect(err).ToNot(HaveOccurred())
+
+		ctBody := `{"spec":{"headGroupSpec":{"computeTemplate":"team-b-ct","template":{"spec":{"containers":[{"name":"ray-head"}]}}}}}`
+		for _, cm := range []manager.ClientManagerInterface{nil, (*manager.ClientManager)(nil), passthroughCM} {
+			resetSeenAuthHeaders()
+			mux, err := NewMux(MuxConfig{
+				KubernetesConfig: baseCfg,
+				AuthMode:         auth.ModeServiceAccount,
+			}, cm)
+			Expect(err).ToNot(HaveOccurred())
+			srv := httptest.NewServer(mux)
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", strings.NewReader(ctBody))
+			Expect(err).ToNot(HaveOccurred())
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := srv.Client().Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			srv.Close()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusOK))
+			Expect(getSeenAuthHeaders()).To(Equal([]string{"Bearer server-sa-credential", "Bearer server-sa-credential"}))
+		}
+
+		// Plain HTTP config with no auth or timeout must still produce a non-nil proxy transport.
+		mux, err := NewMux(MuxConfig{
+			KubernetesConfig: &rest.Config{Host: upstream.URL},
+			AuthMode:         auth.ModeServiceAccount,
+		}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/apis/ray.io/v1/namespaces/team-b/rayclusters", nil)
+		Expect(err).ToNot(HaveOccurred())
+		resp, err := srv.Client().Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+	})
 })

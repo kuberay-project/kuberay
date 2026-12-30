@@ -196,15 +196,29 @@ func TestRequireBearerTokenMiddleware(t *testing.T) {
 	})
 
 	t.Run("propagates bearer value and preserves path values", func(t *testing.T) {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ns/team-a/items", nil)
-		req.Header.Set("Authorization", "bearer caller-cred")
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
+		tests := []struct {
+			name   string
+			header string
+		}{
+			{name: "canonical header", header: "Bearer caller-cred"},
+			{name: "lowercase scheme", header: "bearer caller-cred"},
+			{name: "trimmed tab whitespace", header: "Bearer \tcaller-cred"},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				gotNamespace, gotContextVal, gotHeaderVal = "", "", ""
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ns/team-a/items", nil)
+				req.Header.Set("Authorization", tc.header)
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
 
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Equal(t, "team-a", gotNamespace)
-		assert.Equal(t, "caller-cred", gotContextVal)
-		assert.Equal(t, "Bearer caller-cred", gotHeaderVal)
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Equal(t, "team-a", gotNamespace)
+				assert.Equal(t, "caller-cred", gotContextVal)
+				assert.Equal(t, "Bearer caller-cred", gotHeaderVal)
+				assert.Equal(t, tc.header, req.Header.Get("Authorization"))
+			})
+		}
 	})
 }
 

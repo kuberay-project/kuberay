@@ -125,18 +125,23 @@ func (rt *ContextBearerAuthRoundTripper) RoundTrip(req *http.Request) (*http.Res
 }
 
 // RequireBearerTokenMiddleware validates the incoming Authorization Bearer
-// header and stores the credential in the request context.
+// header, stores the credential in the request context, and canonicalizes the
+// header when needed.
 func RequireBearerTokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token, err := ExtractBearerToken(r.Header.Values("Authorization"))
+		headers := r.Header.Values("Authorization")
+		token, err := ExtractBearerToken(headers)
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 			return
 		}
 
-		cloned := r.Clone(WithBearerToken(r.Context(), token))
-		cloned.Header.Set("Authorization", "Bearer "+token)
-		next.ServeHTTP(w, cloned)
+		nextReq := r.WithContext(WithBearerToken(r.Context(), token))
+		if canonical := "Bearer " + token; headers[0] != canonical {
+			nextReq.Header = r.Header.Clone()
+			nextReq.Header.Set("Authorization", canonical)
+		}
+		next.ServeHTTP(w, nextReq)
 	})
 }

@@ -122,14 +122,14 @@ func NewClientManagerWithAuthMode(baseCfg *rest.Config, mode auth.Mode) (*Client
 		clientCfg = anonCfg
 		httpClient = &http.Client{
 			Transport: &auth.ContextBearerAuthRoundTripper{Base: anonTransport},
+			Timeout:   anonCfg.Timeout,
 		}
 	case auth.ModeServiceAccount:
-		transport, err := rest.TransportFor(cfg)
+		httpClient, err = rest.HTTPClientFor(cfg)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create kubernetes transport: %w", err)
+			return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
 		}
 		clientCfg = cfg
-		httpClient = &http.Client{Transport: transport}
 	}
 
 	clusterClient, err := client.NewRayClusterClientForConfig(clientCfg, httpClient)

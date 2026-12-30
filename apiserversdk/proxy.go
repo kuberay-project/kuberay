@@ -53,15 +53,12 @@ func NewMux(config MuxConfig, clientManager manager.ClientManagerInterface) (*ht
 			return nil, err
 		}
 		proxyTransport = &auth.ContextBearerAuthRoundTripper{Base: anonTransport}
-		k8sClient, err = kubernetes.NewForConfigAndClient(anonCfg, &http.Client{Transport: proxyTransport})
+		k8sClient, err = kubernetes.NewForConfigAndClient(anonCfg, &http.Client{
+			Transport: proxyTransport,
+			Timeout:   anonCfg.Timeout,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
-		}
-		if cm, ok := clientManager.(*manager.ClientManager); clientManager == nil || (ok && cm.AuthMode() != auth.ModePassthrough) {
-			clientManager, err = manager.NewClientManagerWithAuthMode(config.KubernetesConfig, auth.ModePassthrough)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create passthrough client manager: %w", err)
-			}
 		}
 	case auth.ModeServiceAccount:
 		baseTransport, err := rest.TransportFor(config.KubernetesConfig) // rest.TransportFor provides the auth to the K8s API server.
@@ -72,6 +69,13 @@ func NewMux(config MuxConfig, clientManager manager.ClientManagerInterface) (*ht
 		k8sClient, err = kubernetes.NewForConfig(config.KubernetesConfig)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
+		}
+	}
+
+	if cm, ok := clientManager.(*manager.ClientManager); clientManager == nil || (ok && (cm == nil || cm.AuthMode() != mode)) {
+		clientManager, err = manager.NewClientManagerWithAuthMode(config.KubernetesConfig, mode)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create %s client manager: %w", mode, err)
 		}
 	}
 
