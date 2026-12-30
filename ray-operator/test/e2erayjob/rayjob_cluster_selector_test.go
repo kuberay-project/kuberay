@@ -1,13 +1,16 @@
 package e2erayjob
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/common"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	rayv1ac "github.com/ray-project/kuberay/ray-operator/pkg/client/applyconfiguration/ray/v1"
 	. "github.com/ray-project/kuberay/ray-operator/test/support"
@@ -21,7 +24,7 @@ func TestRayJobWithClusterSelector(t *testing.T) {
 	namespace := test.NewTestNamespace()
 
 	// Job scripts
-	jobsAC := NewConfigMap(namespace.Name, Files(test, "counter.py", "fail.py"))
+	jobsAC := NewConfigMap(namespace.Name, Files(test, "counter.py", "fail.py", "long_running.py"))
 	jobs, err := test.Client().Core().CoreV1().ConfigMaps(namespace.Name).Apply(test.Ctx(), jobsAC, TestApplyOptions)
 	g.Expect(err).NotTo(HaveOccurred())
 	LogWithTimestamp(test.T(), "Created ConfigMap %s/%s successfully", jobs.Namespace, jobs.Name)
@@ -87,6 +90,67 @@ env_vars:
 		// Assert the Ray job has failed
 		g.Expect(GetRayJob(test, rayJob.Namespace, rayJob.Name)).
 			To(WithTransform(RayJobStatus, Equal(rayv1.JobStatusFailed)))
+	})
+
+	t.Run("Deleting a running RayJob stops the job on the shared cluster", func(t *testing.T) {
+		g := NewWithT(t)
+		head, err := GetHeadPod(test, rayCluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		workers, err := GetWorkerPods(test, rayCluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(workers).To(HaveLen(1))
+
+		jobAC := rayv1ac.RayJob("delete-running", namespace.Name).
+			WithSpec(rayv1ac.RayJobSpec().
+				WithClusterSelector(map[string]string{utils.RayJobClusterSelectorKey: rayCluster.Name}).
+				WithEntrypoint("python /home/ray/jobs/long_running.py").
+				WithSubmitterPodTemplate(JobSubmitterPodTemplateApplyConfiguration()))
+		rayJobs := test.Client().Ray().RayV1().RayJobs(namespace.Name)
+		job, err := rayJobs.Apply(test.Ctx(), jobAC, TestApplyOptions)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Eventually(RayJob(test, namespace.Name, job.Name), TestTimeoutMedium).
+			Should(WithTransform(RayJobStatus, Equal(rayv1.JobStatusRunning)))
+
+		// Save the submission ID before deleting the CR so we can query Ray directly.
+		job, err = GetRayJob(test, namespace.Name, job.Name)
+		g.Expect(err).NotTo(HaveOccurred())
+		jobID := job.Status.JobId
+		g.Expect(jobID).NotTo(BeEmpty())
+		g.Expect(rayJobs.Delete(test.Ctx(), job.Name, metav1.DeleteOptions{})).To(Succeed())
+		g.Eventually(func() error {
+			_, err := GetRayJob(test, namespace.Name, job.Name)
+			return err
+		}, TestTimeoutMedium).Should(WithTransform(errors.IsNotFound, BeTrue()))
+
+		// Removing the finalizer does not guarantee that Ray stopped the job.
+		cmd := []string{"python", "-c", `
+import sys
+from ray.job_submission import JobSubmissionClient
+client = JobSubmissionClient("http://127.0.0.1:8265")
+print(client.get_job_status(sys.argv[1]).value)
+`, jobID}
+		g.Eventually(func(gg Gomega) {
+			stdout, stderr, err := ExecPodCmdWithError(test, head, common.RayHeadContainer, cmd)
+			gg.Expect(err).NotTo(HaveOccurred(), "querying Ray job %s: %s", jobID, stderr.String())
+			gg.Expect(strings.TrimSpace(stdout.String())).To(Equal(string(rayv1.JobStatusStopped)))
+		}, TestTimeoutShort, 3*time.Second).Should(Succeed())
+
+		cluster, err := GetRayCluster(test, namespace.Name, rayCluster.Name)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(cluster.UID).To(Equal(rayCluster.UID))
+		g.Expect(cluster.DeletionTimestamp.IsZero()).To(BeTrue())
+		g.Expect(cluster.Status.State).To(Equal(rayv1.Ready))
+		currentHead, err := GetHeadPod(test, cluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(currentHead.UID).To(Equal(head.UID))
+		g.Expect(currentHead.DeletionTimestamp.IsZero()).To(BeTrue())
+		g.Expect(IsPodRunningAndReady(currentHead)).To(BeTrue())
+		currentWorkers, err := GetWorkerPods(test, cluster)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(currentWorkers).To(HaveLen(1))
+		g.Expect(currentWorkers[0].UID).To(Equal(workers[0].UID))
+		g.Expect(currentWorkers[0].DeletionTimestamp.IsZero()).To(BeTrue())
+		g.Expect(AllPodsRunningAndReady(currentWorkers)).To(BeTrue())
 	})
 
 	test.T().Run("RayJob should be created but not to be updated when managed externally", func(_ *testing.T) {
