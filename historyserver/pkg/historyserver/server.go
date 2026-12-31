@@ -7,10 +7,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
-	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 	"github.com/sirupsen/logrus"
 	"k8s.io/client-go/transport"
+
+	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 )
 
 type ServerHandler struct {
@@ -36,7 +37,8 @@ func NewServerHandler(
 	sessionLoader *SessionLoader,
 	useKubernetesProxy bool,
 	useAuthTokenMode bool,
-	enableLiveClusters bool) (*ServerHandler, error) {
+	enableLiveClusters bool,
+) (*ServerHandler, error) {
 	handler := &ServerHandler{
 		reader:        reader,
 		clientManager: clientManager,
@@ -66,19 +68,27 @@ func NewServerHandler(
 			}
 
 			handler.httpClient = &http.Client{
-				Timeout:   30 * time.Second,
-				Transport: rt,
+				Timeout:       30 * time.Second,
+				Transport:     rt,
+				CheckRedirect: doNotFollowRedirects,
 			}
 			handler.useKubernetesProxy = true
 		} else {
 			// Create a simple HTTP client that doesn't use Kubernetes API server proxy.
 			handler.httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:       30 * time.Second,
+				CheckRedirect: doNotFollowRedirects,
 			}
 			handler.useKubernetesProxy = false
 		}
 	}
 	return handler, nil
+}
+
+// doNotFollowRedirects prevents user-controlled Ray heads from redirecting
+// operator requests and potentially leaking operator credentials in proxy mode.
+func doNotFollowRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {
