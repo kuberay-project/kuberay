@@ -138,6 +138,8 @@ spec:
     spec:
       containers:
       - name: redis
+        # To use Valkey instead of Redis, set the image to valkey/valkey:<tag>.
+        # No other changes are required.
         image: redis:7.4.0
         command:
         - "sh"
