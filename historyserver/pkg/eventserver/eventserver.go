@@ -19,11 +19,13 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/clusterlogs"
+	"github.com/ray-project/kuberay/historyserver/pkg/telemetry"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
 
 type EventHandler struct {
 	reader storage.StorageReader
+	load   *telemetry.Load
 
 	ClusterTaskMap     *types.ClusterTaskMap
 	ClusterActorMap    *types.ClusterActorMap
@@ -132,6 +134,8 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 		return fmt.Errorf("eventType is not a string, got %T", eventTypeVal)
 	}
 	eventType := types.EventType(eventTypeStr)
+	supported := true
+	defer func() { h.load.Event(eventTypeStr, supported) }()
 
 	logrus.Debugf("current eventType: %v", eventType)
 	switch eventType {
@@ -513,7 +517,7 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 	case types.TASK_PROFILE_EVENT:
 		return h.handleTaskProfileEvent(eventMap, clusterSessionKey)
 	default:
-		logrus.Infof("Event not supported, skipping: %v", eventMap)
+		supported = false
 	}
 
 	return nil
@@ -1141,6 +1145,7 @@ func (h *EventHandler) getNodeMap(clusterSessionID string) map[string]types.Node
 // TODO(jiangjiawei1103): Empty event file list vs ListFiles outage is ambiguous without
 // StorageReader interface surfacing errors.
 func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo utils.ClusterInfo) error {
+	h.load = telemetry.FromContext(ctx)
 	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
 	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
 
@@ -1193,9 +1198,11 @@ func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo uti
 
 		// DecodeEventFileBytes and storeEvent failures are treated as corrupt-data errors:
 		// retrying won't fix bad bytes, accepting partial loss.
+		decodeStart := time.Now()
 		eventList, err := DecodeEventFileBytes(eventFile, eventbytes)
 		if err != nil {
 			logrus.Errorf("Failed to decode events for file %s: %v", eventFile, err)
+			h.load.Phase("decode_process", decodeStart)
 			continue
 		}
 
@@ -1208,6 +1215,7 @@ func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo uti
 				continue
 			}
 		}
+		h.load.Phase("decode_process", decodeStart)
 	}
 
 	if rayEventsTotal > 0 && rayEventsRead == 0 {

@@ -18,6 +18,7 @@ COPY cmd/historyserver/main.go cmd/historyserver/main.go
 COPY pkg/collector/ pkg/collector/
 COPY pkg/historyserver/ pkg/historyserver/
 COPY pkg/storage/ pkg/storage/
+COPY pkg/telemetry/ pkg/telemetry/
 COPY pkg/utils/ pkg/utils/
 COPY pkg/eventserver/ pkg/eventserver/
 COPY pkg/compression/ pkg/compression/
