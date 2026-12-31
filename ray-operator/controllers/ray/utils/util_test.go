@@ -3,7 +3,13 @@ package utils
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,7 +18,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -2084,6 +2093,72 @@ func TestIsHTTPRouteEqual(t *testing.T) {
 			expected: false,
 		},
 		{
+			name: "Different ParentRef SectionName",
+			existing: &gwv1.HTTPRoute{
+				Spec: gwv1.HTTPRouteSpec{
+					CommonRouteSpec: gwv1.CommonRouteSpec{
+						ParentRefs: []gwv1.ParentReference{
+							{Name: "gw", SectionName: ptr.To(gwv1.SectionName("http"))},
+						},
+					},
+				},
+			},
+			desired: &gwv1.HTTPRoute{
+				Spec: gwv1.HTTPRouteSpec{
+					CommonRouteSpec: gwv1.CommonRouteSpec{
+						ParentRefs: []gwv1.ParentReference{
+							{Name: "gw", SectionName: ptr.To(gwv1.SectionName("https"))},
+						},
+					},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "Different ParentRef Port",
+			existing: &gwv1.HTTPRoute{
+				Spec: gwv1.HTTPRouteSpec{
+					CommonRouteSpec: gwv1.CommonRouteSpec{
+						ParentRefs: []gwv1.ParentReference{
+							{Name: "gw", Port: ptr.To(gwv1.PortNumber(80))},
+						},
+					},
+				},
+			},
+			desired: &gwv1.HTTPRoute{
+				Spec: gwv1.HTTPRouteSpec{
+					CommonRouteSpec: gwv1.CommonRouteSpec{
+						ParentRefs: []gwv1.ParentReference{
+							{Name: "gw", Port: ptr.To(gwv1.PortNumber(443))},
+						},
+					},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "Equal ParentRef SectionName and Port",
+			existing: &gwv1.HTTPRoute{
+				Spec: gwv1.HTTPRouteSpec{
+					CommonRouteSpec: gwv1.CommonRouteSpec{
+						ParentRefs: []gwv1.ParentReference{
+							{Name: "gw", SectionName: ptr.To(gwv1.SectionName("http")), Port: ptr.To(gwv1.PortNumber(80))},
+						},
+					},
+				},
+			},
+			desired: &gwv1.HTTPRoute{
+				Spec: gwv1.HTTPRouteSpec{
+					CommonRouteSpec: gwv1.CommonRouteSpec{
+						ParentRefs: []gwv1.ParentReference{
+							{Name: "gw", SectionName: ptr.To(gwv1.SectionName("http")), Port: ptr.To(gwv1.PortNumber(80))},
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
 			name: "Different Hostnames",
 			existing: &gwv1.HTTPRoute{
 				Spec: gwv1.HTTPRouteSpec{
@@ -2481,6 +2556,21 @@ func TestIsGCSFaultToleranceEmbedded(t *testing.T) {
 	assert.True(t, IsGCSFaultToleranceEmbedded(&rayv1.GcsFaultToleranceOptions{Backend: rayv1.GcsFTBackendRocksDB}))
 }
 
+func TestSupportsFlexibleRestartPolicy(t *testing.T) {
+	// Empty / unspecified version → original behavior (restrict to Never).
+	assert.False(t, SupportsFlexibleRestartPolicy(""))
+	// Invalid version string → treated as unsupported.
+	assert.False(t, SupportsFlexibleRestartPolicy("not-a-version"))
+	// Below the minimum → restrict to Never.
+	assert.False(t, SupportsFlexibleRestartPolicy("2.55.0"))
+	assert.False(t, SupportsFlexibleRestartPolicy("2.55.9"))
+	// Exactly the minimum → flexible policy allowed.
+	assert.True(t, SupportsFlexibleRestartPolicy("2.56.0"))
+	// Above the minimum → flexible policy allowed.
+	assert.True(t, SupportsFlexibleRestartPolicy("2.57.0"))
+	assert.True(t, SupportsFlexibleRestartPolicy("3.0.0"))
+}
+
 func TestGetGCSStoragePVCName(t *testing.T) {
 	instance := &rayv1.RayCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-cluster"},
@@ -2492,4 +2582,124 @@ func TestGetGCSStoragePVCName(t *testing.T) {
 
 	instance.Spec.GcsFaultToleranceOptions.Storage = &rayv1.GcsEmbeddedStorage{ClaimName: "byo-pvc"}
 	assert.Equal(t, "byo-pvc", GetGCSStoragePVCName(instance))
+}
+
+func TestNodeLabelKey(t *testing.T) {
+	key, err := NodeLabelKey("metadata.labels['topology.kubernetes.io/zone']")
+	require.NoError(t, err)
+	assert.Equal(t, "topology.kubernetes.io/zone", key)
+	for _, bad := range []string{"", "metadata.labels", "metadata.labels[\"zone\"]", "metadata.annotations['zone']", "spec.providerID"} {
+		_, err := NodeLabelKey(bad)
+		require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported", bad)
+	}
+}
+
+func TestResolveNodeLabels(t *testing.T) {
+	allowed := sets.New("topology.kubernetes.io/zone", "nvidia.com/gpu.clique")
+	refs := []rayv1.LabelRef{
+		{
+			ValueFrom: rayv1.LabelRefSource{
+				NodeRef: rayv1.NodeFieldRef{FieldPath: "metadata.labels['topology.kubernetes.io/zone']"},
+			},
+		},
+		{
+			Name: "ray.io/accelerator-domain",
+			ValueFrom: rayv1.LabelRefSource{
+				NodeRef: rayv1.NodeFieldRef{FieldPath: "metadata.labels['nvidia.com/gpu.clique']"},
+			},
+		},
+	}
+	nodeLabels := map[string]string{
+		"topology.kubernetes.io/zone": "us-central1-a",
+		"nvidia.com/gpu.clique":       "abc.0",
+		"unrelated":                   "x",
+	}
+
+	labels, err := ResolveNodeLabels(nodeLabels, refs, allowed)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"topology.kubernetes.io/zone": "us-central1-a",
+		"ray.io/accelerator-domain":   "abc.0",
+	}, labels)
+
+	_, err = ResolveNodeLabels(map[string]string{"topology.kubernetes.io/zone": "us-central1-a"}, refs, allowed)
+	require.ErrorIs(t, err, ErrMissingNodeLabel)
+	require.ErrorContains(t, err, `node lacks label "nvidia.com/gpu.clique"`)
+
+	_, err = ResolveNodeLabels(nil, refs, allowed)
+	require.ErrorIs(t, err, ErrMissingNodeLabel)
+	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"; node lacks label "nvidia.com/gpu.clique"`)
+
+	_, err = ResolveNodeLabels(nodeLabels, refs, sets.New("topology.kubernetes.io/zone"))
+	require.NotErrorIs(t, err, ErrMissingNodeLabel)
+	require.ErrorContains(t, err, `node label "nvidia.com/gpu.clique" is not in the operator's allowedNodeLabels`)
+
+	// Mixed missing allowlisted label + non-allowlisted label must not match ErrMissingNodeLabel,
+	// since re-reading the Node can never satisfy the disallowed labelRef.
+	_, err = ResolveNodeLabels(nil, refs, sets.New("topology.kubernetes.io/zone"))
+	require.NotErrorIs(t, err, ErrMissingNodeLabel)
+	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+	require.ErrorContains(t, err, `node label "nvidia.com/gpu.clique" is not in the operator's allowedNodeLabels`)
+
+	_, err = ResolveNodeLabels(nil, []rayv1.LabelRef{
+		{ValueFrom: rayv1.LabelRefSource{NodeRef: rayv1.NodeFieldRef{FieldPath: "spec.providerID"}}},
+		refs[0],
+	}, allowed)
+	require.NotErrorIs(t, err, ErrMissingNodeLabel)
+	require.ErrorContains(t, err, "only metadata.labels['<key>'] is supported")
+	require.ErrorContains(t, err, `node lacks label "topology.kubernetes.io/zone"`)
+}
+
+// proxyModeManager provides the two things the Ray HTTP client constructors read from the manager.
+type proxyModeManager struct {
+	manager.Manager
+	apiServerURL string
+}
+
+func (m *proxyModeManager) GetHTTPClient() *http.Client { return &http.Client{} }
+func (m *proxyModeManager) GetConfig() *rest.Config     { return &rest.Config{Host: m.apiServerURL} }
+
+// A redirect from a Ray head must come back as an error, and no request may reach the redirect target.
+// In Kubernetes proxy mode the clients also carry the operator's credentials.
+func TestRayHTTPClientsDoNotFollowRedirects(t *testing.T) {
+	var targetRequests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetRequests.Add(1)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer target.Close()
+
+	// Stands in for the Ray head, or for the API server proxy relaying the Ray head's response.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	redirectorURL, err := url.Parse(redirector.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(redirectorURL.Port())
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	mgr := &proxyModeManager{apiServerURL: redirector.URL}
+	rayCluster := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "raycluster", Namespace: "default"},
+		Status:     rayv1.RayClusterStatus{Head: rayv1.HeadInfo{ServiceName: "raycluster-head-svc"}},
+	}
+
+	for _, useKubernetesProxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("useKubernetesProxy=%t", useKubernetesProxy), func(t *testing.T) {
+			targetRequests.Store(0)
+
+			dashboardClient, err := GetRayDashboardClientFunc(ctx, mgr, useKubernetesProxy)(rayCluster, redirectorURL.Host)
+			require.NoError(t, err)
+			_, err = dashboardClient.GetServeDetails(ctx)
+			require.ErrorContains(t, err, "302 Found")
+
+			httpProxyClient := GetRayHttpProxyClientFunc(mgr, useKubernetesProxy)(redirectorURL.Hostname(), "default", "head-pod", port)
+			require.ErrorContains(t, httpProxyClient.CheckProxyActorHealth(ctx), "302 Found")
+
+			assert.Zero(t, targetRequests.Load())
+		})
+	}
 }

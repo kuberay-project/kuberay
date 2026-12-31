@@ -89,12 +89,15 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 		flags         map[string]string
 		expected      *CreateWorkerGroupOptions
 		name          string
+		image         string
+		rayVersion    string
 		expectedError string
 		args          []string
 	}{
 		{
-			name: "Valid input with namespace",
-			args: []string{"example-group"},
+			name:       "Valid input with namespace",
+			args:       []string{"example-group"},
+			rayVersion: "latest",
 			flags: map[string]string{
 				"namespace": "test-namespace",
 			},
@@ -106,8 +109,9 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 			},
 		},
 		{
-			name: "Valid input without namespace flag",
-			args: []string{"example-group"},
+			name:       "Valid input without namespace flag",
+			args:       []string{"example-group"},
+			rayVersion: "latest",
 			expected: &CreateWorkerGroupOptions{
 				namespace:  "default",
 				groupName:  "example-group",
@@ -116,16 +120,18 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 			},
 		},
 		{
-			name: "mMissing group name",
-			args: []string{},
+			name:       "Missing group name",
+			args:       []string{},
+			rayVersion: "latest",
 			flags: map[string]string{
 				"namespace": "",
 			},
 			expectedError: "See ' -h' for help and examples",
 		},
 		{
-			name: "Empty namespace flag",
-			args: []string{"example-group"},
+			name:       "Empty namespace flag",
+			args:       []string{"example-group"},
+			rayVersion: "latest",
 			flags: map[string]string{
 				"namespace": "",
 			},
@@ -137,8 +143,9 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 			},
 		},
 		{
-			name: "Valid input with rayStartParams",
-			args: []string{"example-group"},
+			name:       "Valid input with rayStartParams",
+			args:       []string{"example-group"},
+			rayVersion: "latest",
 			flags: map[string]string{
 				"namespace":               "test-namespace",
 				"worker-ray-start-params": "dashboard-host=0.0.0.0,num-cpus=2",
@@ -155,8 +162,9 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 			},
 		},
 		{
-			name: "Empty rayStartParams",
-			args: []string{"example-group"},
+			name:       "Empty rayStartParams",
+			args:       []string{"example-group"},
+			rayVersion: "latest",
 			flags: map[string]string{
 				"namespace":               "test-namespace",
 				"worker-ray-start-params": "",
@@ -170,8 +178,9 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 			},
 		},
 		{
-			name: "Not assign rayStartParams",
-			args: []string{"example-group"},
+			name:       "Not assign rayStartParams",
+			args:       []string{"example-group"},
+			rayVersion: "latest",
 			flags: map[string]string{
 				"namespace": "test-namespace",
 			},
@@ -181,6 +190,36 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 				image:          "rayproject/ray:latest",
 				rayVersion:     "latest",
 				rayStartParams: map[string]string{},
+			},
+		},
+		{
+			name:       "Custom Ray version",
+			args:       []string{"example-group"},
+			image:      defaultImageWithTag,
+			rayVersion: "custom",
+			flags: map[string]string{
+				"namespace": "test-namespace",
+			},
+			expected: &CreateWorkerGroupOptions{
+				namespace:  "test-namespace",
+				groupName:  "example-group",
+				image:      "rayproject/ray:custom",
+				rayVersion: "custom",
+			},
+		},
+		{
+			name:       "Custom Ray version with non-default custom image",
+			args:       []string{"example-group"},
+			image:      "custom-image",
+			rayVersion: "custom",
+			flags: map[string]string{
+				"namespace": "test-namespace",
+			},
+			expected: &CreateWorkerGroupOptions{
+				namespace:  "test-namespace",
+				groupName:  "example-group",
+				image:      "custom-image",
+				rayVersion: "custom",
 			},
 		},
 	}
@@ -195,17 +234,19 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 				"",
 				"ray start parameters for worker",
 			)
+
+			factory := cmdutil.NewFactory(configFlags)
+			options := &CreateWorkerGroupOptions{
+				cmdFactory: factory,
+				image:      tt.image,
+				rayVersion: tt.rayVersion,
+			}
+
 			for key, value := range tt.flags {
 				err := cmd.Flags().Set(key, value)
 				if err != nil {
 					require.NoError(t, err)
 				}
-			}
-
-			factory := cmdutil.NewFactory(configFlags)
-			options := &CreateWorkerGroupOptions{
-				cmdFactory: factory,
-				rayVersion: "latest",
 			}
 
 			err := options.Complete(cmd, tt.args)
@@ -218,7 +259,62 @@ func TestCreateWorkerGroupCommandComplete(t *testing.T) {
 				assert.Equal(t, tt.expected.namespace, options.namespace)
 				assert.Equal(t, tt.expected.groupName, options.groupName)
 				assert.Equal(t, tt.expected.image, options.image)
+				assert.Equal(t, tt.expected.rayVersion, options.rayVersion)
 			}
+		})
+	}
+}
+
+func TestCreateWorkerGroupValidate(t *testing.T) {
+	tests := map[string]struct {
+		options     *CreateWorkerGroupOptions
+		expectError string
+	}{
+		"should error when TPU node selectors are missing": {
+			options: &CreateWorkerGroupOptions{
+				workerTPU:  "4",
+				numOfHosts: 1,
+			},
+			expectError: "is not set",
+		},
+		"should error when numOfHosts does not match TPU topology": {
+			options: &CreateWorkerGroupOptions{
+				workerTPU:  "4",
+				numOfHosts: 1,
+				workerNodeSelectors: map[string]string{
+					util.NodeSelectorGKETPUAccelerator: "tpu-v6e-slice",
+					util.NodeSelectorGKETPUTopology:    "4x4",
+				},
+			},
+			expectError: "--num-of-hosts must be 4",
+		},
+		"should not error when TPU validation is skipped": {
+			options: &CreateWorkerGroupOptions{
+				workerTPU:         "4",
+				numOfHosts:        1,
+				skipTPUValidation: true,
+			},
+		},
+		"should not error for a valid TPU config": {
+			options: &CreateWorkerGroupOptions{
+				workerTPU:  "1",
+				numOfHosts: 1,
+				workerNodeSelectors: map[string]string{
+					util.NodeSelectorGKETPUAccelerator: "tpu-v5-lite-podslice",
+					util.NodeSelectorGKETPUTopology:    "1x1",
+				},
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := tt.options.Validate()
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }
