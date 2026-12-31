@@ -253,6 +253,16 @@
         .w-16 { width: 16%; }
         .w-17 { width: 17%; }
 
+        /* Leave room for the extra column and both actions on narrow screens. */
+        .has-sources table { min-width: 72rem; }
+        .has-sources th, .has-sources td { padding-inline: 0.75rem; }
+        .has-sources .break-words { overflow-wrap: anywhere; }
+        .has-sources .w-23 { width: 18%; }
+        .has-sources .w-14 { width: 11%; }
+        .has-sources .w-16 { width: 13%; }
+        .has-sources .w-17 { width: 19%; }
+        #source-heading { width: 9%; }
+
         tbody {
             font-size: 0.75rem;
         }
@@ -614,6 +624,7 @@
                         <thead>
                             <tr>
                                 <th class="w-23">Cluster Name</th>
+                                <th id="source-heading" hidden>Source</th>
                                 <th class="w-14">Namespace</th>
                                 <th class="w-15">Session Status</th>
                                 <th class="w-15">Owner</th>
@@ -645,6 +656,7 @@
             const loadingContainer = document.getElementById('loading-container');
             const tableContainer = document.getElementById('table-container');
             const tbody = document.getElementById('clusters-tbody');
+            const sourceHeading = document.getElementById('source-heading');
             const showingText = document.getElementById('showing-text');
 
             function showError(message) {
@@ -670,6 +682,9 @@
                     })
                     .then(data => {
                         clusters = data || [];
+                        sourceHeading.hidden = !clusters.some(cluster => cluster.source);
+                        tableContainer.classList.toggle('has-sources', !sourceHeading.hidden);
+                        if (!sourceHeading.hidden) searchInput.placeholder = 'Filter by source, cluster or session...';
                         renderTable();
                         loadingContainer.classList.add('hidden');
                         tableContainer.classList.remove('hidden');
@@ -680,9 +695,9 @@
                     });
             }
 
-            function enterCluster(namespace, name, session, reload = false) {
+            function enterCluster(cluster, reload = false) {
                 if (entering) return; // In-flight lock
-                entering = `${namespace}/${name}/${session}`;
+                entering = cluster;
                 showError(null);
                 renderTable();
 
@@ -690,8 +705,11 @@
                 // context rides on its Set-Cookie headers, and fetch() never executes the page
                 // it receives. So once the response is ok the cookies are set and this page
                 // navigates to the dashboard itself.
-                const qs = reload ? '?reload=true' : '';
-                fetch(`/enter_cluster/${encodeURIComponent(namespace)}/raycluster/${encodeURIComponent(name)}/${encodeURIComponent(session)}${qs}`)
+                const {namespace, name, sessionName, source} = cluster;
+                const url = new URL(`/enter_cluster/${encodeURIComponent(namespace)}/raycluster/${encodeURIComponent(name)}/${encodeURIComponent(sessionName)}`, window.location.origin);
+                if (!sourceHeading.hidden && sessionName !== 'live') url.searchParams.set('source', source || '');
+                if (reload) url.searchParams.set('reload', 'true');
+                fetch(url)
                     .then(res => {
                         if (!res.ok) {
                             return res.text().then(body => {
@@ -711,6 +729,7 @@
                 const query = searchInput.value.toLowerCase();
                 const filtered = clusters.filter(c => {
                     return (c.name || '').toLowerCase().includes(query) ||
+                           (c.source || '').toLowerCase().includes(query) ||
                            (c.namespace || '').toLowerCase().includes(query) ||
                            (c.sessionName || '').toLowerCase().includes(query) ||
                            (c.ownerName || '').toLowerCase().includes(query);
@@ -721,7 +740,7 @@
                 if (filtered.length === 0) {
                     const tr = document.createElement('tr');
                     const td = document.createElement('td');
-                    td.setAttribute('colspan', '6');
+                    td.colSpan = sourceHeading.hidden ? 6 : 7;
                     td.className = 'empty-state';
 
                     const wrapper = document.createElement('div');
@@ -748,8 +767,7 @@
                 } else {
                     filtered.forEach(c => {
                         const isLive = c.sessionName === 'live';
-                        const clusterId = `${c.namespace}/${c.name}/${c.sessionName}`;
-                        const isThisEntering = entering === clusterId;
+                        const isThisEntering = entering === c;
                         const isAnyEntering = Boolean(entering);
 
                         const tr = document.createElement('tr');
@@ -767,11 +785,18 @@
                         nameSpan.className = `cluster-name-link ${isAnyEntering ? 'disabled-link' : 'clickable-link'}`;
                         nameSpan.textContent = c.name;
                         if (!isAnyEntering) {
-                            nameSpan.onclick = () => enterCluster(c.namespace, c.name, c.sessionName);
+                            nameSpan.onclick = () => enterCluster(c);
                         }
                         nameWrapper.appendChild(nameSpan);
                         tdName.appendChild(nameWrapper);
                         tr.appendChild(tdName);
+
+                        if (!sourceHeading.hidden) {
+                            const tdSource = document.createElement('td');
+                            tdSource.className = 'px-6 text-xs break-words';
+                            tdSource.textContent = c.source || '—';
+                            tr.appendChild(tdSource);
+                        }
 
                         // Namespace
                         const tdNamespace = document.createElement('td');
@@ -870,7 +895,7 @@
 
                             btn.appendChild(wrapper);
                             if (!isAnyEntering) {
-                                btn.onclick = () => enterCluster(c.namespace, c.name, c.sessionName);
+                                btn.onclick = () => enterCluster(c);
                             }
                         }
 
@@ -889,7 +914,7 @@
                             reloadBtn.appendChild(svgDoc.documentElement);
 
                             if (!isAnyEntering) {
-                                reloadBtn.onclick = () => enterCluster(c.namespace, c.name, c.sessionName, true);
+                                reloadBtn.onclick = () => enterCluster(c, true);
                             }
                             actionGroup.appendChild(reloadBtn);
                         }

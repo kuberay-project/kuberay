@@ -20,6 +20,7 @@ import (
 
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/clusterlogs"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/clustermetadata"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
@@ -142,6 +143,7 @@ func (h *RayLogsHandler) List() []utils.ClusterInfo {
 	prefix := clustermetadata.Prefix(h.RootDir)
 	pathPrefix := strings.TrimPrefix(prefix, "/")
 	query := &gstorage.Query{
+		Prefix: pathPrefix,
 		// Match with only non-directory objects
 		MatchGlob: pathPrefix + "**/*[!/]",
 	}
@@ -188,6 +190,11 @@ func (h *RayLogsHandler) GetContent(prefix string, fileName string) io.Reader {
 	bucket := h.StorageClient.Bucket(h.GCSBucket)
 	query := &gstorage.Query{
 		MatchGlob: contentMatchGlob(h.RootDir, prefix, fileName),
+	}
+	// The glob's leading ** can also match a child archive under this root.
+	// Constrain session-relative lookups to the selected archive's object key.
+	if strings.HasPrefix(prefix, clusterlogs.ClusterHistoryDir+"/") && strings.Contains(fileName, "/") {
+		query.Prefix = strings.TrimPrefix(path.Join(h.RootDir, prefix, fileName), "/")
 	}
 	objectIterator := bucket.Objects(ctx, query)
 	fileAttrs, err := objectIterator.Next()

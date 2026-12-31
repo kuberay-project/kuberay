@@ -522,7 +522,7 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 // getClusterLogPathPrefix returns the cluster storage prefix:
 // e.g., cluster-history/{ownerKind}/{namespace}/{ownerName}/{clusterName}
 func (h *EventHandler) getClusterLogPathPrefix(clusterInfo utils.ClusterInfo) string {
-	return clusterlogs.Prefix("", clusterInfo)
+	return clusterlogs.Prefix(clusterInfo.Source, clusterInfo)
 }
 
 // getAllJobEventFiles get all the job event files for the given cluster.
@@ -1142,7 +1142,7 @@ func (h *EventHandler) getNodeMap(clusterSessionID string) map[string]types.Node
 // StorageReader interface surfacing errors.
 func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo utils.ClusterInfo) error {
 	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
+	clusterSessionKey := clusterInfo.SessionKey()
 
 	// ClusterLogEventMap backs only the /events endpoint, so log event read failures must not
 	// block marking the session as loaded and force subsequent Ray event re-processing.

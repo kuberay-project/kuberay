@@ -65,12 +65,15 @@ func NewSessionProcessor(reader storage.StorageReader, k8sClient client.Client, 
 
 // ProcessSession processes one session end-to-end.
 func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.ClusterInfo) (SessionStatus, *eventserver.SessionSnapshot, error) {
+	// A live raycluster has no archive subdirectory identity. A selected named
+	// archive must be replayed even if a running raycluster has the same name.
+	serveFromStorage := p.serveRunningClusters || session.Source != ""
 	dead, err := p.IsDead(ctx, session)
 	if err != nil {
 		if isCtxCanceled(err) {
 			return SessionStatusCanceled, nil, err
 		}
-		if !p.serveRunningClusters {
+		if !serveFromStorage {
 			return SessionStatusClusterStateUnknown, nil, fmt.Errorf("check cluster state for %s/%s: %w", session.Namespace, session.Name, err)
 		}
 		// Running clusters are also served from storage, so a failed Kubernetes API
@@ -79,7 +82,7 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 		logrus.Warnf("Failed to check cluster state for %s/%s, serving it as running: %v", session.Namespace, session.Name, err)
 		dead = false
 	}
-	if !dead && !p.serveRunningClusters {
+	if !dead && !serveFromStorage {
 		return SessionStatusLive, nil, nil
 	}
 

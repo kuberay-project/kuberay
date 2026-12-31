@@ -20,7 +20,7 @@ type SessionSnapshot struct {
 
 // BuildSnapshot builds a SessionSnapshot from the handler's per-session state.
 func (h *EventHandler) BuildSnapshot(session utils.ClusterInfo) *SessionSnapshot {
-	clusterSessionKey := utils.BuildClusterSessionKey(session.Name, session.Namespace, session.SessionName)
+	clusterSessionKey := session.SessionKey()
 	return &SessionSnapshot{
 		SessionKey:       clusterSessionKey,
 		Tasks:            h.getTasks(clusterSessionKey),

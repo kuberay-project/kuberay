@@ -15,11 +15,14 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/collector"
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/historyserver"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/multiroot"
 )
 
 func main() {
 	storageBackend := ""
 	storageRootDir := ""
+	storageSubdirs := ""
 	kubeconfigs := ""
 	storageBackendConfigPath := ""
 	dashboardDir := ""
@@ -34,6 +37,7 @@ func main() {
 	sessionCacheTTL := historyserver.DefaultSessionCacheTTL
 	flag.StringVar(&storageBackend, "storage-backend", "", "Storage backend: s3 / gcs / azureblob / aliyunoss / oci / localtest")
 	flag.StringVar(&storageRootDir, "storage-root-dir", "", "The root dir inside the bucket")
+	flag.StringVar(&storageSubdirs, "storage-subdirs", "", "Comma-separated archive subdirectories to read alongside the base storage root")
 	flag.StringVar(&kubeconfigs, "kubeconfigs", "", "Kubeconfig path; empty = in-cluster")
 	flag.StringVar(&dashboardDir, "dashboard-dir", "/dashboard", "Path to Ray Dashboard static assets")
 	flag.StringVar(&storageBackendConfigPath, "storage-backend-config-path", "", "Path to backend config JSON")
@@ -58,6 +62,9 @@ func main() {
 
 	if val := os.Getenv("STORAGE_ROOT_DIR"); val != "" {
 		storageRootDir = val
+	}
+	if val := os.Getenv("STORAGE_SUBDIRS"); val != "" {
+		storageSubdirs = val
 	}
 
 	if qps <= 0 {
@@ -113,7 +120,9 @@ func main() {
 		RootDir: storageRootDir,
 	}
 
-	reader, err := factory(&globalConfig, jsonData)
+	reader, err := multiroot.New(storageRootDir, storageSubdirs, func(dir string) (storage.StorageReader, error) {
+		return factory(&types.RayHistoryServerConfig{RootDir: dir}, jsonData)
+	})
 	if err != nil {
 		logrus.Fatalf("Failed to create reader for storage backend %s: %v", storageBackend, err)
 	}

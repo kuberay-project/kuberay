@@ -12,6 +12,7 @@ S3-compatible object store, and browse the UI through the Ray Dashboard's middle
 - [Step 3: Deploy RustFS](#step-3-deploy-rustfs)
 - [Step 4: Generate a Dead Session](#step-4-generate-a-dead-session)
 - [Step 5: Deploy History Server](#step-5-deploy-history-server)
+  - [Read multiple archive directories](#read-multiple-archive-directories)
 - [Step 6: Access the Local Ray Dashboard](#step-6-access-the-local-ray-dashboard)
 - [Step 7: Validate the Dead Path](#step-7-validate-the-dead-path)
 - [Step 8: Validate the Live Path](#step-8-validate-the-live-path)
@@ -108,6 +109,38 @@ kubectl apply -f historyserver/config/historyserver.yaml
 > Access to live RayClusters is off by default, so `/clusters` lists only sessions already flushed to
 > storage. If you want to access live RayClusters, uncomment the `--enable-live-clusters=true` line
 > in the container `args` of `historyserver/config/historyserver.yaml` before applying it.
+
+### Read multiple archive directories
+
+One History Server can serve several archive directories in the same bucket. For
+example, configure the `history-server` container to read both `archives/team-a`
+and `archives/team-b`:
+
+```yaml
+env:
+  - name: STORAGE_ROOT_DIR
+    value: archives
+  - name: STORAGE_SUBDIRS
+    value: team-a,team-b
+```
+
+Use the existing collector image for both workloads. In each RayJob, set the
+collector's `STORAGE_ROOT_DIR` to its own directory (`archives/team-a` or
+`archives/team-b`). Sessions previously written directly under `archives` remain
+available. On `/select_cluster`, the **Source** column identifies the archive
+directory. Open a row to see that session's jobs and logs, even when another
+source has the same RayCluster and session names.
+
+`STORAGE_SUBDIRS` (or `--storage-subdirs`) accepts a comma-separated list of
+direct child directories. Each name must start with a letter or digit and may
+contain letters, digits, dots, underscores and hyphens. The archive layout
+reserves `cluster-history` and `cluster-metadata`. Omit the setting to read
+only the original root.
+
+For direct links, append `?source=team-a` to an `/enter_cluster` URL to select
+that directory, or `?source=` to select the original root. A link without a
+source still works for a unique match. If multiple directories match, the
+server returns HTTP 409 so the client can choose the intended source.
 
 ## Step 6: Access the Local Ray Dashboard
 

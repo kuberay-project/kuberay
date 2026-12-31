@@ -119,8 +119,11 @@ func (s *ServerHandler) listClusters(limit int) []utils.ClusterInfo {
 	return clusters
 }
 
-// resolveSession maps (namespace, resourceType, resourceName, session) to a concrete ClusterInfo.
-func (s *ServerHandler) resolveSession(ctx context.Context, namespace, resourceType, resourceName, session string) (utils.ClusterInfo, bool, error) {
+var errAmbiguousSource = errors.New("session matches multiple archive sources; select a source on /select_cluster or set the source query parameter")
+
+// A nil source selects across roots for links created before multi-root support.
+// An explicitly empty source selects only the original archive root.
+func (s *ServerHandler) resolveSession(ctx context.Context, namespace, resourceType, resourceName, session string, source *string) (utils.ClusterInfo, bool, error) {
 	isLatestOrEmpty := session == "latest" || session == ""
 	resTypeLower := strings.ToLower(resourceType)
 	if resTypeLower != utils.RayClusterKind && resTypeLower != utils.RayJobKind && resTypeLower != utils.RayServiceKind {
@@ -128,12 +131,12 @@ func (s *ServerHandler) resolveSession(ctx context.Context, namespace, resourceT
 	}
 
 	// "live" is not a valid session while --enable-live-clusters is disabled.
-	if session == "live" && !s.enableLiveClusters {
+	if session == "live" && (!s.enableLiveClusters || (source != nil && *source != "")) {
 		return utils.ClusterInfo{}, false, nil
 	}
 
 	// Check live clusters first if applicable
-	if s.enableLiveClusters && (isLatestOrEmpty || session == "live") {
+	if s.enableLiveClusters && ((isLatestOrEmpty && source == nil) || session == "live") {
 		if resTypeLower == utils.RayClusterKind {
 			liveCluster, err := s.clientManager.GetRayCluster(ctx, namespace, resourceName)
 			if err == nil {
@@ -170,9 +173,10 @@ func (s *ServerHandler) resolveSession(ctx context.Context, namespace, resourceT
 	}
 
 	// Check stored clusters
-	var sessions []utils.ClusterInfo
+	var selected utils.ClusterInfo
+	found := false
 	for _, c := range s.reader.List() {
-		if c.Namespace != namespace {
+		if c.Namespace != namespace || (source != nil && c.Source != *source) {
 			continue
 		}
 		if resTypeLower == utils.RayClusterKind {
@@ -185,21 +189,17 @@ func (s *ServerHandler) resolveSession(ctx context.Context, namespace, resourceT
 			}
 		}
 
-		if c.SessionName == session {
-			return c, true, nil
+		if !isLatestOrEmpty && c.SessionName != session {
+			continue
 		}
-		// If session is latest or "", we fall back to picking the latest dead session.
-		if isLatestOrEmpty {
-			sessions = append(sessions, c)
+		if found && c.Source != selected.Source {
+			return utils.ClusterInfo{}, false, errAmbiguousSource
+		}
+		if !found || (isLatestOrEmpty && c.CreateTimeStamp > selected.CreateTimeStamp) {
+			selected, found = c, true
 		}
 	}
-
-	if len(sessions) > 0 {
-		sort.Sort(utils.ClusterInfoList(sessions))
-		return sessions[0], true, nil
-	}
-
-	return utils.ClusterInfo{}, false, nil
+	return selected, found, nil
 }
 
 func (s *ServerHandler) _getNodeLogs(clusterLogPathPrefix, sessionId, nodeId, folder, glob string) ([]byte, error) {
