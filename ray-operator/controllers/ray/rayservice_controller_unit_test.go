@@ -734,6 +734,7 @@ func TestUpdateWorkerPodsServeLabel(t *testing.T) {
 	tests := []struct {
 		proxies       map[string]utiltypes.ServeProxyDetails
 		name          string
+		proxyLocation string
 		oldLabel      string
 		workerIP      string
 		expectedLabel string
@@ -789,7 +790,7 @@ func TestUpdateWorkerPodsServeLabel(t *testing.T) {
 			expectedLabel: "false",
 		},
 		{
-			name:     "proxy on the worker is starting, keep the label",
+			name:     "proxy on the worker is starting, e.g. the Serve controller restarted, keep the true label",
 			oldLabel: "true",
 			workerIP: workerIP,
 			proxies: map[string]utiltypes.ServeProxyDetails{
@@ -799,11 +800,37 @@ func TestUpdateWorkerPodsServeLabel(t *testing.T) {
 			expectedLabel: "true",
 		},
 		{
+			name:     "proxy on the worker is starting on a new cluster, keep the false label until it is healthy",
+			oldLabel: "false",
+			workerIP: workerIP,
+			proxies: map[string]utiltypes.ServeProxyDetails{
+				"head":   headProxy,
+				"worker": {NodeIP: workerIP, NodeInstanceID: workerPodName, Status: utiltypes.ServeProxyStatusStarting},
+			},
+			expectedLabel: "false",
+		},
+		{
 			name:          "Serve has no proxy yet, keep the label",
 			oldLabel:      "true",
 			workerIP:      workerIP,
 			proxies:       nil,
 			expectedLabel: "true",
+		},
+		{
+			name:          "proxy_location is EveryNode but Serve has no proxy yet, keep the label",
+			proxyLocation: "EveryNode",
+			oldLabel:      "true",
+			workerIP:      workerIP,
+			proxies:       nil,
+			expectedLabel: "true",
+		},
+		{
+			name:          "proxy_location is Disabled, Serve never starts a proxy",
+			proxyLocation: utiltypes.ServeProxyLocationDisabled,
+			oldLabel:      "true",
+			workerIP:      workerIP,
+			proxies:       nil,
+			expectedLabel: "false",
 		},
 		{
 			name:     "worker Pod has no IP yet, keep the label",
@@ -858,7 +885,7 @@ func TestUpdateWorkerPodsServeLabel(t *testing.T) {
 				Scheme:   newScheme,
 			}
 
-			err := r.updateWorkerPodsServeLabel(ctx, &rayv1.RayService{}, &cluster, tc.proxies)
+			err := r.updateWorkerPodsServeLabel(ctx, &rayv1.RayService{}, &cluster, &utiltypes.ServeDetails{Proxies: tc.proxies, ProxyLocation: tc.proxyLocation})
 			require.NoError(t, err)
 
 			updatedWorkerPod := &corev1.Pod{}

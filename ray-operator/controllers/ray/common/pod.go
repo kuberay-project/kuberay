@@ -864,7 +864,7 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 
 	// For Worker Pod: Traffic readiness is determined by the readiness probe, so the RayClusterServingServiceLabelKey
 	// label is initially set to true. The rayservice controller sets it to false for the worker Pods that have no
-	// healthy Serve proxy, which keeps them out of the serve service even if the user overrides the readiness probe.
+	// healthy or starting Serve proxy, which keeps them out of the serve service even if the user overrides the readiness probe.
 	// For Head Pod: Traffic readiness is determined by the value of the RayClusterServingServiceLabelKey label.
 	// Initially, set the label to false and let the rayservice controller to manage its value.
 	if creatorCRDType == utils.RayServiceCRD {

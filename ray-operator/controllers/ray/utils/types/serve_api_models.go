@@ -43,6 +43,10 @@ const (
 	ServeProxyStatusStarting = "STARTING"
 )
 
+// ServeProxyLocationDisabled means that Serve does not run any proxy, so ServeDetails.Proxies stays empty.
+// Reference to https://docs.ray.io/en/latest/serve/api/doc/ray.serve.config.ProxyLocation.html
+const ServeProxyLocationDisabled = "Disabled"
+
 // ServeProxyDetails describes a Serve proxy actor. Only the fields that KubeRay uses are listed.
 // Reference to https://docs.ray.io/en/latest/serve/api/doc/ray.serve.schema.ProxyDetails.html
 type ServeProxyDetails struct {
@@ -56,6 +60,8 @@ type ServeProxyDetails struct {
 type ServeDetails struct {
 	Applications map[string]ServeApplicationDetails `json:"applications"`
 	// Proxies maps a Ray node ID to the Serve proxy actor running on that node.
-	Proxies    map[string]ServeProxyDetails `json:"proxies,omitempty"`
-	DeployMode string                       `json:"deploy_mode,omitempty"`
+	Proxies map[string]ServeProxyDetails `json:"proxies,omitempty"`
+	// ProxyLocation is omitted until Serve starts on the Ray cluster.
+	ProxyLocation string `json:"proxy_location,omitempty"`
+	DeployMode    string `json:"deploy_mode,omitempty"`
 }

@@ -1871,9 +1871,9 @@ func (r *RayServiceReconciler) reconcileServeTargetCapacity(ctx context.Context,
 //
 // (1) `isReady`: Whether the Serve applications are ready to serve incoming traffic or not.
 // (2) `newApplications`: The Serve applications' statuses.
-// (3) `proxies`: The Serve proxies, keyed by Ray node ID.
+// (3) `serveDetails`: The Serve details that the statuses come from, including the Serve proxies.
 // (4) `err`: If `err` is not nil, it means that KubeRay failed to get Serve application statuses from the dashboard.
-func getAndCheckServeStatus(ctx context.Context, dashboardClient dashboardclient.RayDashboardClientInterface) (bool, map[string]rayv1.AppStatus, map[string]utiltypes.ServeProxyDetails, error) {
+func getAndCheckServeStatus(ctx context.Context, dashboardClient dashboardclient.RayDashboardClientInterface) (bool, map[string]rayv1.AppStatus, *utiltypes.ServeDetails, error) {
 	logger := ctrl.LoggerFrom(ctx)
 	var serveAppStatuses map[string]*utiltypes.ServeApplicationStatus
 	serveDetails, err := dashboardClient.GetServeDetails(ctx)
@@ -1923,7 +1923,7 @@ func getAndCheckServeStatus(ctx context.Context, dashboardClient dashboardclient
 		logger.Info("No Serve application found. The RayCluster is not ready to serve requests. Set 'isReady' to false")
 		isReady = false
 	}
-	return isReady, newApplications, serveDetails.Proxies, nil
+	return isReady, newApplications, serveDetails, nil
 }
 
 func (r *RayServiceReconciler) getServeConfigFromCache(rayServiceInstance *rayv1.RayService, clusterName string) string {
@@ -2074,13 +2074,13 @@ func (r *RayServiceReconciler) reconcileServe(ctx context.Context, rayServiceIns
 	}
 
 	cachedServeConfigV2 := r.getServeConfigFromCache(rayServiceInstance, rayClusterInstance.Name)
-	isReady, serveApplications, serveProxies, err := getAndCheckServeStatus(ctx, rayDashboardClient)
+	isReady, serveApplications, serveDetails, err := getAndCheckServeStatus(ctx, rayDashboardClient)
 	if err != nil {
 		return false, serveApplications, err
 	}
 	// Reuse the Serve details from the request above, so keeping the worker Pods' serve label in sync with
 	// the Serve proxies does not send any extra request to the dashboard.
-	if err = r.updateWorkerPodsServeLabel(ctx, rayServiceInstance, rayClusterInstance, serveProxies); err != nil {
+	if err = r.updateWorkerPodsServeLabel(ctx, rayServiceInstance, rayClusterInstance, serveDetails); err != nil {
 		return false, serveApplications, err
 	}
 	shouldUpdate, reason := checkIfNeedSubmitServeApplications(cachedServeConfigV2, rayServiceInstance.Spec.ServeConfigV2, serveApplications)
@@ -2162,11 +2162,13 @@ func (r *RayServiceReconciler) updateHeadPodServeLabel(ctx context.Context, rayS
 // depend on the readiness probe, which users can override.
 //
 // A label that becomes stale while the operator is down is safe in the false direction: other proxies still route
-// requests to the Serve replicas on that Pod. In the true direction, the readiness probe still guards the Pod.
-func (r *RayServiceReconciler) updateWorkerPodsServeLabel(ctx context.Context, rayServiceInstance *rayv1.RayService, rayClusterInstance *rayv1.RayCluster, proxies map[string]utiltypes.ServeProxyDetails) error {
+// requests to the Serve replicas on that Pod. In the true direction, the default readiness probe still guards the Pod.
+func (r *RayServiceReconciler) updateWorkerPodsServeLabel(ctx context.Context, rayServiceInstance *rayv1.RayService, rayClusterInstance *rayv1.RayCluster, serveDetails *utiltypes.ServeDetails) error {
 	logger := ctrl.LoggerFrom(ctx)
+	proxies := serveDetails.Proxies
 	// Serve has not started any proxy yet, e.g. the Serve config has not been submitted. Keep the current labels.
-	if len(proxies) == 0 {
+	// If proxy_location is Disabled, Serve never starts a proxy, so no worker Pod can serve traffic.
+	if len(proxies) == 0 && serveDetails.ProxyLocation != utiltypes.ServeProxyLocationDisabled {
 		return nil
 	}
 
@@ -2196,7 +2198,10 @@ func (r *RayServiceReconciler) updateWorkerPodsServeLabel(ctx context.Context, r
 		if !hasProxy {
 			proxyStatus, hasProxy = proxyStatusByPodIP[workerPod.Status.PodIP]
 		}
-		// The proxy is starting. Keep the current label and let the readiness probe decide when the Pod is ready.
+		// Keep the current label while the proxy is starting. On a new cluster the label is usually already false,
+		// because the head proxy starts first, and it stays false until the proxy is healthy. Do not set it to false
+		// here, because a restarted Serve controller reports running proxies as STARTING until it checks them again.
+		// A proxy that replaces a crashed one is also STARTING, and then only the readiness probe guards the Pod.
 		if hasProxy && proxyStatus == utiltypes.ServeProxyStatusStarting {
 			continue
 		}
