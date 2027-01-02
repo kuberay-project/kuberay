@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -416,6 +417,136 @@ func setupTest(t *testing.T) {
 	require.NoError(t, err, "Fail to create requirement")
 	headSelector = labels.NewSelector().Add(*headNameReq)
 	workerSelector = labels.NewSelector().Add(*instanceReq).Add(*groupNameReq)
+}
+
+func TestWorkersToDeleteCacheMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		finalizer bool
+		failRead  bool
+	}{
+		{name: "delete completes immediately"},
+		{name: "terminating worker keeps its slot and index", finalizer: true},
+		{name: "read failure defers only this group", finalizer: true, failRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTest(t)
+			features.SetFeatureGateDuringTest(t, features.RayMultiHostIndexing, true)
+			ctx := context.Background()
+			cluster := testRayCluster.DeepCopy()
+			group := &cluster.Spec.WorkerGroupSpecs[0]
+			group.ScaleStrategy.WorkersToDelete = []string{"pod1"}
+			for i, obj := range testPods[1:4] {
+				pod := obj.(*corev1.Pod)
+				pod.Labels[utils.RayNodeTypeLabelKey] = string(rayv1.WorkerNode)
+				pod.Labels[utils.RayWorkerReplicaIndexKey] = strconv.Itoa(i)
+			}
+			target := testPods[1].(*corev1.Pod)
+			if tc.finalizer {
+				target.Finalizers = []string{"test.example/hold"}
+			}
+
+			// Reads through the informer miss pod1, but writes go to the API server.
+			api := clientFake.NewClientBuilder().WithRuntimeObjects(testPods[:4]...).Build()
+			hide := true
+			cached := interceptor.NewClient(api, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if hide && key == client.ObjectKeyFromObject(target) {
+						return k8serrors.NewNotFound(corev1.Resource("pods"), key.Name)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if err := c.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					if pods, ok := list.(*corev1.PodList); ok && hide {
+						pods.Items = slices.DeleteFunc(pods.Items, func(p corev1.Pod) bool { return p.Name == target.Name })
+					}
+					return nil
+				},
+			})
+			readErr := errors.New("API read failed")
+			failRead := tc.failRead
+			reads := 0
+			reader := interceptor.NewClient(api, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					require.Equal(t, client.ObjectKeyFromObject(target), key)
+					reads++
+					if failRead {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			r := &RayClusterReconciler{
+				Client:                     cached,
+				apiReader:                  reader,
+				Scheme:                     scheme.Scheme,
+				Recorder:                   &events.FakeRecorder{},
+				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(cached),
+			}
+			checkIndices := func(groupName string, indices ...string) {
+				t.Helper()
+				var pods corev1.PodList
+				require.NoError(t, api.List(ctx, &pods, common.RayClusterGroupPodsAssociationOptions(cluster, groupName).ToListOptions()...))
+				var got []string
+				for _, p := range pods.Items {
+					got = append(got, p.Labels[utils.RayWorkerReplicaIndexKey])
+				}
+				require.ElementsMatch(t, indices, got)
+			}
+
+			if tc.failRead {
+				other := group.DeepCopy()
+				other.GroupName = "other"
+				other.ScaleStrategy.WorkersToDelete = nil
+				cluster.Spec.WorkerGroupSpecs = append(cluster.Spec.WorkerGroupSpecs, *other)
+				group = &cluster.Spec.WorkerGroupSpecs[0]
+				require.ErrorIs(t, r.reconcilePods(ctx, cluster), readErr)
+				checkIndices(other.GroupName, "0", "1", "2")
+				checkIndices(groupNameStr, "0", "1", "2")
+				group.ScaleStrategy.WorkersToDelete = nil
+				failRead = false
+			}
+			require.NoError(t, r.reconcilePods(ctx, cluster))
+			checkIndices(groupNameStr, "0", "1", "2")
+			var pod corev1.Pod
+			err := api.Get(ctx, client.ObjectKeyFromObject(target), &pod)
+			if tc.finalizer {
+				require.NoError(t, err)
+				require.NotNil(t, pod.DeletionTimestamp)
+
+				// A terminating Pod must not trigger a second, random deletion.
+				t.Setenv(utils.ENABLE_RANDOM_POD_DELETE, "true")
+				group.Replicas = ptr.To[int32](2)
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+				checkIndices(groupNameStr, "0", "1", "2")
+
+				// The autoscaler clears the list while the cache is still behind.
+				group.ScaleStrategy.WorkersToDelete = nil
+				group.Replicas = ptr.To[int32](5)
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+				checkIndices(groupNameStr, "0", "1", "2", "3", "4")
+
+				// Seeing the same Pod in the cache must not count it twice.
+				hide = false
+				before := reads
+				group.Replicas = ptr.To[int32](6)
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+				checkIndices(groupNameStr, "0", "1", "2", "3", "4", "5")
+				require.Equal(t, before, reads)
+				pod.Finalizers = nil
+				require.NoError(t, api.Update(ctx, &pod))
+				require.NoError(t, r.reconcilePods(ctx, cluster))
+				checkIndices(groupNameStr, "0", "1", "2", "3", "4", "5")
+			} else {
+				require.True(t, k8serrors.IsNotFound(err))
+				require.Equal(t, 1, reads)
+			}
+			require.Empty(t, r.rayClusterScaleExpectation.UnobservedDeletes(cluster.Namespace, cluster.Name, groupNameStr))
+		})
+	}
 }
 
 func TestReconcile_RemoveWorkersToDelete_RandomDelete(t *testing.T) {

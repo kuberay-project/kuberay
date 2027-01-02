@@ -57,6 +57,7 @@ var DefaultRequeueDuration = 2 * time.Second
 func NewReconciler(mgr manager.Manager, options RayClusterReconcilerOptions) *RayClusterReconciler {
 	return &RayClusterReconciler{
 		Client:                     mgr.GetClient(),
+		apiReader:                  mgr.GetAPIReader(),
 		Scheme:                     mgr.GetScheme(),
 		Recorder:                   mgr.GetEventRecorder("raycluster-controller"),
 		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(mgr.GetClient()),
@@ -67,6 +68,7 @@ func NewReconciler(mgr manager.Manager, options RayClusterReconcilerOptions) *Ra
 // RayClusterReconciler reconciles a RayCluster object
 type RayClusterReconciler struct {
 	client.Client
+	apiReader                  client.Reader
 	Scheme                     *k8sruntime.Scheme
 	Recorder                   events.EventRecorder
 	rayClusterScaleExpectation expectations.RayClusterScaleExpectation
@@ -977,6 +979,29 @@ func (r *RayClusterReconciler) cleanupBatchSchedulerResources(ctx context.Contex
 	return nil
 }
 
+// A delete by name can precede the informer's first observation of a Pod.
+// Use the API server to resolve only the targets still missing from the cache.
+func (r *RayClusterReconciler) resolveUnlistedWorkers(ctx context.Context, instance *rayv1.RayCluster, group string, pending sets.Set[string], reserved map[string]string) error {
+	for name := range pending {
+		if _, ok := reserved[name]; ok {
+			continue
+		}
+		key := client.ObjectKey{Namespace: instance.Namespace, Name: name}
+		var pod corev1.Pod
+		err := r.apiReader.Get(ctx, key, &pod)
+		if err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("checking deleted worker %s: %w", key, err)
+		}
+		if errors.IsNotFound(err) || pod.Labels[utils.RayClusterLabelKey] != instance.Name || pod.Labels[utils.RayNodeGroupLabelKey] != group {
+			r.rayClusterScaleExpectation.ForgetPod(instance.Namespace, name)
+			continue
+		}
+		// Even a worker without an index occupies one slot.
+		reserved[name] = pod.Labels[utils.RayWorkerReplicaIndexKey]
+	}
+	return nil
+}
+
 func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv1.RayCluster) error {
 	logger := ctrl.LoggerFrom(ctx)
 
@@ -1163,6 +1188,22 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			continue
 		}
 
+		pending := r.rayClusterScaleExpectation.UnobservedDeletes(instance.Namespace, instance.Name, worker.GroupName)
+		missing := sets.New(worker.ScaleStrategy.WorkersToDelete...)
+		reserved := make(map[string]string)
+		if len(pending) > 0 || len(missing) > 0 {
+			// Once a pending worker reaches the cache, count it only as reserved
+			// capacity. It must not be deleted again or selected for scale-down.
+			workerPods.Items = slices.DeleteFunc(workerPods.Items, func(pod corev1.Pod) bool {
+				missing.Delete(pod.Name)
+				if !pending.Has(pod.Name) {
+					return false
+				}
+				reserved[pod.Name] = pod.Labels[utils.RayWorkerReplicaIndexKey]
+				return true
+			})
+		}
+
 		// Delete unhealthy worker Pods.
 		deletedWorkers := make(map[string]struct{})
 		deleted := struct{}{}
@@ -1198,8 +1239,18 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			pod := corev1.Pod{}
 			pod.Name = podsToDelete
 			pod.Namespace = utils.GetNamespace(instance.ObjectMeta)
+			if pending.Has(pod.Name) {
+				continue
+			}
 			logger.Info("Deleting pod", "namespace", pod.Namespace, "name", pod.Name)
-			if err := r.Delete(ctx, &pod); err != nil {
+			err := r.Delete(ctx, &pod)
+			if err == nil && missing.Has(pod.Name) {
+				pending.Insert(pod.Name)
+				r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, worker.GroupName, pod.Name, expectations.UnobservedDelete)
+				r.Recorder.Eventf(instance, nil, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), string(utils.DeleteAction), "Requested deletion of uncached pod %s/%s", pod.Namespace, pod.Name)
+				continue
+			}
+			if err != nil {
 				if !errors.IsNotFound(err) {
 					logger.Info("reconcilePods", "Fail to delete Pod", pod.Name, "error", err)
 					r.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), string(utils.DeleteAction), "Failed deleting pod %s/%s, %v", pod.Namespace, pod.Name, err)
@@ -1241,7 +1292,26 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			}
 			logger.Info("reconcilePods: found existing replica indices", "group", worker.GroupName, "indices", validReplicaIndices)
 		}
+
+		if len(pending) > 0 {
+			if err := r.resolveUnlistedWorkers(ctx, instance, worker.GroupName, pending, reserved); err != nil {
+				errs = append(errs, err)
+				if diff > 0 {
+					continue
+				}
+			}
+		}
 		if diff > 0 {
+			// Reservations only reduce scale-up. They must never cause extra deletions.
+			diff -= len(reserved)
+			if diff <= 0 {
+				continue
+			}
+			for _, label := range reserved {
+				if index, err := strconv.Atoi(label); err == nil {
+					validReplicaIndices[index] = true
+				}
+			}
 			// pods need to be added
 			logger.Info("reconcilePods", "Number workers to add", diff, "Worker group", worker.GroupName)
 			if utils.IsTLSEnabled(&instance.Spec) {

@@ -8,11 +8,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const HeadGroup = ""
+
+// UnobservedDelete tracks a successful delete of a worker missing from the
+// cached list. A cache miss cannot confirm its removal in a later pass.
+const UnobservedDelete ScaleAction = "unobserved-delete"
 
 // ScaleAction is the action of scale, like create and delete.
 type ScaleAction string
@@ -36,6 +41,8 @@ var ExpectationsTimeout = time.Second * 30
 // RayClusterScaleExpectation is an interface that to set and wait on expectations of RayCluster groups scale.
 type RayClusterScaleExpectation interface {
 	ExpectScalePod(namespace, rayClusterName, group, podName string, action ScaleAction)
+	UnobservedDeletes(namespace, rayClusterName, group string) sets.Set[string]
+	ForgetPod(namespace, name string)
 	IsSatisfied(ctx context.Context, namespace, rayClusterName, group string) bool
 	Delete(rayClusterName, namespace string)
 }
@@ -90,25 +97,44 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 	return false
 }
 
-func (r *rayClusterScaleExpectationImpl) IsSatisfied(ctx context.Context, namespace, rayClusterName, group string) (isSatisfied bool) {
+func (r *rayClusterScaleExpectationImpl) groupItems(namespace, rayClusterName, group string) []any {
 	items, err := r.itemsCache.ByIndex(GroupIndex, fmt.Sprintf("%s/%s/%s", namespace, rayClusterName, group))
 	if err != nil {
 		// An error occurs when there is no corresponding IndexFunc for GroupIndex. This should be a fatal error.
 		panic(err)
 	}
+	return items
+}
+
+func (r *rayClusterScaleExpectationImpl) UnobservedDeletes(namespace, rayClusterName, group string) sets.Set[string] {
+	names := sets.New[string]()
+	for _, item := range r.groupItems(namespace, rayClusterName, group) {
+		if rp := item.(*rayPod); rp.action == UnobservedDelete {
+			names.Insert(rp.name)
+		}
+	}
+	return names
+}
+
+func (r *rayClusterScaleExpectationImpl) ForgetPod(namespace, name string) {
+	if err := r.itemsCache.Delete(&rayPod{namespace: namespace, name: name}); err != nil {
+		panic(err)
+	}
+}
+
+func (r *rayClusterScaleExpectationImpl) IsSatisfied(ctx context.Context, namespace, rayClusterName, group string) (isSatisfied bool) {
+	items := r.groupItems(namespace, rayClusterName, group)
 	for i := range items {
 		rp := items[i].(*rayPod)
-		isPodSatisfied := r.isPodScaled(ctx, rp)
-
-		if !isPodSatisfied {
+		// These workers reserve individual slots without blocking the group.
+		if rp.action == UnobservedDelete {
+			continue
+		}
+		if !r.isPodScaled(ctx, rp) {
 			return false
 		}
 
-		// delete satisfied item in cache
-		if err := r.itemsCache.Delete(items[i]); err != nil {
-			// Fatal error in KeyFunc.
-			panic(err)
-		}
+		r.ForgetPod(rp.namespace, rp.name)
 	}
 	return true
 }
@@ -171,6 +197,12 @@ type fakeRayClusterScaleExpectation struct{}
 
 func (r *fakeRayClusterScaleExpectation) ExpectScalePod(_, _, _, _ string, _ ScaleAction) {
 }
+
+func (r *fakeRayClusterScaleExpectation) UnobservedDeletes(_, _, _ string) sets.Set[string] {
+	return sets.New[string]()
+}
+
+func (r *fakeRayClusterScaleExpectation) ForgetPod(_, _ string) {}
 
 func (r *fakeRayClusterScaleExpectation) IsSatisfied(_ context.Context, _, _, _ string) bool {
 	return true
