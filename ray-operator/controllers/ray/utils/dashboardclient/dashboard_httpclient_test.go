@@ -80,6 +80,30 @@ var _ = Describe("RayFrameworkGenerator", func() {
 		Expect(rayJobRequest.Resources).To(Equal(map[string]float32{"r1": 0.1, "r2": 0.2}))
 	})
 
+	It("Test ConvertRayJobToReq with EntrypointMemory", func() {
+		rayJobRequest, err := ConvertRayJobToReq(&rayv1.RayJob{
+			Spec: rayv1.RayJobSpec{
+				Entrypoint:       "python script.py",
+				EntrypointMemory: 2147483648,
+			},
+		})
+		Expect(err).ToNot(HaveOccurred())
+		// Ray only accepts an integer here, so check the JSON body and not just the Go field.
+		body, err := json.Marshal(rayJobRequest)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(body).To(MatchJSON(`{"entrypoint":"python script.py","entrypoint_memory":2147483648}`))
+	})
+
+	It("Test ConvertRayJobToReq without EntrypointMemory", func() {
+		rayJobRequest, err := ConvertRayJobToReq(&rayv1.RayJob{
+			Spec: rayv1.RayJobSpec{Entrypoint: "python script.py"},
+		})
+		Expect(err).ToNot(HaveOccurred())
+		body, err := json.Marshal(rayJobRequest)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(body).To(MatchJSON(`{"entrypoint":"python script.py"}`))
+	})
+
 	It("Test ConvertRayJobToReq with invalid EntrypointResources", func() {
 		_, err := ConvertRayJobToReq(&rayv1.RayJob{
 			Spec: rayv1.RayJobSpec{

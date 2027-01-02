@@ -33,6 +33,7 @@ type RayJobRequest struct {
 	SubmissionId string             `json:"submission_id,omitempty"`
 	NumCpus      float32            `json:"entrypoint_num_cpus,omitempty"`
 	NumGpus      float32            `json:"entrypoint_num_gpus,omitempty"`
+	Memory       int64              `json:"entrypoint_memory,omitempty"`
 }
 
 type RayJobResponse struct {

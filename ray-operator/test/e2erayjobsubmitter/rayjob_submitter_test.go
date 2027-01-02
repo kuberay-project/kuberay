@@ -35,7 +35,7 @@ func TestRayJobSubmitter(t *testing.T) {
 		image := SubmitterImage
 		SubmitterPodTemplate.Spec.Containers[0].Image = &image
 		SubmitterPodTemplate.Spec.Containers[0].Command = []string{"/submitter"}
-		SubmitterPodTemplate.Spec.Containers[0].Args = []string{"--runtime-env-json", `{"pip":["requests==2.26.0","pendulum==2.1.2"],"env_vars":{"counter_name":"test_counter"}}`, "--", "python", "/home/ray/jobs/counter.py"}
+		SubmitterPodTemplate.Spec.Containers[0].Args = []string{"--runtime-env-json", `{"pip":["requests==2.26.0","pendulum==2.1.2"],"env_vars":{"counter_name":"test_counter"}}`, "--entrypoint-memory", "104857600", "--", "python", "/home/ray/jobs/counter.py"}
 		rayJobAC := rayv1ac.RayJob("successful-rayjob", namespace.Name).WithSpec(
 			rayv1ac.RayJobSpec().
 				WithRayClusterSpec(NewRayClusterSpec(MountConfigMap[rayv1ac.RayClusterSpecApplyConfiguration](TestScript, "/home/ray/jobs"))).

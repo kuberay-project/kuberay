@@ -36,6 +36,7 @@ func TestRayJobLightWeightMode(t *testing.T) {
 				WithEntrypoint("python /home/ray/jobs/counter.py").
 				WithEntrypointNumCpus(2).
 				WithEntrypointNumGpus(2).
+				WithEntrypointMemory(100 * 1024 * 1024).
 				WithEntrypointResources(`{"R1": 2}`).
 				WithRuntimeEnvYAML(`
 env_vars:
