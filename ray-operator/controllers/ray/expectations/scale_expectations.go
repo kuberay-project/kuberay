@@ -22,6 +22,9 @@ const (
 	Create ScaleAction = "create"
 	// Delete action
 	Delete ScaleAction = "delete"
+	// DeleteStarted waits for the cache to observe deletion. Callers must keep
+	// terminating Pods in their capacity and replica-index accounting.
+	DeleteStarted ScaleAction = "delete-started"
 )
 
 const (
@@ -82,10 +85,11 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 		//   before the second reconciliation. This would lead to never satisfying the expected condition.
 		//   Avoid this by setting a timeout.
 		return rp.recordTimestamp.Add(ExpectationsTimeout).Before(time.Now())
-	case Delete:
+	case Delete, DeleteStarted:
 		if err := r.Get(ctx, types.NamespacedName{Name: rp.name, Namespace: rp.namespace}, pod); err != nil {
 			return errors.IsNotFound(err)
 		}
+		return rp.action == DeleteStarted && !pod.DeletionTimestamp.IsZero()
 	}
 	return false
 }
