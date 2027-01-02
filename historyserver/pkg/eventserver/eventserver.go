@@ -30,6 +30,8 @@ type EventHandler struct {
 	ClusterJobMap      *types.ClusterJobMap
 	ClusterNodeMap     *types.ClusterNodeMap
 	ClusterLogEventMap *types.ClusterLogEventMap // For /events API (Log Events from logs/events/)
+
+	ClusterSubmissionJobMap *types.ClusterSubmissionJobMap
 }
 
 var eventFilePattern = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}-\d{2}(-\d+)?(\.jsonl)?(\.gz)?$`)
@@ -118,6 +120,9 @@ func NewEventHandler(reader storage.StorageReader) *EventHandler {
 			ClusterNodeMap: make(map[string]*types.NodeMap),
 		},
 		ClusterLogEventMap: types.NewClusterLogEventMap(),
+		ClusterSubmissionJobMap: &types.ClusterSubmissionJobMap{
+			ClusterSubmissionJobMap: make(map[string]*types.SubmissionJobMap),
+		},
 	}
 }
 
@@ -429,12 +434,6 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 			return nil
 		}
 
-		// TODO(chiayi): Will need to convert status timeline once it is added as well
-		// Following fields are related to status transition:
-		//  - status
-		//  - message
-		//  - errorType
-		//  - driverExitCode
 		var stateTransitions []types.JobStateTransition
 		for _, transition := range stateTransitionUnstructed {
 			tr, ok := transition.(map[string]any)
@@ -461,7 +460,6 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 
 		jobMap := h.ClusterJobMap.GetOrCreateJobMap(clusterSessionKey)
 		jobMap.CreateOrMergeJob(jobId, func(j *types.Job) {
-			// TODO(chiayi): take care of status (job progress) state if part of DriverJobLifecycleEvent
 			j.JobID = jobId
 
 			type stateTransitionKey struct {
@@ -512,6 +510,10 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 		return h.handleNodeLifecycleEvent(eventMap, clusterSessionKey)
 	case types.TASK_PROFILE_EVENT:
 		return h.handleTaskProfileEvent(eventMap, clusterSessionKey)
+	case types.SUBMISSION_JOB_DEFINITION_EVENT:
+		return h.handleSubmissionJobDefinitionEvent(eventMap, clusterSessionKey)
+	case types.SUBMISSION_JOB_LIFECYCLE_EVENT:
+		return h.handleSubmissionJobLifecycleEvent(eventMap, clusterSessionKey)
 	default:
 		logrus.Infof("Event not supported, skipping: %v", eventMap)
 	}
@@ -638,6 +640,26 @@ func (h *EventHandler) getJobsMap(clusterName string) map[string]types.Job {
 
 	jobs := make(map[string]types.Job, len(jobMap.JobMap))
 	for id, job := range jobMap.JobMap {
+		jobs[id] = job.DeepCopy()
+	}
+	return jobs
+}
+
+// getSubmissionJobsMap returns a thread-safe deep copy of the submission jobs of a cluster session.
+func (h *EventHandler) getSubmissionJobsMap(clusterSessionKey string) map[string]types.SubmissionJob {
+	h.ClusterSubmissionJobMap.Mu.RLock()
+	defer h.ClusterSubmissionJobMap.Mu.RUnlock()
+
+	jobMap, ok := h.ClusterSubmissionJobMap.ClusterSubmissionJobMap[clusterSessionKey]
+	if !ok {
+		return map[string]types.SubmissionJob{}
+	}
+
+	jobMap.Mu.Lock()
+	defer jobMap.Mu.Unlock()
+
+	jobs := make(map[string]types.SubmissionJob, len(jobMap.SubmissionJobMap))
+	for id, job := range jobMap.SubmissionJobMap {
 		jobs[id] = job.DeepCopy()
 	}
 	return jobs
@@ -955,6 +977,70 @@ func (h *EventHandler) handleNodeLifecycleEvent(eventMap map[string]any, cluster
 		)
 	})
 
+	return nil
+}
+
+// handleSubmissionJobDefinitionEvent stores the entrypoint and config of a job
+// submitted through the Ray Jobs API. Ray emits it once per submission.
+func (h *EventHandler) handleSubmissionJobDefinitionEvent(eventMap map[string]any, clusterSessionKey string) error {
+	jobDef, ok := eventMap["submissionJobDefinitionEvent"]
+	if !ok {
+		return fmt.Errorf("event does not have 'submissionJobDefinitionEvent' field")
+	}
+
+	jsonJobDef, err := json.Marshal(jobDef)
+	if err != nil {
+		return fmt.Errorf("failed to marshal submission job definition event: %w", err)
+	}
+
+	var currJob types.SubmissionJob
+	if err := json.Unmarshal(jsonJobDef, &currJob); err != nil {
+		return fmt.Errorf("failed to unmarshal submission job definition event: %w", err)
+	}
+	if currJob.SubmissionID == "" {
+		return fmt.Errorf("submission ID is empty")
+	}
+
+	jobMap := h.ClusterSubmissionJobMap.GetOrCreateSubmissionJobMap(clusterSessionKey)
+	jobMap.CreateOrMergeSubmissionJob(currJob.SubmissionID, func(j *types.SubmissionJob) {
+		// Keep the state transitions of lifecycle events that arrived first.
+		j.EntryPoint = currJob.EntryPoint
+		j.Config = currJob.Config
+	})
+	return nil
+}
+
+// handleSubmissionJobLifecycleEvent merges the state transitions of a job
+// submitted through the Ray Jobs API. Ray emits one on every status change.
+func (h *EventHandler) handleSubmissionJobLifecycleEvent(eventMap map[string]any, clusterSessionKey string) error {
+	jobLifecycle, ok := eventMap["submissionJobLifecycleEvent"]
+	if !ok {
+		return fmt.Errorf("event does not have 'submissionJobLifecycleEvent' field")
+	}
+
+	jsonJobLifecycle, err := json.Marshal(jobLifecycle)
+	if err != nil {
+		return fmt.Errorf("failed to marshal submission job lifecycle event: %w", err)
+	}
+
+	var currJob types.SubmissionJob
+	if err := json.Unmarshal(jsonJobLifecycle, &currJob); err != nil {
+		return fmt.Errorf("failed to unmarshal submission job lifecycle event: %w", err)
+	}
+	if currJob.SubmissionID == "" {
+		return fmt.Errorf("submission ID is empty")
+	}
+	if len(currJob.StateTransitions) == 0 {
+		return fmt.Errorf("submission job lifecycle event does not have any state transitions")
+	}
+	for i := range currJob.StateTransitions {
+		currJob.StateTransitions[i].DriverNodeID = normalizeIDToHex(currJob.StateTransitions[i].DriverNodeID)
+	}
+
+	jobMap := h.ClusterSubmissionJobMap.GetOrCreateSubmissionJobMap(clusterSessionKey)
+	jobMap.CreateOrMergeSubmissionJob(currJob.SubmissionID, func(j *types.SubmissionJob) {
+		j.StateTransitions = MergeStateTransitions(j.StateTransitions, currJob.StateTransitions)
+	})
 	return nil
 }
 

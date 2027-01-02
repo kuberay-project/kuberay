@@ -78,6 +78,7 @@ func TestSessionCache_ReadEndpointsRoundTripIsLossless(t *testing.T) {
 		{"nodes", "/nodes", "node-e2e-dead"},
 		{"actors", "/logical/actors", "actor-e2e-cafe"},
 		{"jobs", "/api/jobs/", "sub-e2e-bbbb"},
+		{"submission jobs", "/api/jobs/", "e2e-submission-failed"},
 		{"tasks", "/api/v0/tasks", "task-e2e-1111"},
 		{"events_customFields", "/events/", "e2e-custom-value"},
 	}

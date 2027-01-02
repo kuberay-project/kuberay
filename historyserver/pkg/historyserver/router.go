@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -883,20 +885,7 @@ func (s *ServerHandler) getJobs(req *restful.Request, resp *restful.Response) {
 		return
 	}
 
-	jobs := make([]eventtypes.Job, 0, len(snap.Jobs))
-	for _, job := range snap.Jobs {
-		jobs = append(jobs, job)
-	}
-
-	// Formate response to match Ray Dashboard API format
-	formattedJobs := make([]any, 0)
-	for _, job := range jobs {
-		formattedJobs = append(formattedJobs, formatJobForResponse(job))
-	}
-
-	response := formattedJobs
-
-	respData, err := json.Marshal(response)
+	respData, err := json.Marshal(formatJobsForResponse(snap.Jobs, snap.SubmissionJobs))
 	if err != nil {
 		logrus.Errorf("Failed to marshal jobs response: %v", err)
 		resp.WriteErrorString(http.StatusInternalServerError, err.Error())
@@ -919,23 +908,138 @@ func findJobByID(jobs map[string]eventtypes.Job, id string) (eventtypes.Job, boo
 	if job, found := jobs[id]; found {
 		return job, true
 	}
+	job, found := lastDriverBySubmissionID(jobs)[id]
+	return job, found
+}
 
-	var result eventtypes.Job
-	var lastDriverID string
-	found := false
-	for coreID, job := range jobs {
-		if getJobSubmissionID(job) != id {
-			continue
-		}
-		// Ray Dashboard selects the last driver by ordered hex core job ID
-		// when multiple drivers belong to the same submission.
-		if !found || coreID > lastDriverID {
-			result = job
-			lastDriverID = coreID
-			found = true
+// lastDriverBySubmissionID maps each submission ID to its driver with the
+// largest hex core job ID, which Ray Dashboard shows for the submission.
+// Ref: https://github.com/ray-project/ray/blob/57eb4449db0fd947ffd304817e4e063bcf7adeb3/python/ray/dashboard/modules/job/utils.py#L158-L162
+func lastDriverBySubmissionID(jobs map[string]eventtypes.Job) map[string]eventtypes.Job {
+	drivers := make(map[string]eventtypes.Job)
+	for _, coreID := range slices.Sorted(maps.Keys(jobs)) {
+		if submissionID := getJobSubmissionID(jobs[coreID]); submissionID != "" {
+			drivers[submissionID] = jobs[coreID]
 		}
 	}
-	return result, found
+	return drivers
+}
+
+// formatJobsForResponse lists jobs like Ray Dashboard's /api/jobs/: a row per
+// submission job, joined with its last driver, then a row per other driver.
+// Ref: https://github.com/ray-project/ray/blob/57eb4449db0fd947ffd304817e4e063bcf7adeb3/python/ray/dashboard/modules/job/job_head.py#L533-L566
+func formatJobsForResponse(jobs map[string]eventtypes.Job, submissionJobs map[string]eventtypes.SubmissionJob) []map[string]any {
+	lastDrivers := lastDriverBySubmissionID(jobs)
+	formatted := make([]map[string]any, 0, len(jobs)+len(submissionJobs))
+	for submissionID, submissionJob := range submissionJobs {
+		var driver *eventtypes.Job
+		if lastDriver, found := lastDrivers[submissionID]; found {
+			driver = &lastDriver
+		}
+		formatted = append(formatted, formatSubmissionJobForResponse(submissionJob, driver))
+	}
+	for _, job := range jobs {
+		if _, found := submissionJobs[getJobSubmissionID(job)]; found {
+			continue
+		}
+		formatted = append(formatted, formatJobForResponse(job))
+	}
+	return formatted
+}
+
+// findJobForResponse looks a job up like Ray Dashboard's find_job_by_ids. A core
+// job ID comes first; a driver of a submission job resolves to that submission
+// job, shown with this driver. A submission ID comes next.
+// Ref: https://github.com/ray-project/ray/blob/57eb4449db0fd947ffd304817e4e063bcf7adeb3/python/ray/dashboard/modules/job/utils.py#L208-L248
+func findJobForResponse(jobs map[string]eventtypes.Job, submissionJobs map[string]eventtypes.SubmissionJob, id string) (map[string]any, bool) {
+	var driver *eventtypes.Job
+	submissionID := id
+	if job, found := findJobByID(jobs, id); found {
+		driver = &job
+		submissionID = getJobSubmissionID(job)
+	}
+	if submissionJob, found := submissionJobs[submissionID]; found {
+		return formatSubmissionJobForResponse(submissionJob, driver), true
+	}
+	if driver == nil {
+		return nil, false
+	}
+	return formatJobForResponse(*driver), true
+}
+
+// formatSubmissionJobForResponse formats a submission job like Ray's JobDetails
+// of type SUBMISSION, with null for unset fields as Ray does. driver is nil when
+// the entrypoint never started a Ray driver.
+// Ref: https://github.com/ray-project/ray/blob/57eb4449db0fd947ffd304817e4e063bcf7adeb3/python/ray/dashboard/modules/job/pydantic_models.py#L38
+func formatSubmissionJobForResponse(job eventtypes.SubmissionJob, driver *eventtypes.Job) map[string]any {
+	// Without a lifecycle event, latest is the zero value and formats as null.
+	latest, _ := job.LatestTransition()
+	result := map[string]any{
+		"type":                      "SUBMISSION",
+		"submission_id":             job.SubmissionID,
+		"job_id":                    nil,
+		"driver_info":               nil,
+		"status":                    string(latest.State),
+		"entrypoint":                job.EntryPoint,
+		"message":                   nil,
+		"error_type":                nil,
+		"start_time":                nil,
+		"end_time":                  nil,
+		"metadata":                  job.Config.Metadata,
+		"runtime_env":               parseRuntimeEnv(job.Config.SerializedRuntimeEnv),
+		"driver_agent_http_address": nil,
+		"driver_node_id":            nil,
+		"driver_exit_code":          nil,
+	}
+	if driver != nil {
+		result["job_id"] = driver.JobID
+		result["driver_info"] = formatDriverInfo(*driver)
+	}
+	if latest.Message != "" {
+		result["message"] = latest.Message
+	}
+	if latest.ErrorType != "" {
+		result["error_type"] = latest.ErrorType
+	}
+	if latest.DriverAgentHttpAddress != "" {
+		result["driver_agent_http_address"] = latest.DriverAgentHttpAddress
+	}
+	if latest.DriverNodeID != "" {
+		result["driver_node_id"] = latest.DriverNodeID
+	}
+	if latest.DriverExitCode != nil {
+		result["driver_exit_code"] = *latest.DriverExitCode
+	}
+	if startTime := job.StartTime(); !startTime.IsZero() {
+		result["start_time"] = startTime.UnixMilli()
+	}
+	if endTime := job.EndTime(); !endTime.IsZero() {
+		result["end_time"] = endTime.UnixMilli()
+	}
+	return result
+}
+
+// parseRuntimeEnv decodes a serialized runtime env. Unless
+// RAY_DASHBOARD_REDACT_RUNTIME_ENV is false, Ray masks its env_vars values
+// before exporting events.
+func parseRuntimeEnv(serialized string) map[string]any {
+	if serialized == "" {
+		return nil
+	}
+	var runtimeEnv map[string]any
+	if err := json.Unmarshal([]byte(serialized), &runtimeEnv); err != nil {
+		logrus.Warnf("Failed to parse serialized runtime env: %v", err)
+		return nil
+	}
+	return runtimeEnv
+}
+
+func formatDriverInfo(job eventtypes.Job) map[string]any {
+	return map[string]any{
+		"id":              job.JobID,
+		"node_ip_address": job.DriverNodeIPAddress,
+		"pid":             job.DriverPID,
+	}
 }
 
 // formatJobForResponse will convert eventtypes.Job to the format expected by Ray Dashboard
@@ -981,14 +1085,10 @@ func formatJobForResponse(job eventtypes.Job) map[string]any {
 		"message":                   job.Message,
 		"entrypoint":                job.EntryPoint,
 		"status":                    status,
-		"driver_info": map[string]any{
-			"id":              job.JobID,
-			"node_ip_address": job.DriverNodeIPAddress,
-			"pid":             job.DriverPID,
-		},
-		"job_id":        job.JobID,
-		"submission_id": submissionID,
-		"type":          jobType,
+		"driver_info":               formatDriverInfo(job),
+		"job_id":                    job.JobID,
+		"submission_id":             submissionID,
+		"type":                      jobType,
 	}
 
 	if !job.StartTime.IsZero() {
@@ -1019,7 +1119,7 @@ func (s *ServerHandler) getJob(req *restful.Request, resp *restful.Response) {
 		return
 	}
 
-	job, found := findJobByID(snap.Jobs, jobID)
+	job, found := findJobForResponse(snap.Jobs, snap.SubmissionJobs, jobID)
 	if !found {
 		// Ray returns 404 here; a 200 with a plain-text body is parsed as job
 		// data by the dashboard frontend and renders a blank page.
@@ -1027,7 +1127,7 @@ func (s *ServerHandler) getJob(req *restful.Request, resp *restful.Response) {
 		return
 	}
 
-	respData, err := json.Marshal(formatJobForResponse(job))
+	respData, err := json.Marshal(job)
 	if err != nil {
 		logrus.Errorf("Failed to marshal jobs response: %v", err)
 		resp.WriteErrorString(http.StatusInternalServerError, err.Error())

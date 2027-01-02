@@ -7,7 +7,7 @@ metadata:
 spec:
   # enableK8sTokenAuth requires Ray 2.55.0+. authOptions.secretName must NOT be
   # set at the same time.
-  rayVersion: '2.58.0'
+  rayVersion: '2.61.0'
   authOptions:
     mode: 'token'
     enableK8sTokenAuth: true
@@ -21,7 +21,7 @@ spec:
         containers:
         - name: ray-head
           imagePullPolicy: IfNotPresent
-          image: rayproject/ray:2.58.0
+          image: rayproject/ray:2.61.0
           env:
           - name: RAY_TMP_ROOT
             value: &rayTmpRoot /tmp/ray
@@ -33,6 +33,8 @@ spec:
             value: "http://localhost:8084/v1/events"
           - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES
             value: "ALL"
+          - name: RAY_ENABLE_PYTHON_RAY_EVENT_TYPES
+            value: "SUBMISSION_JOB_DEFINITION_EVENT,SUBMISSION_JOB_LIFECYCLE_EVENT"
           resources:
             limits:
               cpu: "5"
@@ -127,7 +129,7 @@ spec:
         containers:
         - name: ray-worker
           imagePullPolicy: IfNotPresent
-          image: rayproject/ray:2.58.0
+          image: rayproject/ray:2.61.0
           env:
           - name: RAY_TMP_ROOT
             value: *rayTmpRoot
@@ -139,6 +141,8 @@ spec:
             value: "http://localhost:8084/v1/events"
           - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES
             value: "ALL"
+          - name: RAY_ENABLE_PYTHON_RAY_EVENT_TYPES
+            value: "SUBMISSION_JOB_DEFINITION_EVENT,SUBMISSION_JOB_LIFECYCLE_EVENT"
           resources:
             limits:
               cpu: "2"
