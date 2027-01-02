@@ -1,0 +1,60 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../default-with-webhooks
+# Include only when enabling NodeLabelDelivery and configuring --allowed-node-labels.
+# - node_label_delivery_rbac.yaml
+patches:
+- path: remove_operator_rbac.yaml
+- target:
+    kind: Deployment
+    name: kuberay-operator
+  patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: kuberay-operator
+    spec:
+      strategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxUnavailable: 0
+          maxSurge: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/component: kuberay-webhook
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: kuberay-webhook
+        spec:
+          containers:
+          - name: kuberay-operator
+            env:
+            - name: ENABLE_CONTROLLERS
+              value: "false"
+            readinessProbe:
+              httpGet:
+                path: /readyz
+                port: 8082
+            livenessProbe:
+              httpGet:
+                path: /healthz
+                port: 8082
+- target:
+    kind: Service
+    name: kuberay-operator|kuberay-webhook-service
+  patch: |-
+    - op: replace
+      path: /spec/selector/app.kubernetes.io~1component
+      value: kuberay-webhook
+- target:
+    kind: Deployment|Service|ServiceAccount
+    name: kuberay-operator
+  patch: |-
+    - op: replace
+      path: /metadata/name
+      value: kuberay-webhook
+    - op: replace
+      path: /metadata/labels/app.kubernetes.io~1component
+      value: kuberay-webhook
