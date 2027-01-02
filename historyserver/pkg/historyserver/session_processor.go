@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -15,6 +16,9 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 )
+
+// DefaultStorageRefreshInterval limits storage checks for each active session.
+const DefaultStorageRefreshInterval = time.Minute
 
 // SessionStatus is ProcessSession's outcome classification. Success statuses
 // (Live, Processed) return a nil error; all others pair with a non-nil error.
@@ -52,6 +56,16 @@ type SessionProcessor struct {
 	// still exists, instead of reporting them as live. Set when the live proxy
 	// is disabled, so running clusters are served from storage.
 	serveRunningClusters bool
+	// A positive interval selects storage-based refresh instead of RayCluster checks.
+	storageRefreshInterval time.Duration
+}
+
+// NewStorageOnlySessionProcessor replays archives without a Kubernetes client.
+func NewStorageOnlySessionProcessor(reader storage.StorageReader, interval time.Duration) *SessionProcessor {
+	if interval <= 0 {
+		interval = DefaultStorageRefreshInterval
+	}
+	return &SessionProcessor{reader: reader, storageRefreshInterval: interval}
 }
 
 // NewSessionProcessor constructs a SessionProcessor.
@@ -63,8 +77,26 @@ func NewSessionProcessor(reader storage.StorageReader, k8sClient client.Client, 
 	}
 }
 
+func (p *SessionProcessor) refreshInterval() time.Duration {
+	return p.storageRefreshInterval
+}
+
+func (p *SessionProcessor) readStorageSnapshot(ctx context.Context, session utils.ClusterInfo, previous *eventserver.SessionSnapshot, force bool) (*eventserver.SessionSnapshot, error) {
+	return eventserver.NewEventHandler(p.reader).ReadStorageSnapshot(ctx, session, previous, force)
+}
+
 // ProcessSession processes one session end-to-end.
 func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.ClusterInfo) (SessionStatus, *eventserver.SessionSnapshot, error) {
+	if p.storageRefreshInterval > 0 {
+		snap, err := p.readStorageSnapshot(ctx, session, nil, false)
+		if err != nil {
+			if isCtxCanceled(err) {
+				return SessionStatusCanceled, nil, err
+			}
+			return SessionStatusEventsErr, nil, err
+		}
+		return SessionStatusProcessed, snap, nil
+	}
 	dead, err := p.IsDead(ctx, session)
 	if err != nil {
 		if isCtxCanceled(err) {
@@ -102,6 +134,9 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 //
 // Known limit: An old session of a still-running RayCluster will be misclassified as live.
 func (p *SessionProcessor) IsDead(ctx context.Context, session utils.ClusterInfo) (bool, error) {
+	if p.storageRefreshInterval > 0 {
+		return false, errors.New("RayCluster state is unavailable in storage-only mode")
+	}
 	rc := &rayv1.RayCluster{}
 	err := p.k8sClient.Get(ctx, k8stypes.NamespacedName{
 		Namespace: session.Namespace,

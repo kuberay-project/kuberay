@@ -203,10 +203,14 @@ func (m *JobEventMap) AddEvent(event *LogEvent) {
 	}
 }
 
-// timestampLess compares two Unix epoch second timestamps numerically.
-func timestampLess(a, b string) bool {
-	ai, _ := strconv.ParseInt(a, 10, 64)
-	bi, _ := strconv.ParseInt(b, 10, 64)
+// Use a stable tie-breaker both when trimming and when building snapshots.
+// Map iteration order must not make an unchanged archive look different.
+func logEventLess(a, b *LogEvent) bool {
+	ai, _ := strconv.ParseInt(a.Timestamp, 10, 64)
+	bi, _ := strconv.ParseInt(b.Timestamp, 10, 64)
+	if ai == bi {
+		return a.EventID < b.EventID
+	}
 	return ai < bi
 }
 
@@ -220,7 +224,7 @@ func (m *JobEventMap) trimToLimit(jobID string) {
 
 	// Sort by timestamp ascending (numeric comparison of Unix epoch seconds)
 	sort.Slice(events, func(i, j int) bool {
-		return timestampLess(events[i].Timestamp, events[j].Timestamp)
+		return logEventLess(events[i], events[j])
 	})
 
 	// Keep only the newest MaxEventsPerJob events
@@ -253,7 +257,7 @@ func (m *JobEventMap) GetAllEvents() map[string][]map[string]any {
 
 		// Sort by timestamp ascending (numeric comparison of Unix epoch seconds)
 		sort.Slice(events, func(i, j int) bool {
-			return timestampLess(events[i].Timestamp, events[j].Timestamp)
+			return logEventLess(events[i], events[j])
 		})
 
 		// Convert to API response format
@@ -288,7 +292,7 @@ func (m *JobEventMap) GetEventsByJobID(jobID string) []map[string]any {
 
 	// Sort by timestamp ascending (numeric comparison of Unix epoch seconds)
 	sort.Slice(events, func(i, j int) bool {
-		return timestampLess(events[i].Timestamp, events[j].Timestamp)
+		return logEventLess(events[i], events[j])
 	})
 
 	// Convert to API response format
@@ -385,7 +389,7 @@ func (s *LogEventStore) GetLogEventsByJobID(clusterSessionKey string) map[string
 			events = append(events, e.DeepCopy())
 		}
 		sort.Slice(events, func(i, j int) bool {
-			return timestampLess(events[i].Timestamp, events[j].Timestamp)
+			return logEventLess(&events[i], &events[j])
 		})
 		out[jobID] = events
 	}
