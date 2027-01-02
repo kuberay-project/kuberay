@@ -1036,3 +1036,46 @@ func TestKubernetesWAS_MultiHostWorkerGroup(t *testing.T) {
 		expectClusterPodGroupMembership(inner, workerPods, rayCluster.Name)
 	}, TestTimeoutShort).Should(Succeed())
 }
+
+func TestKubernetesWAS_Events(t *testing.T) {
+	test := With(t)
+	g := NewWithT(t)
+
+	namespace := test.NewTestNamespace()
+
+	rayClusterAC := newWASRayClusterAC("events", namespace.Name).
+		WithSpec(NewRayClusterSpec())
+
+	rayCluster, err := test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+	g.Expect(err).NotTo(HaveOccurred())
+	LogWithTimestamp(test.T(), "Created RayCluster %s/%s successfully", rayCluster.Namespace, rayCluster.Name)
+
+	LogWithTimestamp(test.T(), "Verifying CreatedWorkload and CreatedPodGroup events on the RayCluster")
+	for reason, relatedKind := range map[string]string{"CreatedWorkload": "Workload", "CreatedPodGroup": "PodGroup"} {
+		g.Eventually(GetEvents(test, rayCluster, reason), TestTimeoutShort).
+			Should(ContainElement(SatisfyAll(
+				HaveField("Regarding.Kind", Equal("RayCluster")),
+				HaveField("ReportingController", Equal("batch-scheduler")),
+				HaveField("Type", Equal(corev1.EventTypeNormal)),
+				HaveField("Action", Equal(string(utils.CreateAction))),
+				HaveField("Related.Kind", Equal(relatedKind)),
+			)))
+	}
+
+	LogWithTimestamp(test.T(), "Scaling up worker replicas from 1 to 2")
+	rayClusterAC.Spec.WorkerGroupSpecs[0].WithReplicas(2).WithMinReplicas(2).WithMaxReplicas(2)
+	_, err = test.Client().Ray().RayV1().RayClusters(namespace.Name).Apply(test.Ctx(), rayClusterAC, TestApplyOptions)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	LogWithTimestamp(test.T(), "Verifying UpdatedWorkload and UpdatedPodGroup events on the RayCluster")
+	for reason, relatedKind := range map[string]string{"UpdatedWorkload": "Workload", "UpdatedPodGroup": "PodGroup"} {
+		g.Eventually(GetEvents(test, rayCluster, reason), TestTimeoutShort).
+			Should(ContainElement(SatisfyAll(
+				HaveField("Regarding.Kind", Equal("RayCluster")),
+				HaveField("ReportingController", Equal("batch-scheduler")),
+				HaveField("Type", Equal(corev1.EventTypeNormal)),
+				HaveField("Action", Equal(string(utils.UpdateAction))),
+				HaveField("Related.Kind", Equal(relatedKind)),
+			)))
+	}
+}

@@ -111,6 +111,26 @@ kubectl get pods -n <namespace> -l ray.io/cluster=<raycluster-name> \
 
 ## Troubleshooting
 
+### Inspect scheduling events
+
+KubeRay records an event on the RayCluster each time it creates, updates, or deletes the Workload or PodGroup,
+and a `Warning` event when one of those operations fails or a same-named Workload or PodGroup is owned by
+another object. List them with:
+
+```bash
+kubectl get events.events.k8s.io -n <namespace> \
+  --field-selector regarding.name=<raycluster-name>,reportingController=batch-scheduler
+```
+
+| Reason | Type | Meaning |
+| --- | --- | --- |
+| `CreatedWorkload`, `CreatedPodGroup` | Normal | Scheduling resource created. |
+| `UpdatedWorkload`, `UpdatedPodGroup` | Normal | Gang `minCount` patched in place, or the PodGroup protection finalizer removed. |
+| `DeletedWorkload`, `DeletedPodGroup` | Normal | Scheduling resource deleted, for example after gang scheduling is disabled. |
+| `FailedToCreateWorkload`, `FailedToCreatePodGroup` | Warning | Creation failed, or a same-named resource is not owned by this RayCluster. |
+| `FailedToUpdateWorkload`, `FailedToUpdatePodGroup` | Warning | Patch or finalizer removal failed. |
+| `FailedToDeleteWorkload`, `FailedToDeletePodGroup` | Warning | Deletion failed. |
+
 ### Pods stay Pending
 
 If a cluster's pods never leave `Pending`, the gang may not have enough members or capacity to meet `minCount`.
