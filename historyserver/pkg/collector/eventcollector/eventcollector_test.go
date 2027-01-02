@@ -689,3 +689,25 @@ func TestAtomicInt64Type(t *testing.T) {
 	x.Store(5)
 	assert.Equal(t, int64(5), x.Load())
 }
+
+func TestNewEventCollectorDefaultDataDir(t *testing.T) {
+	writer := newMockWriter()
+
+	t.Run("default RAY_TMP_ROOT", func(t *testing.T) {
+		t.Setenv("RAY_TMP_ROOT", "")
+		ec := NewEventCollector(writer, "root", "/tmp/ray/session_latest", "node-1", "cluster", "default", "session_1", "RayCluster", "cluster", Options{})
+		assert.Equal(t, filepath.Join("/tmp/ray", "event-data"), ec.dataDir)
+	})
+
+	t.Run("custom RAY_TMP_ROOT", func(t *testing.T) {
+		t.Setenv("RAY_TMP_ROOT", "/mnt/data/ray-tmp")
+		ec := NewEventCollector(writer, "root", "/mnt/data/ray-tmp/session_latest", "node-1", "cluster", "default", "session_1", "RayCluster", "cluster", Options{})
+		assert.Equal(t, filepath.Join("/mnt/data/ray-tmp", "event-data"), ec.dataDir)
+	})
+
+	t.Run("explicit DataDir takes precedence over RAY_TMP_ROOT", func(t *testing.T) {
+		t.Setenv("RAY_TMP_ROOT", "/mnt/data/ray-tmp")
+		ec := NewEventCollector(writer, "root", "/mnt/data/ray-tmp/session_latest", "node-1", "cluster", "default", "session_1", "RayCluster", "cluster", Options{DataDir: "/custom/events"})
+		assert.Equal(t, "/custom/events", ec.dataDir)
+	})
+}
