@@ -141,28 +141,50 @@ func (r *RayJobReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	// Please do NOT modify `originalRayJobInstance` in the following code.
 	originalRayJobInstance := rayJobInstance.DeepCopy()
 
-	// Perform all validations and directly fail the RayJob if any of the validation fails
+	// Perform all validations and directly fail the RayJob if any of the validation fails.
+	// For a RayJob that has already started, a refused edit must not overwrite the state
+	// machine's current position: otherwise a later revert of the edit cannot resume the job.
 	errType, err := validateRayJob(ctx, rayJobInstance)
-	// Immediately update the status after validation
 	if err != nil {
 		r.Recorder.Eventf(rayJobInstance, nil, corev1.EventTypeWarning, string(errType), string(utils.ValidateAction),
 			"%s/%s: %v", rayJobInstance.Namespace, rayJobInstance.Name, err)
 
-		rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusValidationFailed
-		rayJobInstance.Status.Reason = rayv1.ValidationFailed
-		rayJobInstance.Status.Message = err.Error()
+		if rayJobInstance.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusNew ||
+			rayJobInstance.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusValidationFailed {
+			wasValidationFailed := rayJobInstance.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusValidationFailed
+			rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusValidationFailed
+			rayJobInstance.Status.Reason = rayv1.ValidationFailed
+			rayJobInstance.Status.Message = err.Error()
 
-		// This is one of the only 2 places where we update the RayJob status. This will directly
-		// update the JobDeploymentStatus to ValidationFailed if there's validation error.
-		if err = r.updateRayJobStatus(ctx, originalRayJobInstance, rayJobInstance); err != nil {
-			logger.Info("Failed to update RayJob status", "error", err)
-			return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+			// This is one of the only 2 places where we update the RayJob status. This will directly
+			// update the JobDeploymentStatus to ValidationFailed if there's validation error.
+			if wasValidationFailed {
+				// updateRayJobStatus only persists state-machine changes; refresh
+				// the diagnostic so a corrected-then-invalid edit reports the
+				// current validation error rather than a stale message.
+				if originalRayJobInstance.Status.Message != rayJobInstance.Status.Message ||
+					originalRayJobInstance.Status.Reason != rayJobInstance.Status.Reason {
+					if err = r.Status().Update(ctx, rayJobInstance); err != nil {
+						logger.Info("Failed to update RayJob status", "error", err)
+						return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+					}
+				}
+			} else if err = r.updateRayJobStatus(ctx, originalRayJobInstance, rayJobInstance); err != nil {
+				logger.Info("Failed to update RayJob status", "error", err)
+				return ctrl.Result{RequeueAfter: RayJobDefaultRequeueDuration}, err
+			}
 		}
 		return ctrl.Result{}, nil
 	}
 
 	logger.Info("RayJob", "JobStatus", rayJobInstance.Status.JobStatus, "JobDeploymentStatus", rayJobInstance.Status.JobDeploymentStatus, "SubmissionMode", rayJobInstance.Spec.SubmissionMode)
 	switch rayJobInstance.Status.JobDeploymentStatus {
+	case rayv1.JobDeploymentStatusValidationFailed:
+		// Validation passed on this reconcile, so the spec was corrected after
+		// an initial validation failure. Re-enter the state machine at New.
+		rayJobInstance.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusNew
+		rayJobInstance.Status.Reason = ""
+		rayJobInstance.Status.Message = ""
 	case rayv1.JobDeploymentStatusNew:
 		if !controllerutil.ContainsFinalizer(rayJobInstance, utils.RayJobStopJobFinalizer) {
 			logger.Info("Add a finalizer", "finalizer", utils.RayJobStopJobFinalizer)
