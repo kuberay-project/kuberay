@@ -2337,6 +2337,12 @@ func TestCheckIfNeedTargetCapacityUpdate(t *testing.T) {
 	httpRouteName := fmt.Sprintf("%s-%s", rayServiceName, "httproute")
 	namespace := "test-ns"
 
+	staleRoute := makeHTTPRoute(httpRouteName, namespace, true)
+	staleRoute.Generation = 2
+	for i := range staleRoute.Status.Parents[0].Conditions {
+		staleRoute.Status.Parents[0].Conditions[i].ObservedGeneration = 1
+	}
+
 	tests := []struct {
 		name                string
 		expectedReason      string
@@ -2367,6 +2373,22 @@ func TestCheckIfNeedTargetCapacityUpdate(t *testing.T) {
 			runtimeObjects: []runtime.Object{
 				makeGateway(gatewayName, namespace, true), makeHTTPRoute(httpRouteName, namespace, false),
 			},
+			expectedNeedsUpdate: false,
+			expectedReason:      "HTTPRoute for RayService NewClusterWithIncrementalUpgrade is not ready.",
+		},
+		{
+			name: "Wait for the final HTTPRoute weight change before scaling down the active cluster",
+			activeStatus: rayv1.RayServiceStatus{
+				RayClusterName:       "active",
+				TargetCapacity:       new(int32(100)),
+				TrafficRoutedPercent: new(int32(0)),
+			},
+			pendingStatus: rayv1.RayServiceStatus{
+				RayClusterName:       "pending",
+				TargetCapacity:       new(int32(100)),
+				TrafficRoutedPercent: new(int32(100)),
+			},
+			runtimeObjects:      []runtime.Object{makeGateway(gatewayName, namespace, true), staleRoute},
 			expectedNeedsUpdate: false,
 			expectedReason:      "HTTPRoute for RayService NewClusterWithIncrementalUpgrade is not ready.",
 		},
