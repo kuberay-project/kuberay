@@ -64,6 +64,11 @@ func BuildRole(cluster *rayv1.RayCluster) (*rbacv1.Role, error) {
 // BuildRole
 func BuildRoleBinding(cluster *rayv1.RayCluster) (*rbacv1.RoleBinding, error) {
 	serviceAccountName := utils.GetHeadGroupServiceAccountName(cluster)
+	// User-provided ServiceAccount names are valid Kubernetes names and must be used verbatim.
+	// Generated names are clipped to match the behavior of reconcileAutoscalerServiceAccount.
+	if cluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName == "" {
+		serviceAccountName = utils.CheckName(serviceAccountName)
+	}
 	rb := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cluster.Name,
@@ -76,9 +81,8 @@ func BuildRoleBinding(cluster *rayv1.RayCluster) (*rbacv1.RoleBinding, error) {
 		},
 		Subjects: []rbacv1.Subject{
 			{
-				Kind: rbacv1.ServiceAccountKind,
-				// Clip name for consistency with the function reconcileAutoscalerServiceAccount.
-				Name:      utils.CheckName(serviceAccountName),
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      serviceAccountName,
 				Namespace: cluster.Namespace,
 			},
 		},
