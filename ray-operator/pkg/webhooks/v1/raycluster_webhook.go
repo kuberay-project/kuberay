@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -62,6 +63,14 @@ func (w *RayClusterWebhook) validateRayCluster(old *rayv1.RayClusterSpec, rayClu
 	}
 
 	if err := validateLabelRefs(&rayCluster.Spec, old, rayCluster.Annotations, w.AllowedNodeLabels, field.NewPath("spec")); err != nil {
+		allErrs = append(allErrs, err)
+	}
+
+	var oldHeadService *corev1.Service
+	if old != nil {
+		oldHeadService = old.HeadGroupSpec.HeadService
+	}
+	if err := validateServiceExternalIPs(field.NewPath("spec", "headGroupSpec", "headService"), oldHeadService, rayCluster.Spec.HeadGroupSpec.HeadService); err != nil {
 		allErrs = append(allErrs, err)
 	}
 

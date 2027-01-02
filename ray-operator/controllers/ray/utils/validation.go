@@ -22,6 +22,17 @@ import (
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 )
 
+// ErrServiceExternalIPsNotAllowed is returned when a user-provided Service template specifies spec.externalIPs.
+var ErrServiceExternalIPsNotAllowed = errstd.New("spec.externalIPs should not be set")
+
+// ValidateServiceExternalIPs rejects non-empty spec.externalIPs on operator-managed Service templates.
+func ValidateServiceExternalIPs(svc *corev1.Service, fieldPath string) error {
+	if svc == nil || len(svc.Spec.ExternalIPs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s.%w", fieldPath, ErrServiceExternalIPsNotAllowed)
+}
+
 func ValidateRayClusterStatus(instance *rayv1.RayCluster) error {
 	suspending := meta.IsStatusConditionTrue(instance.Status.Conditions, string(rayv1.RayClusterSuspending))
 	suspended := meta.IsStatusConditionTrue(instance.Status.Conditions, string(rayv1.RayClusterSuspended))
@@ -350,7 +361,10 @@ func ValidateRayClusterSpec(spec *rayv1.RayClusterSpec, annotations map[string]s
 	if spec.TLSOptions != nil && !features.Enabled(features.RayClusterMTLS) {
 		return fmt.Errorf("spec.tlsOptions requires the RayClusterMTLS feature gate to be enabled")
 	}
-	return validateTLSOptions(spec)
+	if err := validateTLSOptions(spec); err != nil {
+		return err
+	}
+	return ValidateServiceExternalIPs(spec.HeadGroupSpec.HeadService, "headGroupSpec.headService")
 }
 
 // validateGcsFaultToleranceBackend enforces backend-specific rules for GCS FT.
@@ -774,6 +788,10 @@ func ValidateRayServiceSpec(rayService *rayv1.RayService) error {
 
 	if headSvc := rayService.Spec.RayClusterSpec.HeadGroupSpec.HeadService; headSvc != nil && headSvc.Name != "" {
 		return fmt.Errorf("The RayService spec is invalid: spec.rayClusterConfig.headGroupSpec.headService.metadata.name should not be set")
+	}
+
+	if err := ValidateServiceExternalIPs(rayService.Spec.ServeService, "spec.serveService"); err != nil {
+		return fmt.Errorf("The RayService spec is invalid: %w", err)
 	}
 
 	// only NewClusterWithIncrementalUpgrade, NewCluster, and None are valid upgradeType

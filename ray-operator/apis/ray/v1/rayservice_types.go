@@ -141,6 +141,7 @@ type RayServiceSpec struct {
 	// +optional
 	DeploymentUnhealthySecondThreshold *int32 `json:"deploymentUnhealthySecondThreshold,omitempty"`
 	// ServeService is the Kubernetes service for head node and worker nodes who have healthy http proxy to serve traffics.
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.externalIPs) || size(self.spec.externalIPs) == 0",message="serveService.spec.externalIPs should not be set"
 	// +optional
 	ServeService *corev1.Service `json:"serveService,omitempty"`
 	// UpgradeStrategy defines the scaling policy used when upgrading the RayService.

@@ -18,6 +18,7 @@ package ray
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -5400,4 +5401,183 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 
 	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
 	assert.False(t, fakeScheduler.cleanupCalled, "a running RayCluster must keep its reserved capacity")
+}
+
+func finalizerPatchInterceptor(t *testing.T, patches *[]map[string]any) interceptor.Funcs {
+	t.Helper()
+	return interceptor.Funcs{
+		Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			t.Fatalf("unexpected Update on %T %s/%s during finalizer removal", obj, obj.GetNamespace(), obj.GetName())
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			assert.Equal(t, types.MergePatchType, patch.Type())
+			raw, err := patch.Data(obj)
+			require.NoError(t, err)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(raw, &body))
+			*patches = append(*patches, body)
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}
+}
+
+func assertFinalizerRemovalPatch(t *testing.T, patches []map[string]any) {
+	t.Helper()
+	require.Len(t, patches, 1)
+	assert.NotContains(t, patches[0], "spec")
+	require.Len(t, patches[0], 1)
+	metaMap, ok := patches[0]["metadata"].(map[string]any)
+	require.True(t, ok, "expected metadata object in patch, got %#v", patches[0])
+	assert.Contains(t, metaMap, "finalizers")
+	assert.Nil(t, metaMap["finalizers"])
+	assert.NotEmpty(t, metaMap["resourceVersion"])
+	assert.Len(t, metaMap, 2)
+}
+
+func TestReconcileHeadServiceExternalIPs(t *testing.T) {
+	setupTest(t)
+
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+
+	newReconciler := func(funcs interceptor.Funcs, objs ...client.Object) (*RayClusterReconciler, client.Client, *events.FakeRecorder) {
+		fakeClient := clientFake.NewClientBuilder().
+			WithScheme(newScheme).
+			WithObjects(objs...).
+			WithStatusSubresource(&rayv1.RayCluster{}).
+			WithInterceptorFuncs(funcs).
+			Build()
+		recorder := events.NewFakeRecorder(10)
+		return &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   recorder,
+			Scheme:                     newScheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}, fakeClient, recorder
+	}
+
+	t.Run("rejects active RayCluster without creating Service", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+		}
+
+		reconciler, fakeClient, recorder := newReconciler(interceptor.Funcs{}, cluster)
+		res, err := reconciler.rayClusterReconcile(t.Context(), cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, corev1.EventTypeWarning)
+			assert.Contains(t, event, string(utils.InvalidRayClusterSpec))
+			assert.Contains(t, event, utils.ErrServiceExternalIPsNotAllowed.Error())
+		default:
+			t.Fatal("expected Warning event for InvalidRayClusterSpec")
+		}
+
+		var services corev1.ServiceList
+		require.NoError(t, fakeClient.List(t.Context(), &services, client.InNamespace(cluster.Namespace)))
+		assert.Empty(t, services.Items)
+	})
+
+	t.Run("allows deleting RayCluster with finalizer to finish cleanup via merge patch without creating Service", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Status = rayv1.RayClusterStatus{}
+		cluster.Spec.EnableInTreeAutoscaling = new(true)
+		cluster.Spec.RayVersion = "2.60.0"
+		cluster.Spec.AutoscalerOptions = &rayv1.AutoscalerOptions{
+			Version: new(rayv1.AutoscalerVersionV2),
+		}
+		cluster.Spec.IdleTerminationOptions = &rayv1.IdleTerminationOptions{
+			TimeoutSeconds: new(int32(60)),
+			Policy:         new(rayv1.IdleTerminationPolicyDelete),
+		}
+		cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+		}
+		controllerutil.AddFinalizer(cluster, utils.IdleTerminationCleanupFinalizer)
+		now := metav1.Now()
+		cluster.DeletionTimestamp = &now
+
+		var patches []map[string]any
+		reconciler, fakeClient, recorder := newReconciler(finalizerPatchInterceptor(t, &patches), cluster)
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster))
+
+		res, err := reconciler.rayClusterReconcile(t.Context(), cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assertFinalizerRemovalPatch(t, patches)
+
+		got := &rayv1.RayCluster{}
+		err = fakeClient.Get(t.Context(), types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, got)
+		assert.True(t, k8serrors.IsNotFound(err))
+
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, string(utils.DeletedIdleRayCluster))
+		default:
+			t.Fatal("expected DeletedIdleRayCluster event")
+		}
+
+		var services corev1.ServiceList
+		require.NoError(t, fakeClient.List(t.Context(), &services, client.InNamespace(cluster.Namespace)))
+		assert.Empty(t, services.Items)
+	})
+
+	t.Run("forceRemoveGCSFTFinalizer uses merge patch without touching spec", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+		}
+		controllerutil.AddFinalizer(cluster, utils.GCSFaultToleranceRedisCleanupFinalizer)
+		past := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+		cluster.DeletionTimestamp = &past
+
+		var patches []map[string]any
+		reconciler, fakeClient, _ := newReconciler(finalizerPatchInterceptor(t, &patches), cluster)
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster))
+
+		res, err := reconciler.forceRemoveGCSFTFinalizer(t.Context(), cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assertFinalizerRemovalPatch(t, patches)
+
+		got := &rayv1.RayCluster{}
+		err = fakeClient.Get(t.Context(), client.ObjectKeyFromObject(cluster), got)
+		assert.True(t, k8serrors.IsNotFound(err))
+	})
+
+	t.Run("still rejects deleting RayCluster with structural spec error", func(t *testing.T) {
+		cluster := testRayCluster.DeepCopy()
+		cluster.Spec.HeadGroupSpec.Template.Spec.Containers = nil
+		cluster.Spec.HeadGroupSpec.HeadService = &corev1.Service{
+			Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+		}
+		controllerutil.AddFinalizer(cluster, utils.IdleTerminationCleanupFinalizer)
+		now := metav1.Now()
+		cluster.DeletionTimestamp = &now
+
+		reconciler, fakeClient, recorder := newReconciler(interceptor.Funcs{}, cluster)
+		res, err := reconciler.rayClusterReconcile(t.Context(), cluster)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, string(utils.InvalidRayClusterSpec))
+		default:
+			t.Fatal("expected Warning event for InvalidRayClusterSpec")
+		}
+
+		got := &rayv1.RayCluster{}
+		require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, got))
+		assert.True(t, controllerutil.ContainsFinalizer(got, utils.IdleTerminationCleanupFinalizer))
+
+		var services corev1.ServiceList
+		require.NoError(t, fakeClient.List(t.Context(), &services, client.InNamespace(cluster.Namespace)))
+		assert.Empty(t, services.Items)
+	})
 }

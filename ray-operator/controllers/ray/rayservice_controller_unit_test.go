@@ -3540,3 +3540,55 @@ func TestHandleSuspendObservedGeneration(t *testing.T) {
 		assert.Equal(t, int64(4), rayService.Status.ObservedGeneration)
 	})
 }
+
+func TestRayServiceDeleteFinalizerPatchExcludesSpec(t *testing.T) {
+	newScheme := runtime.NewScheme()
+	require.NoError(t, rayv1.AddToScheme(newScheme))
+	require.NoError(t, corev1.AddToScheme(newScheme))
+	require.NoError(t, discoveryv1.AddToScheme(newScheme))
+
+	now := metav1.Now()
+	svcWithExternalIP := func() *corev1.Service {
+		return &corev1.Service{
+			Spec: corev1.ServiceSpec{ExternalIPs: []string{"203.0.113.10"}},
+		}
+	}
+	rayService := &rayv1.RayService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "test-rayservice",
+			Namespace:         "default",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{utils.RayServiceFinalizer},
+		},
+		Spec: rayv1.RayServiceSpec{
+			RayClusterSpec: rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					HeadService: svcWithExternalIP(),
+				},
+			},
+			ServeService: svcWithExternalIP(),
+		},
+	}
+
+	var patches []map[string]any
+	fakeClient := clientFake.NewClientBuilder().
+		WithScheme(newScheme).
+		WithObjects(rayService).
+		WithStatusSubresource(rayService).
+		WithInterceptorFuncs(finalizerPatchInterceptor(t, &patches)).
+		Build()
+	reconciler := &RayServiceReconciler{
+		Client:                       fakeClient,
+		Scheme:                       newScheme,
+		Recorder:                     events.NewFakeRecorder(10),
+		ServeConfigs:                 lru.New(10),
+		RayClusterDeletionTimestamps: cmap.New[time.Time](),
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rayService)})
+	require.NoError(t, err)
+	assertFinalizerRemovalPatch(t, patches)
+
+	err = fakeClient.Get(t.Context(), client.ObjectKeyFromObject(rayService), &rayv1.RayService{})
+	assert.True(t, errors.IsNotFound(err))
+}

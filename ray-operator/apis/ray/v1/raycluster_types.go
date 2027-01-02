@@ -424,6 +424,7 @@ type HeadGroupSpec struct {
 	// Template is the exact pod template used in K8s deployments, statefulsets, etc.
 	Template corev1.PodTemplateSpec `json:"template"`
 	// HeadService is the Kubernetes service of the head pod.
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.externalIPs) || size(self.spec.externalIPs) == 0",message="headService.spec.externalIPs should not be set"
 	// +optional
 	HeadService *corev1.Service `json:"headService,omitempty"`
 	// EnableIngress indicates whether operator should create ingress object for head service or not.

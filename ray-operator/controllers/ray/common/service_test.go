@@ -864,3 +864,162 @@ func validateLabelsForUserSpecifiedService(svc *corev1.Service, userLabels map[s
 		}
 	}
 }
+
+func TestBuildServicesRejectExternalIPs(t *testing.T) {
+	newCluster := func(headSvc *corev1.Service) rayv1.RayCluster {
+		return rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "default",
+			},
+			Spec: rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					HeadService: headSvc,
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name: "ray-head",
+									Ports: []corev1.ContainerPort{
+										{Name: utils.ServingPortName, ContainerPort: utils.DefaultServingPort},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	customService := func(externalIPs []string) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:      map[string]string{"custom-label": "val"},
+				Annotations: map[string]string{"custom-annotation": "val"},
+			},
+			Spec: corev1.ServiceSpec{
+				Type:        corev1.ServiceTypeLoadBalancer,
+				Ports:       []corev1.ServicePort{{Name: utils.ServingPortName, Port: 8000}},
+				ExternalIPs: externalIPs,
+			},
+		}
+	}
+
+	cases := []struct {
+		svc       *corev1.Service
+		name      string
+		expectErr bool
+	}{
+		{name: "nil service", svc: nil},
+		{name: "empty externalIPs with custom fields", svc: customService([]string{})},
+		{name: "non-empty externalIPs", svc: customService([]string{"203.0.113.10"}), expectErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run("BuildServiceForHeadPod/"+tc.name, func(t *testing.T) {
+			var headSvc *corev1.Service
+			if tc.svc != nil {
+				headSvc = tc.svc.DeepCopy()
+			}
+			svc, err := BuildServiceForHeadPod(t.Context(), newCluster(headSvc), nil, nil)
+			if tc.expectErr {
+				require.Nil(t, svc)
+				require.ErrorIs(t, err, utils.ErrServiceExternalIPsNotAllowed)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, svc)
+			if tc.svc != nil {
+				assert.Equal(t, "val", svc.Labels["custom-label"])
+				assert.Equal(t, "val", svc.Annotations["custom-annotation"])
+				assert.Equal(t, corev1.ServiceTypeLoadBalancer, svc.Spec.Type)
+				assert.NotEmpty(t, svc.Spec.Ports)
+			}
+		})
+
+		t.Run("BuildHeadServiceForRayJob/"+tc.name, func(t *testing.T) {
+			var headSvc *corev1.Service
+			if tc.svc != nil {
+				headSvc = tc.svc.DeepCopy()
+			}
+			job := rayv1.RayJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-job", Namespace: "default"},
+			}
+			svc, err := BuildHeadServiceForRayJob(t.Context(), job, newCluster(headSvc))
+			if tc.expectErr {
+				require.Nil(t, svc)
+				require.ErrorIs(t, err, utils.ErrServiceExternalIPsNotAllowed)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, svc)
+		})
+
+		t.Run("BuildHeadServiceForRayService/"+tc.name, func(t *testing.T) {
+			var headSvc *corev1.Service
+			if tc.svc != nil {
+				headSvc = tc.svc.DeepCopy()
+			}
+			rs := rayv1.RayService{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-service", Namespace: "default"},
+			}
+			svc, err := BuildHeadServiceForRayService(t.Context(), rs, newCluster(headSvc))
+			if tc.expectErr {
+				require.Nil(t, svc)
+				require.ErrorIs(t, err, utils.ErrServiceExternalIPsNotAllowed)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, svc)
+		})
+
+		for _, incremental := range []bool{false, true} {
+			mode := "standard"
+			if incremental {
+				mode = "incrementalUpgrade"
+			}
+			t.Run("BuildServeServiceForRayService/"+mode+"/"+tc.name, func(t *testing.T) {
+				rs := rayv1.RayService{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-service", Namespace: "default"},
+				}
+				if tc.svc != nil {
+					rs.Spec.ServeService = tc.svc.DeepCopy()
+				}
+				if incremental {
+					rs.Spec.UpgradeStrategy = &rayv1.RayServiceUpgradeStrategy{
+						Type: new(rayv1.RayServiceNewClusterWithIncrementalUpgrade),
+					}
+				}
+				svc, err := BuildServeServiceForRayService(t.Context(), rs, newCluster(nil))
+				if tc.expectErr {
+					require.Nil(t, svc)
+					require.ErrorIs(t, err, utils.ErrServiceExternalIPsNotAllowed)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, svc)
+				if tc.svc != nil && !incremental {
+					assert.Equal(t, "val", svc.Labels["custom-label"])
+					assert.Equal(t, "val", svc.Annotations["custom-annotation"])
+					assert.Equal(t, corev1.ServiceTypeLoadBalancer, svc.Spec.Type)
+					assert.NotEmpty(t, svc.Spec.Ports)
+				}
+			})
+		}
+	}
+
+	t.Run("BuildServeServiceForRayService/without serve port/non-empty externalIPs", func(t *testing.T) {
+		cluster := newCluster(nil)
+		cluster.Spec.HeadGroupSpec.Template.Spec.Containers[0].Ports = nil
+		rs := rayv1.RayService{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-service", Namespace: "default"},
+			Spec: rayv1.RayServiceSpec{
+				ServeService: customService([]string{"203.0.113.10"}),
+			},
+		}
+		svc, err := BuildServeServiceForRayService(t.Context(), rs, cluster)
+		require.Nil(t, svc)
+		require.ErrorIs(t, err, utils.ErrServiceExternalIPsNotAllowed)
+	})
+}

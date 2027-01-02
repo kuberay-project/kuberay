@@ -762,6 +762,10 @@ spec:
                             type: object
                         type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: headService.spec.externalIPs should not be set
+                      rule: '!has(self.spec) || !has(self.spec.externalIPs) || size(self.spec.externalIPs)
+                        == 0'
                   ingressOptions:
                     properties:
                       host:
