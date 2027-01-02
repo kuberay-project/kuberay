@@ -276,7 +276,7 @@ func main() {
 	// informers cache, and for the API server / etcd, by reducing the number of watch events.
 	// For example, KubeRay is only interested in:
 	// - the batch Jobs it creates when reconciling RayJobs (app.kubernetes.io/created-by=kuberay-operator),
-	// - Ray-managed Pods (ray.io/node-type in head|worker|redis-cleanup), and
+	// - Ray-managed Pods (ray.io/node-type in head|worker|autoscaler|redis-cleanup), and
 	// - Node labels (stripping managedFields and annotations from cached Node metadata).
 	// These selectors and transforms are provided to the manager cache via ByObject.
 	selectorsByObject, err := managercache.K8sControllerRuntimeCacheSelectors()
