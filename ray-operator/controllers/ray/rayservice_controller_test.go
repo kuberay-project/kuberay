@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -655,6 +656,16 @@ var _ = Context("RayService env tests", func() {
 			rayService := withIncrementalUpgradeOptions(rayServiceTemplate("cel-ref-empty-class", namespace, serveAppName), opts)
 			Expect(k8sClient.Create(ctx, rayService)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, rayService)).To(Succeed())
+		})
+
+		It("rejects an httpRouteTemplate with an invalid HTTPRoute spec", func() {
+			opts := baseOpts()
+			opts.GatewayClassName = "istio"
+			opts.HTTPRouteTemplate = &rayv1.HTTPRouteTemplateSpec{Spec: gwv1.HTTPRouteSpec{Hostnames: []gwv1.Hostname{"not a hostname"}}}
+			rayService := withIncrementalUpgradeOptions(rayServiceTemplate("invalid-route-template", namespace, serveAppName), opts)
+			err := k8sClient.Create(ctx, rayService)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("httpRouteTemplate.spec.hostnames"))
 		})
 	})
 })
