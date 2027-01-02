@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -163,7 +164,7 @@ func TestGetNodeRayIDWithFQIP_EnvVars(t *testing.T) {
 				os.Unsetenv("RAY_DASHBOARD_PORT")
 			}
 
-			nodeID, err := GetNodeRayIDWithFQIP()
+			nodeID, err := GetNodeRayIDWithFQIP(false)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -177,6 +178,55 @@ func TestGetNodeRayIDWithFQIP_EnvVars(t *testing.T) {
 // A credential that cannot be resolved never becomes valid, so discovery must
 // surface it immediately instead of spending the full 60s retry budget and then
 // reporting a misleading timeout.
+// With mTLS, Ray nodes register with a DNS name instead of the Pod IP.
+func TestFetchCurrentNodeID_NodeRegisteredWithFQDN(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		t.Skip("hostname is not available")
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"data":{"result":{"result":[`+
+			`{"node_id":"head-node-id","node_ip":"cluster-head-svc.default.svc.cluster.local","state":"ALIVE","is_head_node":true},`+
+			`{"node_id":"worker-node-id","node_ip":%q,"state":"ALIVE","is_head_node":false}]}}}`,
+			hostname+".cluster-headless.default.svc.cluster.local")
+	}))
+	defer ts.Close()
+
+	t.Setenv("POD_IP", "10.0.0.1")
+	t.Setenv("FQ_RAY_IP", ts.URL)
+
+	tests := []struct {
+		name   string
+		want   string
+		isHead bool
+	}{
+		{name: "Head", isHead: true, want: "head-node-id"},
+		{name: "Worker", isHead: false, want: "worker-node-id"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeID, err := FetchCurrentNodeID(tt.isHead)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, nodeID)
+		})
+	}
+}
+
+// A head that registered with another Pod's IP is not this Pod, e.g. the previous head after a restart.
+func TestFetchCurrentNodeID_HeadRegisteredWithOtherIP(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"data":{"result":{"result":[{"node_id":"old-head","node_ip":"10.0.0.9","state":"ALIVE","is_head_node":true}]}}}`))
+	}))
+	defer ts.Close()
+
+	t.Setenv("POD_IP", "10.0.0.1")
+	t.Setenv("FQ_RAY_IP", ts.URL)
+
+	_, err := FetchCurrentNodeID(true)
+	require.ErrorContains(t, err, "no ALIVE Ray node found")
+}
+
 func TestGetNodeRayIDWithFQIP_FailsFastOnAuthConfigError(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -192,7 +242,7 @@ func TestGetNodeRayIDWithFQIP_FailsFastOnAuthConfigError(t *testing.T) {
 	t.Setenv(RAY_ENABLE_K8S_TOKEN_AUTH_ENV_VAR, "")
 
 	start := time.Now()
-	_, err := GetNodeRayIDWithFQIP()
+	_, err := GetNodeRayIDWithFQIP(false)
 	elapsed := time.Since(start)
 
 	require.Error(t, err)

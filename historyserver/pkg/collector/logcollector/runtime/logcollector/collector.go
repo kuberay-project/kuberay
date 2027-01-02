@@ -797,7 +797,7 @@ func (r *RayLogHandler) PollActiveSessionChanges() {
 			}
 			lastResolvedDir = newResolvedDir
 
-			if freshNodeID, err := utils.FetchCurrentNodeID(); err == nil && freshNodeID != "" {
+			if freshNodeID, err := utils.FetchCurrentNodeID(r.IsHead); err == nil && freshNodeID != "" {
 				if hexID, err := utils.ConvertBase64ToHex(freshNodeID); err == nil && hexID != "" {
 					r.SetRayNodeName(hexID)
 				}

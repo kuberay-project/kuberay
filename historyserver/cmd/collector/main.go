@@ -221,7 +221,7 @@ func main() {
 		logrus.Fatalf("Not supported storage backend: %s for role: %s.", storageBackend, role)
 	}
 
-	rayNodeId, err := utils.GetNodeRayIDWithFQIP()
+	rayNodeId, err := utils.GetNodeRayIDWithFQIP(role == "Head")
 	if err != nil {
 		logrus.Fatalf("Failed to get ray node id via HTTP endpoint: %v", err)
 	}
@@ -284,7 +284,7 @@ func main() {
 	if enableEventCollector {
 		// Create and initialize EventCollector
 		wg.Go(func() {
-			eventCollector := eventcollector.NewEventCollector(writer, storageRootDir, activeSessionDir, rayNodeId, rayClusterName, rayClusterNamespace, sessionName, ownerKind, ownerName, eventcollector.Options{
+			eventCollector := eventcollector.NewEventCollector(writer, storageRootDir, activeSessionDir, rayNodeId, rayClusterName, rayClusterNamespace, sessionName, ownerKind, ownerName, role == "Head", eventcollector.Options{
 				DataDir:            eventDataDir,
 				RotationInterval:   eventRotationInterval,
 				MaxFileSizeBytes:   int64(eventMaxFileSizeMB) * 1024 * 1024,

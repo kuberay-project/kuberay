@@ -146,6 +146,7 @@ type EventCollector struct {
 	ownerName          string
 	currentSessionName string
 	currentNodeID      string
+	isHead             bool
 
 	// Disk-first storage configuration.
 	dataDir            string
@@ -170,6 +171,7 @@ type EventCollector struct {
 func NewEventCollector(
 	writer storage.StorageWriter,
 	rootDir, sessionDir, nodeID, clusterName, clusterNamespace, sessionName, ownerKind, ownerName string,
+	isHead bool,
 	opts Options,
 ) *EventCollector {
 	if opts.DataDir == "" {
@@ -204,6 +206,7 @@ func NewEventCollector(
 		maxFileSizeBytes:   opts.MaxFileSizeBytes,
 		maxDiskBytes:       opts.MaxDiskBytes,
 		compressionEnabled: opts.CompressionEnabled,
+		isHead:             isHead,
 		activeFiles:        make(map[string]*activeFileState),
 		rotationQueue:      make(chan rotationTask, rotationQueueSize),
 	}
@@ -562,7 +565,7 @@ func (ec *EventCollector) rotationLoop() {
 		case <-ticker.C:
 			ec.checkRotation()
 		case <-nodeIDTicker.C:
-			if freshNodeID, err := utils.FetchCurrentNodeID(); err == nil && freshNodeID != "" {
+			if freshNodeID, err := utils.FetchCurrentNodeID(ec.isHead); err == nil && freshNodeID != "" {
 				if hexID, err := utils.ConvertBase64ToHex(freshNodeID); err == nil && hexID != "" {
 					ec.UpdateNodeID(hexID)
 				}
