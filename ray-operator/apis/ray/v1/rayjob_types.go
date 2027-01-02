@@ -76,6 +76,18 @@ const (
 	JobStatusCheckTimeoutExceeded                    JobFailedReason = "JobStatusCheckTimeoutExceeded"
 	ValidationFailed                                 JobFailedReason = "ValidationFailed"
 	SelectedRayClusterSuspended                      JobFailedReason = "SelectedRayClusterSuspended"
+	// HeadPodFailed is set when the associated RayCluster reports the HeadPodFailed condition.
+	HeadPodFailed JobFailedReason = "HeadPodFailed"
+)
+
+// HeadFailurePolicy controls the behavior when the head pod fails.
+type HeadFailurePolicy string
+
+const (
+	// HeadFailurePolicyRecreate recreates the head pod when it fails.
+	HeadFailurePolicyRecreate HeadFailurePolicy = "Recreate"
+	// HeadFailurePolicyFail marks the RayJob as failed when the head pod fails, without recreating it.
+	HeadFailurePolicyFail HeadFailurePolicy = "Fail"
 )
 
 type JobSubmissionMode string
@@ -299,6 +311,16 @@ type RayJobSpec struct {
 	// In case of transition to false a new RayCluster will be created.
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
+	// HeadFailurePolicy controls the behavior when the head pod fails.
+	// - If set to Recreate, the head pod will be recreated.
+	// - If set to Fail, the RayJob fails when the head pod fails, without recreating it.
+	//   Fail requires RayClusterStatusConditions to be enabled. It also requires the head
+	//   Pod restartPolicy to be Never; if unset, the controller sets Never when creating
+	//   the RayCluster. Explicit Always or OnFailure is rejected.
+	// Defaults to Recreate if not set.
+	// +kubebuilder:validation:Enum=Recreate;Fail
+	// +optional
+	HeadFailurePolicy *HeadFailurePolicy `json:"headFailurePolicy,omitempty"`
 }
 
 // RayJobStatus defines the observed state of RayJob
