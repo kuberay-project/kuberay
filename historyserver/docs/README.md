@@ -59,6 +59,7 @@ The History Server supports multiple storage backends:
 | Backend | Description | Configuration |
 |---------|-------------|---------------|
 | S3 | AWS S3 or S3-compatible storage (e.g. RustFS) | Use `--storage-backend=s3` |
+| Volcengine TOS | Native TOS SDK storage | Use `--storage-backend=tos`; see the [TOS guide](../pkg/storage/tos/README.md) |
 | Azure Blob Storage | Microsoft Azure Blob Storage | Use `--storage-backend=azureblob` |
 | Aliyun OSS | Alibaba Cloud Object Storage Service | Use `--storage-backend=aliyunoss` |
 | OCI Object Storage | Oracle Cloud Infrastructure Object Storage | Use `--storage-backend=oci` |
@@ -107,6 +108,8 @@ Sample configs are in the `config/` directory:
 | File | Description |
 |------|-------------|
 | `rustfs.yaml` | RustFS deployment for S3-compatible storage |
+| `historyserver-tos.yaml` | History Server with native TOS storage and namespace-aware RBAC |
+| `raycluster-tos.yaml` | RayCluster with native TOS Collectors on the head and workers |
 | `azurite.yaml` | Azurite deployment for Azure Blob Storage emulation |
 | `rayjob.yaml` | Sample RayJob with collector sidecar; cluster shuts down after the job finishes (S3/RustFS) |
 | `rayjob-azureblob.yaml` | Sample RayJob with collector sidecar (Azure Blob) |

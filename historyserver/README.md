@@ -63,7 +63,7 @@ docker buildx build -t <image-name>:<tag> --platform linux/amd64,linux/arm64 . -
 
 The history server can be configured using command-line flags:
 
-- `--storage-backend`: Storage backend type (e.g., "s3", "aliyunoss", "localtest")
+- `--storage-backend`: Storage backend type (e.g., "s3", "tos", "aliyunoss", "localtest")
 - `--ray-root-dir`: Root directory for Ray logs
 - `--kubeconfigs`: Path to kubeconfig file(s) for accessing Kubernetes clusters
 - `--dashboard-dir`: Directory containing dashboard assets (default: "/dashboard")
@@ -85,7 +85,7 @@ The history server can be configured using command-line flags:
 The collector can be configured using command-line flags:
 
 - `--role`: Node role ("Head" or "Worker")
-- `--storage-backend`: Storage backend type (e.g., "s3", "aliyunoss")
+- `--storage-backend`: Storage backend type (e.g., "s3", "tos", "aliyunoss")
 - `--ray-cluster-name`: Name of the Ray cluster
 - `--ray-cluster-namespace`: Namespace of the Ray cluster
 - `--ray-root-dir`: Root directory for Ray logs
@@ -137,6 +137,7 @@ History Server supports multiple storage backends:
 2. **Aliyun OSS**: For Alibaba Cloud Object Storage Service
 3. **OCI Object Storage**: For Oracle Cloud Infrastructure Object Storage
 4. **Local Test**: For local testing and development
+5. **Volcengine TOS**: Native TOS SDK storage; see the [configuration and deployment guide](pkg/storage/tos/README.md)
 
 Each backend requires specific configuration parameters passed through environment variables or configuration files.
 

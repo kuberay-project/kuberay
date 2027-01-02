@@ -20,6 +20,7 @@ require (
 	github.com/ray-project/kuberay/ray-operator v1.6.2
 	github.com/sirupsen/logrus v1.9.4
 	github.com/stretchr/testify v1.11.1
+	github.com/volcengine/ve-tos-golang-sdk/v2 v2.9.12
 	google.golang.org/api v0.264.0
 	k8s.io/apimachinery v0.37.0
 	k8s.io/client-go v0.37.0

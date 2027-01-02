@@ -51,7 +51,7 @@ func main() {
 	flag.BoolVar(&enableEventCollector, "enable-event-collector", true, "Enable event collector")
 	flag.BoolVar(&enableLogCollector, "enable-log-collector", true, "Enable log collector")
 	flag.StringVar(&role, "role", "Worker", "Role of the collector node: Head or Worker")
-	flag.StringVar(&storageBackend, "storage-backend", "", "")
+	flag.StringVar(&storageBackend, "storage-backend", "", "Storage backend: s3 / tos / gcs / azureblob / aliyunoss / oci")
 	flag.StringVar(&rayClusterName, "ray-cluster-name", "", "")
 	flag.StringVar(&rayClusterNamespace, "ray-cluster-namespace", "default", "")
 	flag.StringVar(&storageRootDir, "storage-root-dir", "", "The root dir inside the bucket")
