@@ -43,6 +43,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1364,6 +1365,73 @@ func TestReconcile_AutoscalerRoleBinding(t *testing.T) {
 	err = fakeClient.Get(ctx, rbNamespacedName, &rb)
 
 	require.NoError(t, err, "Fail to get autoscaler RoleBinding after reconciliation")
+}
+
+func TestReconcile_AutoscalerRBACForbidden(t *testing.T) {
+	tests := []struct {
+		name      string
+		object    client.Object
+		group     string
+		resource  string
+		reconcile func(*RayClusterReconciler, context.Context, *rayv1.RayCluster) error
+	}{
+		{
+			name:      "ServiceAccount",
+			object:    &corev1.ServiceAccount{},
+			resource:  "serviceaccounts",
+			reconcile: (*RayClusterReconciler).reconcileAutoscalerServiceAccount,
+		},
+		{
+			name:      "Role",
+			object:    &rbacv1.Role{},
+			group:     rbacv1.GroupName,
+			resource:  "roles",
+			reconcile: (*RayClusterReconciler).reconcileAutoscalerRole,
+		},
+		{
+			name:      "RoleBinding",
+			object:    &rbacv1.RoleBinding{},
+			group:     rbacv1.GroupName,
+			resource:  "rolebindings",
+			reconcile: (*RayClusterReconciler).reconcileAutoscalerRoleBinding,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTest(t)
+
+			forbidden := k8serrors.NewForbidden(
+				schema.GroupResource{Group: tc.group, Resource: tc.resource},
+				instanceName,
+				errors.New("denied"),
+			)
+
+			var created []client.Object
+			fakeClient := clientFake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					if reflect.TypeOf(obj) == reflect.TypeOf(tc.object) {
+						return forbidden
+					}
+					return nil
+				},
+				Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+					created = append(created, obj)
+					return errors.New("create should not be called")
+				},
+			}).Build()
+
+			reconciler := &RayClusterReconciler{
+				Client:   fakeClient,
+				Recorder: &events.FakeRecorder{},
+				Scheme:   scheme.Scheme,
+			}
+
+			err := tc.reconcile(reconciler, context.Background(), testRayCluster)
+			require.ErrorIs(t, err, forbidden)
+			assert.Empty(t, created, "a forbidden Get must not create %s", tc.name)
+		})
+	}
 }
 
 func TestReconcile_UpdateClusterReason(t *testing.T) {

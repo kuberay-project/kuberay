@@ -112,6 +112,11 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 		Cache: cache.Options{
 			ByObject: selectorsByObject,
 		},
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: managercache.DirectAPIObjects(),
+			},
+		},
 	})
 	Expect(err).NotTo(HaveOccurred(), "failed to create manager")
 

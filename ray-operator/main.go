@@ -25,6 +25,7 @@ import (
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	k8szap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -259,6 +260,13 @@ func main() {
 	options := ctrl.Options{
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{},
+		},
+		// These types are fetched by name. Caching them starts a lazy informer whose
+		// LIST never syncs when the verb is forbidden, which deadlocks the RayCluster controller.
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: managercache.DirectAPIObjects(),
+			},
 		},
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
