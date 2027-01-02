@@ -5401,3 +5401,572 @@ func TestReconcilePodsKeepsBatchSchedulerReservationWhenRunning(t *testing.T) {
 	require.NoError(t, reconciler.reconcilePods(context.Background(), cluster))
 	assert.False(t, fakeScheduler.cleanupCalled, "a running RayCluster must keep its reserved capacity")
 }
+
+func TestWarnIfHeadAutomountServiceAccountTokenDisabled(t *testing.T) {
+	setupTest(t)
+
+	projectedSATokenVolume := corev1.Volume{
+		Name: "sa-token",
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{
+					{
+						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+							Path: "token",
+						},
+					},
+					{
+						ConfigMap: &corev1.ConfigMapProjection{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+							Items: []corev1.KeyToPath{
+								{Key: "ca.crt", Path: "ca.crt"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	tests := []struct {
+		name              string
+		enableAutoscaling *bool
+		suspend           *bool
+		headAutomount     *bool
+		headVolumes       []corev1.Volume
+		autoscalerOptions *rayv1.AutoscalerOptions
+		expectWarning     bool
+	}{
+		{
+			name:              "autoscaling enabled and head automountServiceAccountToken is false emits warning",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			expectWarning:     true,
+		},
+		{
+			name:              "suspended cluster does not emit warning",
+			enableAutoscaling: ptr.To(true),
+			suspend:           ptr.To(true),
+			headAutomount:     ptr.To(false),
+			expectWarning:     false,
+		},
+		{
+			name:              "autoscaling enabled and head automountServiceAccountToken is true does not warn",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(true),
+			expectWarning:     false,
+		},
+		{
+			name:              "autoscaling enabled and head automountServiceAccountToken is nil does not warn",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     nil,
+			expectWarning:     false,
+		},
+		{
+			name:              "autoscaling disabled and head automountServiceAccountToken is false does not warn",
+			enableAutoscaling: ptr.To(false),
+			headAutomount:     ptr.To(false),
+			expectWarning:     false,
+		},
+		{
+			name:              "head automount false with projected SA token volume mounted at standard path does not warn",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes:       []corev1.Volume{projectedSATokenVolume},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+						ReadOnly:  true,
+					},
+				},
+			},
+			expectWarning: false,
+		},
+		{
+			name:              "head automount false with projected SA token and CA mounted via parent directory does not warn",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes: []corev1.Volume{
+				{
+					Name: "sa-token",
+					VolumeSource: corev1.VolumeSource{
+						Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{
+								{
+									ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+										Path: "serviceaccount/token",
+									},
+								},
+								{
+									ConfigMap: &corev1.ConfigMapProjection{
+										LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+										Items: []corev1.KeyToPath{
+											{Key: "ca.crt", Path: "serviceaccount/ca.crt"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io",
+						ReadOnly:  true,
+					},
+				},
+			},
+			expectWarning: false,
+		},
+		{
+			name:              "head automount false with projected token and separate ConfigMap CA mount does not warn",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes: []corev1.Volume{
+				{
+					Name: "sa-token",
+					VolumeSource: corev1.VolumeSource{
+						Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{
+								{
+									ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+										Path: "token",
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					Name: "kube-ca",
+					VolumeSource: corev1.VolumeSource{
+						ConfigMap: &corev1.ConfigMapVolumeSource{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+						},
+					},
+				},
+			},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+						ReadOnly:  true,
+					},
+					{
+						Name:      "kube-ca",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+						SubPath:   "ca.crt",
+						ReadOnly:  true,
+					},
+				},
+			},
+			expectWarning: false,
+		},
+		{
+			name:              "head automount false with token-only projected volume missing CA still warns",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes: []corev1.Volume{
+				{
+					Name: "sa-token",
+					VolumeSource: corev1.VolumeSource{
+						Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{
+								{
+									ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+										Path: "token",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+						ReadOnly:  true,
+					},
+				},
+			},
+			expectWarning: true,
+		},
+		{
+			name:              "head automount false with invalid relative projection path using parent traversal still warns",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes: []corev1.Volume{
+				{
+					Name: "sa-token",
+					VolumeSource: corev1.VolumeSource{
+						Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{
+								{
+									ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+										Path: "../serviceaccount/token",
+									},
+								},
+								{
+									ConfigMap: &corev1.ConfigMapProjection{
+										LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+										Items: []corev1.KeyToPath{
+											{Key: "ca.crt", Path: "ca.crt"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+					},
+				},
+			},
+			expectWarning: true,
+		},
+		{
+			name:              "head automount false with emptyDir mounted at standard path still warns",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes: []corev1.Volume{
+				{
+					Name:         "sa-token",
+					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				},
+			},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+					},
+				},
+			},
+			expectWarning: true,
+		},
+		{
+			name:              "head automount false with subPath token mount still warns because subPath breaks rotation",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes:       []corev1.Volume{projectedSATokenVolume},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+						SubPath:   "token",
+						ReadOnly:  true,
+					},
+				},
+			},
+			expectWarning: true,
+		},
+		{
+			name:              "head automount false with projected token at non-standard filename still warns",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			headVolumes: []corev1.Volume{
+				{
+					Name: "sa-token",
+					VolumeSource: corev1.VolumeSource{
+						Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{
+								{
+									ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+										Path: "other-token",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+					},
+				},
+			},
+			expectWarning: true,
+		},
+		{
+			name:              "head automount false with KUBECONFIG env still warns for stock autoscaler",
+			enableAutoscaling: ptr.To(true),
+			headAutomount:     ptr.To(false),
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				Env: []corev1.EnvVar{
+					{
+						Name:  "KUBECONFIG",
+						Value: "/etc/kubernetes/kubeconfig",
+					},
+				},
+			},
+			expectWarning: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.EnableInTreeAutoscaling = tc.enableAutoscaling
+			cluster.Spec.Suspend = tc.suspend
+			cluster.Spec.HeadGroupSpec.Template.Spec.AutomountServiceAccountToken = tc.headAutomount
+			cluster.Spec.HeadGroupSpec.Template.Spec.Volumes = append(cluster.Spec.HeadGroupSpec.Template.Spec.Volumes, tc.headVolumes...)
+			cluster.Spec.AutoscalerOptions = tc.autoscalerOptions
+
+			recorder := events.NewFakeRecorder(10)
+			reconciler := &RayClusterReconciler{
+				Recorder: recorder,
+			}
+
+			reconciler.warnIfHeadAutomountServiceAccountTokenDisabled(ctrl.LoggerFrom(context.Background()), cluster)
+
+			var matched bool
+			for len(recorder.Events) > 0 {
+				event := <-recorder.Events
+				if strings.Contains(event, string(utils.AutoscalerTokenAutomountDisabled)) &&
+					strings.Contains(event, autoscalerTokenAutomountDisabledMsg) {
+					matched = true
+				}
+			}
+			assert.Equal(t, tc.expectWarning, matched)
+		})
+	}
+}
+
+func TestReconcile_AutoscalerServiceAccount_AutomountTokenWarning(t *testing.T) {
+	setupTest(t)
+
+	projectedSATokenVolume := corev1.Volume{
+		Name: "sa-token",
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{
+					{
+						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+							Path: "token",
+						},
+					},
+					{
+						ConfigMap: &corev1.ConfigMapProjection{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+							Items: []corev1.KeyToPath{
+								{Key: "ca.crt", Path: "ca.crt"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	tests := []struct {
+		name              string
+		suspend           *bool
+		headAutomount     *bool
+		saAutomount       *bool
+		headVolumes       []corev1.Volume
+		autoscalerOptions *rayv1.AutoscalerOptions
+		expectWarning     bool
+	}{
+		{
+			name:          "head automount nil and ServiceAccount automount false emits warning",
+			headAutomount: nil,
+			saAutomount:   ptr.To(false),
+			expectWarning: true,
+		},
+		{
+			name:          "suspended cluster does not emit ServiceAccount warning",
+			suspend:       ptr.To(true),
+			headAutomount: nil,
+			saAutomount:   ptr.To(false),
+			expectWarning: false,
+		},
+		{
+			name:          "head automount true overrides ServiceAccount automount false and does not warn",
+			headAutomount: ptr.To(true),
+			saAutomount:   ptr.To(false),
+			expectWarning: false,
+		},
+		{
+			name:          "head automount false does not emit duplicate ServiceAccount warning",
+			headAutomount: ptr.To(false),
+			saAutomount:   ptr.To(false),
+			expectWarning: false,
+		},
+		{
+			name:          "ServiceAccount automount true does not warn",
+			headAutomount: nil,
+			saAutomount:   ptr.To(true),
+			expectWarning: false,
+		},
+		{
+			name:          "ServiceAccount automount nil does not warn",
+			headAutomount: nil,
+			saAutomount:   nil,
+			expectWarning: false,
+		},
+		{
+			name:          "ServiceAccount automount false with explicit projected token volume mount does not warn",
+			headAutomount: nil,
+			saAutomount:   ptr.To(false),
+			headVolumes:   []corev1.Volume{projectedSATokenVolume},
+			autoscalerOptions: &rayv1.AutoscalerOptions{
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      "sa-token",
+						MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+						ReadOnly:  true,
+					},
+				},
+			},
+			expectWarning: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "custom-autoscaler-sa",
+					Namespace: namespaceStr,
+				},
+				AutomountServiceAccountToken: tc.saAutomount,
+			}
+
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.EnableInTreeAutoscaling = ptr.To(true)
+			cluster.Spec.Suspend = tc.suspend
+			cluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName = sa.Name
+			cluster.Spec.HeadGroupSpec.Template.Spec.AutomountServiceAccountToken = tc.headAutomount
+			cluster.Spec.HeadGroupSpec.Template.Spec.Volumes = append(cluster.Spec.HeadGroupSpec.Template.Spec.Volumes, tc.headVolumes...)
+			cluster.Spec.AutoscalerOptions = tc.autoscalerOptions
+
+			fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(sa).Build()
+			recorder := events.NewFakeRecorder(10)
+			reconciler := &RayClusterReconciler{
+				Client:   fakeClient,
+				Recorder: recorder,
+				Scheme:   scheme.Scheme,
+			}
+
+			err := reconciler.reconcileAutoscalerServiceAccount(context.Background(), cluster)
+			require.NoError(t, err)
+
+			var matched bool
+			for len(recorder.Events) > 0 {
+				event := <-recorder.Events
+				if strings.Contains(event, string(utils.AutoscalerTokenAutomountDisabled)) &&
+					strings.Contains(event, autoscalerTokenAutomountDisabledMsg) {
+					matched = true
+				}
+			}
+			assert.Equal(t, tc.expectWarning, matched)
+		})
+	}
+}
+
+func TestRayClusterReconcile_AutoscalerAutomountTokenWarningNonBlocking(t *testing.T) {
+	setupTest(t)
+
+	tests := []struct {
+		name               string
+		headAutomount      *bool
+		saAutomount        *bool
+		expectedWarnEvents int
+	}{
+		{
+			name:               "head automount false warns once and still creates head Pod",
+			headAutomount:      ptr.To(false),
+			saAutomount:        ptr.To(false),
+			expectedWarnEvents: 1,
+		},
+		{
+			name:               "inherited ServiceAccount automount false warns once and still creates head Pod",
+			headAutomount:      nil,
+			saAutomount:        ptr.To(false),
+			expectedWarnEvents: 1,
+		},
+		{
+			name:               "head automount true overrides ServiceAccount false with no warning",
+			headAutomount:      ptr.To(true),
+			saAutomount:        ptr.To(false),
+			expectedWarnEvents: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			newScheme := runtime.NewScheme()
+			require.NoError(t, rayv1.AddToScheme(newScheme))
+			require.NoError(t, corev1.AddToScheme(newScheme))
+			require.NoError(t, rbacv1.AddToScheme(newScheme))
+			require.NoError(t, batchv1.AddToScheme(newScheme))
+			require.NoError(t, networkingv1.AddToScheme(newScheme))
+
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "custom-autoscaler-sa",
+					Namespace: namespaceStr,
+				},
+				AutomountServiceAccountToken: tc.saAutomount,
+			}
+
+			cluster := testRayCluster.DeepCopy()
+			cluster.Spec.EnableInTreeAutoscaling = ptr.To(true)
+			cluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName = sa.Name
+			cluster.Spec.HeadGroupSpec.Template.Spec.AutomountServiceAccountToken = tc.headAutomount
+
+			fakeClient := clientFake.NewClientBuilder().
+				WithScheme(newScheme).
+				WithRuntimeObjects(cluster, sa).
+				WithStatusSubresource(cluster).
+				Build()
+			recorder := events.NewFakeRecorder(100)
+			reconciler := &RayClusterReconciler{
+				Client:                     fakeClient,
+				Recorder:                   recorder,
+				Scheme:                     newScheme,
+				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+			}
+
+			_, err := reconciler.rayClusterReconcile(context.Background(), cluster)
+			require.NoError(t, err)
+
+			var warnCount int
+			for len(recorder.Events) > 0 {
+				event := <-recorder.Events
+				if strings.Contains(event, string(utils.AutoscalerTokenAutomountDisabled)) {
+					warnCount++
+				}
+			}
+			assert.Equal(t, tc.expectedWarnEvents, warnCount)
+
+			pods := &corev1.PodList{}
+			require.NoError(t, fakeClient.List(context.Background(), pods, client.InNamespace(namespaceStr)))
+			var headPodFound bool
+			for _, pod := range pods.Items {
+				if pod.Labels[utils.RayNodeTypeLabelKey] == string(rayv1.HeadNode) {
+					headPodFound = true
+					break
+				}
+			}
+			assert.True(t, headPodFound, "reconciliation must remain non-blocking and create the head Pod")
+		})
+	}
+}
