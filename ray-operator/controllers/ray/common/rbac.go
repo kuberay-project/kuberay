@@ -77,8 +77,9 @@ func BuildRoleBinding(cluster *rayv1.RayCluster) (*rbacv1.RoleBinding, error) {
 		Subjects: []rbacv1.Subject{
 			{
 				Kind: rbacv1.ServiceAccountKind,
-				// Clip name for consistency with the function reconcileAutoscalerServiceAccount.
-				Name:      utils.CheckName(serviceAccountName),
+				// GetHeadGroupServiceAccountName preserves user-specified ServiceAccountName
+				// and sanitizes the fallback cluster name for consistency with reconcileAutoscalerServiceAccount.
+				Name:      serviceAccountName,
 				Namespace: cluster.Namespace,
 			},
 		},

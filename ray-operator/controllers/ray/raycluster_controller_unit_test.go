@@ -1334,6 +1334,35 @@ func TestReconcile_Autoscaler_ServiceAccountName(t *testing.T) {
 
 	err = testRayClusterReconciler.reconcileAutoscalerServiceAccount(ctx, cluster)
 	require.NoError(t, err)
+
+	// Case 3: Numeric-prefixed user-specified ServiceAccountName (e.g. "123-example") is preserved
+	// across ServiceAccount reconciliation and RoleBinding subject binding.
+	numericSA := corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "123-example",
+			Namespace: namespaceStr,
+		},
+	}
+	numericCluster := testRayCluster.DeepCopy()
+	numericCluster.Spec.HeadGroupSpec.Template.Spec.ServiceAccountName = numericSA.Name
+
+	fakeClient = clientFake.NewClientBuilder().WithRuntimeObjects(&numericSA).Build()
+	testRayClusterReconciler = &RayClusterReconciler{
+		Client:   fakeClient,
+		Recorder: &events.FakeRecorder{},
+		Scheme:   scheme.Scheme,
+	}
+	err = testRayClusterReconciler.reconcileAutoscalerServiceAccount(ctx, numericCluster)
+	require.NoError(t, err)
+
+	err = testRayClusterReconciler.reconcileAutoscalerRoleBinding(ctx, numericCluster)
+	require.NoError(t, err)
+
+	rb := rbacv1.RoleBinding{}
+	err = fakeClient.Get(ctx, types.NamespacedName{Name: numericCluster.Name, Namespace: namespaceStr}, &rb)
+	require.NoError(t, err)
+	require.Len(t, rb.Subjects, 1)
+	assert.Equal(t, "123-example", rb.Subjects[0].Name)
 }
 
 func TestReconcile_AutoscalerRoleBinding(t *testing.T) {
