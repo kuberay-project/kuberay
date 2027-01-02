@@ -173,7 +173,7 @@ func NewEventCollector(
 	opts Options,
 ) *EventCollector {
 	if opts.DataDir == "" {
-		opts.DataDir = "/tmp/ray/event-data"
+		opts.DataDir = filepath.Join(utils.GetTmpRayRoot(), "event-data")
 	}
 	if opts.RotationInterval <= 0 {
 		opts.RotationInterval = defaultRotationInterval
