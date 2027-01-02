@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -459,8 +460,8 @@ func (f *FunctionDescriptor) CallString() string {
 		functionName = f.JavaFunctionDescriptor.FunctionName
 	}
 	if f.PythonFunctionDescriptor != nil {
-		className = f.PythonFunctionDescriptor.ClassName
-		functionName = f.PythonFunctionDescriptor.FunctionName
+		className = pythonShortName(f.PythonFunctionDescriptor.ClassName)
+		functionName = pythonShortName(f.PythonFunctionDescriptor.FunctionName)
 	}
 	if f.CppFunctionDescriptor != nil {
 		className = f.CppFunctionDescriptor.ClassName
@@ -471,4 +472,8 @@ func (f *FunctionDescriptor) CallString() string {
 		return functionName
 	}
 	return fmt.Sprintf("%s.%s", className, functionName)
+}
+
+func pythonShortName(name string) string {
+	return name[strings.LastIndexByte(name, '.')+1:]
 }
