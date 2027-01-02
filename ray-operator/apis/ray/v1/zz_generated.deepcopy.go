@@ -1125,6 +1125,11 @@ func (in *RayJobSpec) DeepCopyInto(out *RayJobSpec) {
 		*out = new(DeletionStrategy)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.TTLSecondsAfterSuspended != nil {
+		in, out := &in.TTLSecondsAfterSuspended, &out.TTLSecondsAfterSuspended
+		*out = new(int32)
+		**out = **in
+	}
 	if in.PreRunningDeadlineSeconds != nil {
 		in, out := &in.PreRunningDeadlineSeconds, &out.PreRunningDeadlineSeconds
 		*out = new(int32)
@@ -1152,6 +1157,10 @@ func (in *RayJobStatus) DeepCopyInto(out *RayJobStatus) {
 	}
 	if in.EndTime != nil {
 		in, out := &in.EndTime, &out.EndTime
+		*out = (*in).DeepCopy()
+	}
+	if in.SuspendedAt != nil {
+		in, out := &in.SuspendedAt, &out.SuspendedAt
 		*out = (*in).DeepCopy()
 	}
 	if in.Succeeded != nil {

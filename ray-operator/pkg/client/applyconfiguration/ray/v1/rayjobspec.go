@@ -65,6 +65,13 @@ type RayJobSpecApplyConfiguration struct {
 	// TTLSecondsAfterFinished is the TTL to clean up RayCluster.
 	// It's only working when ShutdownAfterJobFinishes set to true.
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
+	// TTLSecondsAfterSuspended is the number of seconds to retain a RayJob after it enters Suspended.
+	// When unset, suspended RayJobs are retained indefinitely. Zero makes the RayJob eligible for immediate deletion.
+	// This applies to initially suspended jobs, including jobs waiting for scheduler admission.
+	// Resuming cancels the countdown; suspending again starts a new countdown.
+	// This deletes the RayJob itself independently of completion-based deletion policies.
+	// Suspending still requires ShutdownAfterJobFinishes to be true.
+	TTLSecondsAfterSuspended *int32 `json:"ttlSecondsAfterSuspended,omitempty"`
 	// PreRunningDeadlineSeconds is the deadline in seconds for a RayJob to reach the Running state
 	// from when it is first initialized (StartTime). If the RayJob does not transition to
 	// Running within this time, it will be marked as Failed.
@@ -232,6 +239,14 @@ func (b *RayJobSpecApplyConfiguration) WithEntrypointNumGpus(value float32) *Ray
 // If called multiple times, the TTLSecondsAfterFinished field is set to the value of the last call.
 func (b *RayJobSpecApplyConfiguration) WithTTLSecondsAfterFinished(value int32) *RayJobSpecApplyConfiguration {
 	b.TTLSecondsAfterFinished = &value
+	return b
+}
+
+// WithTTLSecondsAfterSuspended sets the TTLSecondsAfterSuspended field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the TTLSecondsAfterSuspended field is set to the value of the last call.
+func (b *RayJobSpecApplyConfiguration) WithTTLSecondsAfterSuspended(value int32) *RayJobSpecApplyConfiguration {
+	b.TTLSecondsAfterSuspended = &value
 	return b
 }
 

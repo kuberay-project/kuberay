@@ -627,6 +627,9 @@ func ValidateRayJobSpec(rayJob *rayv1.RayJob) error {
 		return fmt.Errorf("The RayJob spec is invalid: a RayJob with shutdownAfterJobFinishes set to false is not allowed to be suspended")
 	}
 
+	if rayJob.Spec.TTLSecondsAfterSuspended != nil && *rayJob.Spec.TTLSecondsAfterSuspended < 0 {
+		return fmt.Errorf("The RayJob spec is invalid: TTLSecondsAfterSuspended must be a non-negative integer")
+	}
 	if rayJob.Spec.TTLSecondsAfterFinished < 0 {
 		return fmt.Errorf("The RayJob spec is invalid: TTLSecondsAfterFinished must be a non-negative integer")
 	}
