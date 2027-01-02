@@ -205,6 +205,19 @@ var _ = Describe("RayFrameworkGenerator", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(details.Applications).To(HaveKey("app1"))
 		Expect(details.DeployMode).To(Equal("MULTI_APP"))
+		Expect(details.ProxyLocation).To(BeEmpty())
+	})
+
+	It("Test GetServeDetails with proxy_location", func() {
+		httpmock.Activate()
+		defer httpmock.DeactivateAndReset()
+		httpmock.RegisterResponder(http.MethodGet, rayDashboardClient.dashboardURL+ServeDetailsPath,
+			httpmock.NewStringResponder(200, `{"proxy_location": "Disabled", "proxies": {}, "applications": {}}`))
+
+		details, err := rayDashboardClient.GetServeDetails(context.TODO())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(details.ProxyLocation).To(Equal(utiltypes.ServeProxyLocationDisabled))
+		Expect(details.Proxies).To(BeEmpty())
 	})
 
 	It("Test GetServeDetails with invalid dashboard URL", func() {
