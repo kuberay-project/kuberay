@@ -15,7 +15,7 @@ import (
 // - JobDeploymentStatus (infrastructure-level): Match the RayJob deployment lifecycle status. This is particularly useful for cleaning up resources when Ray jobs fail to be submitted.
 type DeletionConditionApplyConfiguration struct {
 	// JobStatus is the terminal status of the RayJob that triggers this condition.
-	// For the initial implementation, only "SUCCEEDED" and "FAILED" are supported.
+	// Only the terminal statuses "SUCCEEDED", "FAILED", and "STOPPED" are supported.
 	JobStatus *rayv1.JobStatus `json:"jobStatus,omitempty"`
 	// JobDeploymentStatus is the terminal status of the RayJob deployment that triggers this condition.
 	// For the initial implementation, only "Failed" is supported.

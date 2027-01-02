@@ -209,7 +209,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `jobStatus` _[JobStatus](#jobstatus)_ | JobStatus is the terminal status of the RayJob that triggers this condition.<br />For the initial implementation, only "SUCCEEDED" and "FAILED" are supported. |  | Enum: [SUCCEEDED FAILED] <br /> |
+| `jobStatus` _[JobStatus](#jobstatus)_ | JobStatus is the terminal status of the RayJob that triggers this condition.<br />Only the terminal statuses "SUCCEEDED", "FAILED", and "STOPPED" are supported. |  | Enum: [SUCCEEDED FAILED STOPPED] <br /> |
 | `jobDeploymentStatus` _[JobDeploymentStatus](#jobdeploymentstatus)_ | JobDeploymentStatus is the terminal status of the RayJob deployment that triggers this condition.<br />For the initial implementation, only "Failed" is supported. |  | Enum: [Failed] <br /> |
 | `ttlSeconds` _integer_ | TTLSeconds is the time in seconds from when the JobStatus or JobDeploymentStatus<br />reaches the specified terminal state to when this deletion action should be triggered.<br />The value must be a non-negative integer. | 0 | Minimum: 0 <br /> |
 
