@@ -57,6 +57,47 @@ tests:
               - update
               - watch
 
+  - it: Should not include cert-manager.io RBAC rules by default
+    set:
+      rbacEnable: true
+      singleNamespaceInstall: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - cert-manager.io
+            resources:
+              - certificates
+            verbs:
+              - create
+              - get
+              - list
+              - update
+              - watch
+
+  - it: Should include cert-manager.io RBAC rules for RayClusterMTLS
+    set:
+      rbacEnable: true
+      singleNamespaceInstall: false
+      featureGates:
+        - name: RayClusterMTLS
+          enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - cert-manager.io
+            resources:
+              - certificates
+            verbs:
+              - create
+              - get
+              - list
+              - update
+              - watch
+
   - it: Should grant nodes get, list, and watch for the pods/binding webhook and controller cache
     set:
       rbacEnable: true

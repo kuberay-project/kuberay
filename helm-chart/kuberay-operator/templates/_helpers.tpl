@@ -82,6 +82,17 @@ true
 {{- end }}
 
 {{/*
+Whether the RayClusterMTLS feature gate is enabled in .Values.featureGates.
+*/}}
+{{- define "kuberay.rayClusterMTLSEnabled" -}}
+{{- range .Values.featureGates -}}
+{{- if and (eq .name "RayClusterMTLS") .enabled -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether the NodeLabelDelivery feature gate is enabled in .Values.featureGates.
 */}}
 {{- define "kuberay.nodeLabelDeliveryEnabled" -}}
@@ -295,6 +306,7 @@ rules:
   - patch
   - update
   - watch
+{{- if .rayClusterMTLSEnabled }}
 - apiGroups:
   - cert-manager.io
   resources:
@@ -320,6 +332,7 @@ rules:
   - get
   - list
   - watch
+{{- end }}
 - apiGroups:
   - coordination.k8s.io
   resources:
