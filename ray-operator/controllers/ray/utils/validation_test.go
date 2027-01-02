@@ -1793,58 +1793,14 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		spec        rayv1.RayJobSpec
-		expectError bool
+		name                string
+		spec                rayv1.RayJobSpec
+		expectError         bool
+		expectErrorContains string
 	}{
-		// Legacy DeletionStrategy tests
+		// Legacy DeletionStrategy tests: onSuccess/onFailure are rejected in v1.9.0 with a migration message.
 		{
-			name: "the ClusterSelector mode doesn't support DeletionStrategy=DeleteCluster",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteCluster),
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteCluster),
-					},
-				}, ClusterSelector: map[string]string{"key": "value"},
-			},
-			expectError: true,
-		},
-		{
-			name: "the ClusterSelector mode doesn't support DeletionStrategy=DeleteWorkers",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteWorkers),
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteWorkers),
-					},
-				}, ClusterSelector: map[string]string{"key": "value"},
-			},
-			expectError: true,
-		},
-		{
-			name: "DeletionStrategy=DeleteWorkers currently does not support RayCluster with autoscaling enabled",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteWorkers),
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteWorkers),
-					},
-				}, RayClusterSpec: &rayv1.RayClusterSpec{
-					EnableInTreeAutoscaling: new(true),
-					HeadGroupSpec:           headGroupSpecWithOneContainer,
-				},
-			},
-			expectError: true,
-		},
-		{
-			name: "valid RayJob with DeletionStrategy=DeleteCluster",
+			name: "legacy onSuccess and onFailure are rejected",
 			spec: rayv1.RayJobSpec{
 				DeletionStrategy: &rayv1.DeletionStrategy{
 					OnSuccess: &rayv1.DeletionPolicy{
@@ -1856,7 +1812,34 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 				}, ShutdownAfterJobFinishes: true,
 				RayClusterSpec: createBasicRayClusterSpec(),
 			},
-			expectError: false,
+			expectError:         true,
+			expectErrorContains: "migrate to deletionStrategy.deletionRules",
+		},
+		{
+			name: "legacy onFailure only is rejected",
+			spec: rayv1.RayJobSpec{
+				DeletionStrategy: &rayv1.DeletionStrategy{
+					OnFailure: &rayv1.DeletionPolicy{
+						Policy: ptr.To(rayv1.DeleteNone),
+					},
+				}, ShutdownAfterJobFinishes: true,
+				RayClusterSpec: createBasicRayClusterSpec(),
+			},
+			expectError:         true,
+			expectErrorContains: "migrate to deletionStrategy.deletionRules",
+		},
+		{
+			name: "legacy onSuccess only is rejected",
+			spec: rayv1.RayJobSpec{
+				DeletionStrategy: &rayv1.DeletionStrategy{
+					OnSuccess: &rayv1.DeletionPolicy{
+						Policy: ptr.To(rayv1.DeleteNone),
+					},
+				}, ShutdownAfterJobFinishes: true,
+				RayClusterSpec: createBasicRayClusterSpec(),
+			},
+			expectError:         true,
+			expectErrorContains: "migrate to deletionStrategy.deletionRules",
 		},
 		{
 			name: "valid RayJob without DeletionStrategy",
@@ -1866,70 +1849,6 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 				RayClusterSpec:           createBasicRayClusterSpec(),
 			},
 			expectError: false,
-		},
-		{
-			name: "shutdownAfterJobFinshes is set to 'true' while deletion policy is 'DeleteNone'",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteNone),
-					},
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteNone),
-					},
-				}, ShutdownAfterJobFinishes: true,
-				RayClusterSpec: createBasicRayClusterSpec(),
-			},
-			expectError: true,
-		},
-		{
-			name: "OnSuccess unset",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteNone),
-					},
-				}, ShutdownAfterJobFinishes: true,
-				RayClusterSpec: createBasicRayClusterSpec(),
-			},
-			expectError: true,
-		},
-		{
-			name: "OnSuccess.DeletionPolicyType unset",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnFailure: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteNone),
-					},
-				}, ShutdownAfterJobFinishes: true,
-				RayClusterSpec: createBasicRayClusterSpec(),
-			},
-			expectError: true,
-		},
-		{
-			name: "OnFailure unset",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteNone),
-					},
-				}, ShutdownAfterJobFinishes: true,
-				RayClusterSpec: createBasicRayClusterSpec(),
-			},
-			expectError: true,
-		},
-		{
-			name: "OnFailure.DeletionPolicyType unset",
-			spec: rayv1.RayJobSpec{
-				DeletionStrategy: &rayv1.DeletionStrategy{
-					OnSuccess: &rayv1.DeletionPolicy{
-						Policy: ptr.To(rayv1.DeleteNone),
-					},
-					OnFailure: &rayv1.DeletionPolicy{},
-				}, ShutdownAfterJobFinishes: true,
-				RayClusterSpec: createBasicRayClusterSpec(),
-			},
-			expectError: true,
 		},
 		{
 			name: "headGroupSpec should have at least one container",
@@ -1997,7 +1916,8 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 				},
 				RayClusterSpec: createBasicRayClusterSpec(),
 			},
-			expectError: true,
+			expectError:         true,
+			expectErrorContains: "migrate to deletionStrategy.deletionRules",
 		},
 		{
 			name: "nil DeletionStrategy",
@@ -2005,7 +1925,8 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 				DeletionStrategy: &rayv1.DeletionStrategy{},
 				RayClusterSpec:   createBasicRayClusterSpec(),
 			},
-			expectError: true,
+			expectError:         true,
+			expectErrorContains: "deletionStrategy.deletionRules must be specified and non-empty",
 		},
 		{
 			name: "empty DeletionStrategy",
@@ -2015,7 +1936,8 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 				},
 				RayClusterSpec: createBasicRayClusterSpec(),
 			},
-			expectError: true,
+			expectError:         true,
+			expectErrorContains: "deletionStrategy.deletionRules must be specified and non-empty",
 		},
 		{
 			name: "duplicate rule in deletionRules",
@@ -2355,11 +2277,52 @@ func TestValidateRayJobSpecWithFeatureGate(t *testing.T) {
 			})
 			if tt.expectError {
 				require.Error(t, err, tt.name)
+				if tt.expectErrorContains != "" {
+					require.ErrorContains(t, err, tt.expectErrorContains, tt.name)
+				}
 			} else {
 				require.NoError(t, err, tt.name)
 			}
 		})
 	}
+
+	t.Run("pre-upgrade Running and Complete legacy RayJobs remain valid", func(t *testing.T) {
+		for _, status := range []rayv1.JobDeploymentStatus{rayv1.JobDeploymentStatusRunning, rayv1.JobDeploymentStatusComplete, rayv1.JobDeploymentStatusFailed} {
+			err := ValidateRayJobSpec(&rayv1.RayJob{
+				Spec: rayv1.RayJobSpec{
+					DeletionStrategy: &rayv1.DeletionStrategy{
+						OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+						OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
+					},
+					RayClusterSpec: createBasicRayClusterSpec(),
+				},
+				Status: rayv1.RayJobStatus{JobDeploymentStatus: status},
+			})
+			require.NoError(t, err, "status=%s", status)
+		}
+	})
+
+	t.Run("legacy onSuccess/onFailure rejected with migration error even when RayJobDeletionPolicy is disabled", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.RayJobDeletionPolicy, false)
+		spec := rayv1.RayJobSpec{
+			DeletionStrategy: &rayv1.DeletionStrategy{
+				OnSuccess: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteCluster)},
+				OnFailure: &rayv1.DeletionPolicy{Policy: ptr.To(rayv1.DeleteNone)},
+			},
+			RayClusterSpec: createBasicRayClusterSpec(),
+		}
+		err := ValidateRayJobSpec(&rayv1.RayJob{Spec: spec})
+		require.ErrorContains(t, err, "migrate to deletionStrategy.deletionRules")
+
+		cronErr := ValidateRayCronJobSpec(&rayv1.RayCronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "legacy-cron"},
+			Spec: rayv1.RayCronJobSpec{
+				Schedule:    "0 0 * * *",
+				JobTemplate: rayv1.RayJobTemplateSpec{Spec: spec},
+			},
+		})
+		require.ErrorContains(t, cronErr, "migrate to deletionStrategy.deletionRules")
+	})
 }
 
 func TestValidateRayJobMetadata(t *testing.T) {

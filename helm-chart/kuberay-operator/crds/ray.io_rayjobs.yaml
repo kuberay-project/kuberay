@@ -129,6 +129,9 @@ spec:
                 - message: deletionStrategy requires either BOTH onSuccess and onFailure,
                     OR the deletionRules field (cannot be empty)
                   rule: ((has(self.onSuccess) && has(self.onFailure)) || has(self.deletionRules))
+                - message: legacy deletionStrategy fields (onSuccess/onFailure) are
+                    no longer supported; migrate to deletionRules
+                  rule: self == oldSelf || (!has(self.onSuccess) && !has(self.onFailure))
               entrypoint:
                 type: string
               entrypointNumCpus:

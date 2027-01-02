@@ -36,10 +36,8 @@ type RayJobSpecApplyConfiguration struct {
 	// The field is immutable.
 	ManagedBy *string `json:"managedBy,omitempty"`
 	// DeletionStrategy automates post-completion cleanup.
-	// Choose one style or omit:
-	// - Legacy: both onSuccess & onFailure (deprecated; may combine with shutdownAfterJobFinishes and TTLSecondsAfterFinished).
-	// - Rules: deletionRules (non-empty) — incompatible with shutdownAfterJobFinishes, legacy fields, and global TTLSecondsAfterFinished (use per-rule condition.ttlSeconds).
-	// Global TTLSecondsAfterFinished > 0 requires shutdownAfterJobFinishes=true.
+	// Provide deletionRules (non-empty). Incompatible with shutdownAfterJobFinishes and global TTLSecondsAfterFinished (use per-rule condition.ttlSeconds).
+	// Legacy onSuccess and onFailure fields are rejected in validation and will be removed in release 1.10.0.
 	// Feature gate RayJobDeletionPolicy must be enabled when this field is set.
 	DeletionStrategy *DeletionStrategyApplyConfiguration `json:"deletionStrategy,omitempty"`
 	// Entrypoint represents the command to start execution.
