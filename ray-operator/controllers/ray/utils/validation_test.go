@@ -4269,6 +4269,38 @@ func TestValidateCollectorOptions(t *testing.T) {
 			},
 		},
 		{
+			name: "valid S3 with S3_BUCKET from secret",
+			collector: &rayv1.CollectorOptions{
+				Image: new("quay.io/kuberay/collector:latest"),
+				Env: []corev1.EnvVar{
+					{Name: "STORAGE_BACKEND", Value: "S3"},
+					{
+						Name: "S3_BUCKET",
+						ValueFrom: &corev1.EnvVarSource{
+							SecretKeyRef: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "my-s3-secret"},
+								Key:                  "bucket",
+							},
+						},
+					},
+					{Name: "S3_REGION", Value: "us-west-2"},
+				},
+			},
+		},
+		{
+			name: "missing S3_BUCKET",
+			collector: &rayv1.CollectorOptions{
+				Image: new("quay.io/kuberay/collector:latest"),
+				Env: []corev1.EnvVar{
+					{Name: "STORAGE_BACKEND", Value: "S3"},
+					{Name: "S3_ENDPOINT", Value: "s3.us-west-2.amazonaws.com"},
+					{Name: "S3_REGION", Value: "us-west-2"},
+				},
+			},
+			expectError:  true,
+			errorMessage: "S3_BUCKET environment variable must be set when STORAGE_BACKEND is S3",
+		},
+		{
 			name: "missing S3_REGION",
 			collector: &rayv1.CollectorOptions{
 				Image: new("quay.io/kuberay/collector:latest"),

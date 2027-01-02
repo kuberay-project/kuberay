@@ -96,8 +96,12 @@ spec:
               value: rustfsadmin
             - name: AWS_SESSION_TOKEN
               value: ""
+            # Local RustFS bucket name; set a globally unique bucket name on AWS S3.
             - name: S3_BUCKET
               value: "ray-historyserver"
+            # Optional AWS account ID for bucket ownership verification.
+            # - name: S3_EXPECTED_BUCKET_OWNER
+            #   value: "123456789012"
             - name: S3_ENDPOINT
               value: "rustfs-service.rustfs-dev:9000"
             - name: S3_REGION
@@ -194,8 +198,12 @@ spec:
               value: rustfsadmin
             - name: AWS_SESSION_TOKEN
               value: ""
+            # Local RustFS bucket name; set a globally unique bucket name on AWS S3.
             - name: S3_BUCKET
               value: "ray-historyserver"
+            # Optional AWS account ID for bucket ownership verification.
+            # - name: S3_EXPECTED_BUCKET_OWNER
+            #   value: "123456789012"
             - name: S3_ENDPOINT
               value: "rustfs-service.rustfs-dev:9000"
             - name: S3_REGION
