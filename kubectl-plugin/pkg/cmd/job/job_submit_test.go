@@ -710,7 +710,7 @@ func TestRaySubmitCmd(t *testing.T) {
 	fakeSubmitJobOptions.verify = "True"
 	fakeSubmitJobOptions.workingDir = "/fake/working/dir"
 	fakeSubmitJobOptions.entryPoint = "python fake_python_script.py"
-	fakeSubmitJobOptions.address = dashboardAddr
+	fakeSubmitJobOptions.address = "http://localhost:50001"
 
 	actualCmd, err := fakeSubmitJobOptions.raySubmitCmd()
 	require.NoError(t, err)
@@ -719,7 +719,7 @@ func TestRaySubmitCmd(t *testing.T) {
 		"job",
 		"submit",
 		"--address",
-		dashboardAddr,
+		"http://localhost:50001",
 		"--runtime-env",
 		"/fake-runtime/path",
 		"--runtime-env-json",
@@ -779,11 +779,12 @@ func TestRaySubmitCmd_AddressSelection(t *testing.T) {
 		name         string
 		address      string
 		expectedAddr string
+		hasErr       bool
 	}{
 		{
-			name:         "no address provided: falls back to dashboardAddr",
-			address:      "",
-			expectedAddr: dashboardAddr,
+			name:    "no address provided: returns an error",
+			address: "",
+			hasErr:  true,
 		},
 		{
 			name:         "custom address provided: uses custom",
@@ -795,6 +796,10 @@ func TestRaySubmitCmd_AddressSelection(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd, err := makeCmd(tc.address)
+			if tc.hasErr {
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
 
 			require.GreaterOrEqual(t, len(cmd), 5, "command too short")

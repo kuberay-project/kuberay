@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -32,7 +33,6 @@ import (
 )
 
 const (
-	dashboardAddr      = "http://localhost:8265"
 	clusterTimeout     = 120.0
 	portForwardTimeout = 60.0
 )
@@ -88,7 +88,7 @@ var (
 	jobSubmitLong = templates.LongDesc(`
 		Submit Ray job to Ray cluster as one would using Ray CLI e.g. 'ray job submit ENTRYPOINT'.
 		If Ray cluster is already setup, use 'kubectl ray session' instead. If '--address' is set, we connect directly
-		without port-forwarding; if empty, we port-forward to localhost:8265.
+		without port-forwarding; if empty, we port-forward the Ray dashboard to a free local port.
 
 		If no RayJob YAML file is specified, the command will create a default RayJob for the user.
 
@@ -456,14 +456,29 @@ func (options *SubmitJobOptions) Run(ctx context.Context, factory cmdutil.Factor
 		// create new context for port-forwarding so we can cancel the context to stop the port forwarding only
 		portForwardCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		go runPortForward(portForwardCtx, factory, options.ioStreams, svcName)
+		localPortCh := make(chan int, 1)
+		portForwardErrCh := make(chan error, 1)
+		go func() {
+			portForwardErrCh <- runPortForward(portForwardCtx, factory, options.ioStreams, svcName, localPortCh)
+		}()
+
+		// Wait for the port-forward to open, and get the local port that kubectl picked.
+		var address string
+		select {
+		case localPort := <-localPortCh:
+			address = fmt.Sprintf("http://localhost:%d", localPort)
+		case err := <-portForwardErrCh:
+			return fmt.Errorf("failed to port-forward to the Ray dashboard: %w", err)
+		case <-time.After(portForwardTimeout * time.Second):
+			return fmt.Errorf("Timed out waiting for port forwarding")
+		}
 
 		// Wait for port forward to be ready
 		var portForwardReady bool
 		portForwardWaitStartTime := time.Now()
 		currTime = portForwardWaitStartTime
 
-		portforwardCheckRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, dashboardAddr, nil)
+		portforwardCheckRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 		if err != nil {
 			return fmt.Errorf("Error occurred when trying to create request to probe cluster endpoint: %w", err)
 		}
@@ -472,7 +487,11 @@ func (options *SubmitJobOptions) Run(ctx context.Context, factory cmdutil.Factor
 		}
 		fmt.Printf("Waiting for port forwarding...")
 		for !portForwardReady && currTime.Sub(portForwardWaitStartTime).Seconds() <= portForwardTimeout {
-			time.Sleep(2 * time.Second)
+			select {
+			case err := <-portForwardErrCh:
+				return fmt.Errorf("port-forward to the Ray dashboard ended: %w", err)
+			case <-time.After(2 * time.Second):
+			}
 			rayDashboardResponse, err := httpClient.Do(portforwardCheckRequest)
 			if err != nil {
 				err = fmt.Errorf("Error occurred when waiting for port forwarding: %w", err)
@@ -489,7 +508,7 @@ func (options *SubmitJobOptions) Run(ctx context.Context, factory cmdutil.Factor
 		if !portForwardReady {
 			return fmt.Errorf("Timed out waiting for port forwarding")
 		}
-		options.address = dashboardAddr
+		options.address = address
 		fmt.Printf("Port forwarding started on %s\n", options.address)
 	} else {
 		fmt.Printf("Using address %s (no port-forwarding)\n", options.address)
@@ -597,32 +616,42 @@ func (options *SubmitJobOptions) Run(ctx context.Context, factory cmdutil.Factor
 	return nil
 }
 
+// runPortForward forwards a free local port to the Ray dashboard. It sends the local port to localPortCh once the port is open.
 func runPortForward(
 	ctx context.Context,
 	factory cmdutil.Factory,
 	streams *genericiooptions.IOStreams,
 	svcName string,
-) {
-	args := []string{"service/" + svcName, fmt.Sprintf("%d:%d", 8265, 8265)}
-	opts := portforward.NewDefaultPortForwardOptions(*streams)
+	localPortCh chan<- int,
+) error {
+	portForwardStreams := *streams
+	// Report the local port picked by kubectl to the channel
+	portForwardStreams.Out = &util.LocalPortWriter{
+		Out:       streams.Out,
+		OnForward: func(localPort int) { localPortCh <- localPort },
+	}
+	opts := portforward.NewDefaultPortForwardOptions(portForwardStreams)
 	opts.Address = []string{"localhost"}
-	portForwardCmd := portforward.NewCmdPortForward(factory, *streams)
+	portForwardCmd := portforward.NewCmdPortForward(factory, portForwardStreams)
 
 	fmt.Printf("Port forwarding service %s\n", svcName)
-	if err := opts.Complete(factory, portForwardCmd, args); err != nil {
-		fmt.Fprintf(streams.ErrOut, "Port-forward setup failed: %v\n", err)
-		return
+	if err := opts.Complete(factory, portForwardCmd, []string{"service/" + svcName, ":8265"}); err != nil {
+		return fmt.Errorf("port-forward setup failed: %w", err)
 	}
 	if err := opts.Validate(); err != nil {
-		fmt.Fprintf(streams.ErrOut, "Port-forward validation failed: %v\n", err)
-		return
+		return fmt.Errorf("port-forward validation failed: %w", err)
 	}
-	if err := opts.RunPortForwardContext(ctx); err != nil && ctx.Err() == nil {
+	err := opts.RunPortForwardContext(ctx)
+	if err == nil {
+		return errors.New("port-forward was stopped")
+	}
+	if ctx.Err() == nil {
 		// Restarting the port-forward cannot reconnect the Ray CLI's existing
 		// log stream. Let the Ray CLI exit, then check the RayJob status in
 		// checkJobStatusOnSubmitError.
 		fmt.Fprintf(streams.ErrOut, "Port-forward to Ray dashboard ended: %v\n", err)
 	}
+	return err
 }
 
 func (options *SubmitJobOptions) checkJobStatusOnSubmitError(
@@ -691,11 +720,10 @@ func rayJobTerminalResult(job *rayv1.RayJob) (bool, error) {
 }
 
 func (options *SubmitJobOptions) raySubmitCmd() ([]string, error) {
-	addr := options.address
-	if addr == "" {
-		addr = dashboardAddr
+	if options.address == "" {
+		return nil, fmt.Errorf("the address of the Ray dashboard is not set")
 	}
-	raySubmitCmd := []string{"ray", "job", "submit", "--address", addr}
+	raySubmitCmd := []string{"ray", "job", "submit", "--address", options.address}
 
 	if len(options.runtimeEnv) > 0 {
 		raySubmitCmd = append(raySubmitCmd, "--runtime-env", options.runtimeEnv)

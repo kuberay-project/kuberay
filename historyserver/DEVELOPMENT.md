@@ -136,6 +136,10 @@ ray start --head --num-cpus=1 --proxy-server-url=http://localhost:8080
 If token authentication is enabled (enabled by default in Ray 2.59+), open `http://localhost:8265/` and log in with
 the token from `ray get-auth-token` before continuing.
 
+> [!WARNING]
+> The browser shares cookies and service workers between all pages on the same address. Only use this setup with
+> Ray clusters that trust each other, and use a separate browser profile for the others.
+
 ## Step 7: Validate the Dead Path
 
 Open a browser and request the `/clusters` endpoint to view all clusters (including live and dead):

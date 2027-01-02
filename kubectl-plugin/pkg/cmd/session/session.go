@@ -3,6 +3,9 @@ package session
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -58,6 +61,10 @@ var (
 		Forward local ports to the Ray resources.
 
 		Forward different local ports depending on the resource type: RayCluster, RayJob, or RayService.
+
+		Each Ray resource gets its own *.localhost address, so that the browser doesn't share logins between
+		Ray clusters. Open the printed address in the browser. Command-line tools can use localhost.
+		Some browsers, such as Safari on macOS 15, can't open *.localhost addresses. Use Chrome or Firefox instead.
 	`)
 
 	sessionExample = templates.Examples(`
@@ -168,6 +175,12 @@ func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory)
 	if err != nil {
 		return err
 	}
+	// Include the UID in the hostname, since names can repeat across Kubernetes clusters.
+	uid, err := k8sClient.GetRayResourceUID(ctx, options.namespace, options.ResourceType, options.ResourceName)
+	if err != nil {
+		return err
+	}
+	hostname := sessionHostname(options.ResourceName, options.namespace, uid)
 	fmt.Printf("Forwarding ports to service %s\n", svcName)
 
 	var appPorts []appPort
@@ -189,12 +202,30 @@ func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory)
 	// TODO (dxia): forward more global kubectl flags like --server, --insecure-skip-tls-verify, --token, --tls-server-name, --user, --password, etc?
 
 	kubectlArgs = append(kubectlArgs, "port-forward", "-n", options.namespace, "service/"+svcName)
-	for _, appPort := range appPorts {
-		kubectlArgs = append(kubectlArgs, fmt.Sprintf("%d:%d", appPort.port, appPort.port))
-	}
 
+	var proxies []*sessionProxy
 	for _, appPort := range appPorts {
-		fmt.Printf("%s: http://localhost:%d\n", appPort.name, appPort.port)
+		listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", fmt.Sprintf("localhost:%d", appPort.port))
+		if err != nil {
+			return fmt.Errorf("failed to listen on the local port for %s: %w", appPort.name, err)
+		}
+
+		// clientPort (10001) is free, so release it for kubectl to forward directly without a proxy.
+		if appPort == clientPort {
+			listener.Close()
+			kubectlArgs = append(kubectlArgs, fmt.Sprintf("%d:%d", appPort.port, appPort.port))
+			fmt.Printf("%s: http://localhost:%d\n", appPort.name, appPort.port)
+			continue
+		}
+
+		proxy := newSessionProxy(hostname, appPort.port)
+		server := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+		defer server.Close()
+		go func() { _ = server.Serve(listener) }()
+		proxies = append(proxies, proxy)
+		// kubectl picks a free local port for the proxy to connect to.
+		kubectlArgs = append(kubectlArgs, fmt.Sprintf(":%d", appPort.port))
+		fmt.Printf("%s: %s (command-line tools: http://localhost:%d)\n", appPort.name, proxy.url(), appPort.port)
 	}
 	fmt.Println()
 
@@ -202,14 +233,19 @@ func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory)
 	wg.Go(func() {
 		for {
 			portforwardCmd := exec.CommandContext(ctx, "kubectl", kubectlArgs...)
-			portforwardCmd.Stdout = options.ioStreams.Out
+			portforwardCmd.Stdout = options.portForwardOutput(proxies)
 			portforwardCmd.Stderr = options.ioStreams.ErrOut
 
 			if options.Verbose {
 				fmt.Printf("Running: %s\n", strings.Join(portforwardCmd.Args, " "))
 			}
 
-			if err = portforwardCmd.Run(); err == nil {
+			err = portforwardCmd.Run()
+			// Another process can take the local ports once kubectl exits.
+			for _, proxy := range proxies {
+				proxy.backendPort.Store(0)
+			}
+			if err == nil {
 				return
 			}
 
@@ -230,4 +266,24 @@ func (options *SessionOptions) Run(ctx context.Context, factory cmdutil.Factory)
 
 	wg.Wait()
 	return nil
+}
+
+// portForwardOutput returns a writer for the output of kubectl that tells each proxy its local port.
+func (options *SessionOptions) portForwardOutput(proxies []*sessionProxy) io.Writer {
+	out := io.Discard
+	if options.Verbose {
+		out = options.ioStreams.Out
+	}
+	forwarded := 0
+	return &util.LocalPortWriter{Out: out, OnForward: func(localPort int) {
+		// The proxied ports come first in kubectlArgs, in the same order as proxies.
+		if forwarded >= len(proxies) {
+			return
+		}
+		proxies[forwarded].backendPort.Store(int32(localPort)) //nolint:gosec // a port always fits
+		forwarded++
+		if forwarded == len(proxies) {
+			fmt.Println("Port forwarding is ready")
+		}
+	}}
 }

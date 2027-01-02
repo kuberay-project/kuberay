@@ -1,9 +1,13 @@
 package e2e
 
 import (
+	"net"
+	"net/http"
 	"os/exec"
 	"path"
 	"regexp"
+	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -48,6 +52,32 @@ var _ = Describe("Calling ray plugin `job submit` command on Ray Job", func() {
 
 		// Use kubectl to check status of the rayjob
 		getAndCheckRayJob(namespace, rayJobName, cmdOutputJobID, "SUCCEEDED", "Complete")
+	})
+
+	It("should not submit to another server that holds the default dashboard port", func() {
+		listener, err := net.Listen("tcp", "localhost:8265")
+		Expect(err).NotTo(HaveOccurred())
+		var requests atomic.Int32
+		server := &http.Server{
+			ReadHeaderTimeout: time.Second,
+			Handler:           http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }),
+		}
+		defer server.Close()
+		go func() { _ = server.Serve(listener) }()
+
+		cmd := exec.Command(
+			"kubectl", "ray", "job", "submit",
+			"--namespace", namespace,
+			"-f", rayJobFilePath,
+			"--working-dir", kubectlRayJobWorkingDir,
+			"--",
+			"python", entrypointSampleFileName,
+		)
+		output, err := cmd.CombinedOutput()
+
+		Expect(err).NotTo(HaveOccurred(), string(output))
+		getAndCheckRayJob(namespace, rayJobName, extractRayJobID(string(output)), "SUCCEEDED", "Complete")
+		Expect(requests.Load()).To(BeZero())
 	})
 
 	It("succeed in submitting RayJob with runtime environment set with working dir", func() {
