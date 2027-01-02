@@ -3,6 +3,8 @@ package get
 import (
 	"context"
 	"fmt"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -78,10 +80,29 @@ func (options *GetTokenOptions) Run(ctx context.Context, k8sClient client.Client
 	if err != nil {
 		return fmt.Errorf("failed to get secret %s/%s: %w", options.namespace, options.cluster, err)
 	}
-	if token, ok := secret.Data[utils.RAY_AUTH_TOKEN_SECRET_KEY]; ok {
-		_, err = fmt.Fprint(options.ioStreams.Out, string(token))
-	} else {
-		err = fmt.Errorf("secret %s/%s does not have an auth_token", options.namespace, options.cluster)
+	token, ok := secret.Data[utils.RAY_AUTH_TOKEN_SECRET_KEY]
+	if !ok {
+		return fmt.Errorf("secret %s/%s does not have an auth_token", options.namespace, options.cluster)
 	}
+	if isPrintable(token) {
+		_, err = fmt.Fprint(options.ioStreams.Out, string(token))
+		return err
+	}
+	if options.ioStreams.ErrOut != nil {
+		fmt.Fprintln(options.ioStreams.ErrOut, "Warning: auth token contains non-printable characters; displaying quoted output.")
+	}
+	_, err = fmt.Fprintf(options.ioStreams.Out, "%q", string(token))
 	return err
+}
+
+func isPrintable(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	for _, r := range string(data) {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
