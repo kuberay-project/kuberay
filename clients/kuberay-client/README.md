@@ -1,14 +1,20 @@
 # Overview
 
-This python client library provide APIs to handle `raycluster` and `rayjobs` from your python application.
+This Python client library provides APIs to handle `raycluster` and `rayjobs` from your Python application.
 
 ## Prerequisites
 
-It is assumed that your `k8s cluster in already setup`. Your kubectl configuration is expected to be
-in  `~/.kube/config` if you are running the code directly from you terminal.
+It is assumed that your k8s cluster is already set up. Your kubectl configuration is expected to be
+in `~/.kube/config` if you are running the code directly from your terminal.
 
 It is also expected that the `kuberay operator` is installed.
-[Installation instructions are here][quick-start]
+[Installation instructions are here][operator-installation]
+
+## Installation
+
+```bash
+pip install kuberay-client
+```
 
 ## Usage
 
@@ -19,6 +25,9 @@ There are multiple levels of using the API with increasing levels of complexity.
 This is the easiest form of using the API to create rayclusters with predefined cluster sizes
 
 ```python
+from kuberay_client import kuberay_cluster_api
+from kuberay_client.utils import kuberay_cluster_builder
+
 my_kuberay_api = kuberay_cluster_api.RayClusterApi()
 
 my_cluster_director = kuberay_cluster_builder.Director()
@@ -29,25 +38,25 @@ if cluster0:
     my_kuberay_api.create_ray_cluster(body=cluster0)
 ```
 
-the director create the cluster definition, and the `cluster_api` acts as the HTTP client sending
-the create (post) request to the k8s api-server
+The director creates the cluster definition, and the `cluster_api` acts as the HTTP client sending
+the create (post) request to the k8s api-server.
 
 ### cluster_builder
 
 The builder allows you to build the cluster piece by piece. You can customize the cluster more.
 
 ```python
+my_cluster_builder = kuberay_cluster_builder.ClusterBuilder()
+
 cluster1 = (
-        my_cluster_builder.build_meta(name="new-cluster1")
-        .build_head()
-        .build_worker(group_name="workers", replicas=3)
-        .get_cluster()
-    )
+    my_cluster_builder.build_meta(name="new-cluster1")
+    .build_head()
+    .build_worker(group_name="workers", replicas=3)
+    .get_cluster()
+)
 
-if not my_cluster_builder.succeeded:
-    return
-
-my_kuberay_api.create_ray_cluster(body=cluster1)
+if my_cluster_builder.succeeded:
+    my_kuberay_api.create_ray_cluster(body=cluster1)
 ```
 
 ### cluster_utils
@@ -56,10 +65,12 @@ my_kuberay_api.create_ray_cluster(body=cluster1)
 groups, change replicas in a worker group, duplicate a worker group, etc.
 
 ```python
+from kuberay_client.utils import kuberay_cluster_utils
+
 my_Cluster_utils = kuberay_cluster_utils.ClusterUtils()
 
 cluster_to_patch, succeeded = my_Cluster_utils.update_worker_group_replicas(
-    cluster2, group_name="workers", max_replicas=4, min_replicas=1, replicas=2
+    cluster1, group_name="workers", max_replicas=4, min_replicas=1, replicas=2
 )
 
 if succeeded:
@@ -155,4 +166,4 @@ from the directory `path/to/kuberay/clients/kuberay-client`
 
  `python -m unittest discover 'path/to/kuberay/clients/kuberay-client/kuberay_client_test/'`
 
-[quick-start]: https://github.com/ray-project/kuberay#quick-start
+[operator-installation]: https://docs.ray.io/en/latest/cluster/kubernetes/getting-started/kuberay-operator-installation.html
