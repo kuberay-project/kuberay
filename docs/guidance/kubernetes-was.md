@@ -83,8 +83,8 @@ Once enabled and opted in, a RayCluster is scheduled as a single gang:
   one head pod plus the sum of `minReplicas × numOfHosts` across non-suspended worker groups. The autoscaler can
   then add pods above that floor; those extra pods schedule individually once the gang is initially scheduled
   and capacity is available.
-- **Suspend and resume.** Suspending a RayCluster deletes its pods but keeps the Workload and PodGroup in place;
-  resuming reuses them so the recreated pods rejoin the same gang.
+- **Suspend and resume.** Suspending a RayCluster deletes its pods and the Kubernetes Services that expose them, but
+  keeps the Workload and PodGroup in place; resuming reuses them so the recreated pods rejoin the same gang.
 - **Cleanup.** The scheduling resources are garbage collected automatically when the RayCluster is deleted.
 
 You can confirm a cluster is being gang scheduled by checking that its pods carry a scheduling group:
