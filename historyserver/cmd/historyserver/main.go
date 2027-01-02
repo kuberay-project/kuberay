@@ -32,6 +32,16 @@ func main() {
 	sessionCacheSize := historyserver.DefaultSessionCacheSize
 	sessionCacheMaxMemory := historyserver.DefaultSessionCacheMaxMemory
 	sessionCacheTTL := historyserver.DefaultSessionCacheTTL
+	metricsConfig := historyserver.DefaultMetricsConfig()
+	dashboardUIDs := `{"default":"rayDefaultDashboard","serve":"rayServeDashboard","serveDeployment":"rayServeDeploymentDashboard","serveLlm":"rayServeLlmDashboard","serveLlmSglang":"rayServeLlmSglangDashboard","data":"rayDataDashboard","dataLlm":"rayDataLlmDashboard","train":"rayTrainDashboard"}`
+	prometheusHeaders := "{}"
+	flag.StringVar(&metricsConfig.GrafanaHost, "grafana-host", metricsConfig.GrafanaHost, "Server-side Grafana health endpoint")
+	flag.StringVar(&metricsConfig.GrafanaIframeHost, "grafana-iframe-host", "", "Browser-facing Grafana address; defaults to grafana-host")
+	flag.StringVar(&metricsConfig.GrafanaOrgID, "grafana-org-id", metricsConfig.GrafanaOrgID, "Grafana organization ID")
+	flag.StringVar(&metricsConfig.GrafanaDatasource, "grafana-datasource", metricsConfig.GrafanaDatasource, "Grafana Prometheus datasource name")
+	flag.StringVar(&dashboardUIDs, "grafana-dashboard-uids", dashboardUIDs, "JSON object mapping Ray dashboard types to Grafana UIDs")
+	flag.StringVar(&metricsConfig.PrometheusHost, "prometheus-host", metricsConfig.PrometheusHost, "Server-side Prometheus query endpoint")
+	flag.StringVar(&prometheusHeaders, "prometheus-headers", prometheusHeaders, "JSON object of Prometheus query headers; prefer environment injection for secrets")
 	flag.StringVar(&storageBackend, "storage-backend", "", "Storage backend: s3 / gcs / azureblob / aliyunoss / oci / localtest")
 	flag.StringVar(&storageRootDir, "storage-root-dir", "", "The root dir inside the bucket")
 	flag.StringVar(&kubeconfigs, "kubeconfigs", "", "Kubeconfig path; empty = in-cluster")
@@ -47,6 +57,9 @@ func main() {
 	flag.StringVar(&sessionCacheMaxMemory, "session-cache-max-memory", historyserver.DefaultSessionCacheMaxMemory, `Soft cap on memory held by cached snapshots, as a Kubernetes quantity (e.g. "1Gi"); tune under pod memory. "0" disables the bound.`)
 	flag.DurationVar(&sessionCacheTTL, "session-cache-ttl", historyserver.DefaultSessionCacheTTL, "How long a dead-session snapshot stays cached after last access. 0 disables TTL.")
 	flag.Parse()
+	if err := metricsConfig.ParseJSON(dashboardUIDs, prometheusHeaders); err != nil {
+		logrus.Fatalf("Invalid metrics configuration: %v", err)
+	}
 
 	if val := os.Getenv("STORAGE_BACKEND"); val != "" {
 		storageBackend = val
@@ -139,7 +152,7 @@ func main() {
 		close(stop)
 	}()
 
-	handler, err := historyserver.NewServerHandler(&globalConfig, dashboardDir, reader, cliMgr, sessionLoader, useKubernetesProxy, useAuthTokenMode, enableLiveClusters)
+	handler, err := historyserver.NewServerHandler(&globalConfig, dashboardDir, reader, cliMgr, sessionLoader, useKubernetesProxy, useAuthTokenMode, enableLiveClusters, metricsConfig)
 	if err != nil {
 		logrus.Fatalf("Failed to create server handler: %v", err)
 	}
