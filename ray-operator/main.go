@@ -38,6 +38,7 @@ import (
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/metrics"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	"github.com/ray-project/kuberay/ray-operator/internal/managercache"
+	"github.com/ray-project/kuberay/ray-operator/internal/memlimit"
 	"github.com/ray-project/kuberay/ray-operator/pkg/features"
 	webhooks "github.com/ray-project/kuberay/ray-operator/pkg/webhooks/v1"
 )
@@ -204,6 +205,11 @@ func main() {
 		// By default, the log from kubernetes/client-go is not json format.
 		// This will apply the logger to kubernetes/client-go and change it to json format.
 		klog.SetLogger(k8sLogger)
+	}
+
+	if softLimit, cgroupLimit, ok := memlimit.SetFromCgroup(); ok {
+		setupLog.Info("Configured Go memory limit from cgroup memory limit",
+			"gomemlimitBytes", softLimit, "cgroupMemoryLimitBytes", cgroupLimit)
 	}
 
 	if forcedClusterUpgrade {
