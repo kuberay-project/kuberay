@@ -178,6 +178,26 @@ The response body is an HTML page that forwards a browser to the dashboard (the 
 fragment picks the landing page); with `curl` you only need the cookies it sets,
 saved by `-c`.
 
+### Call an Endpoint Without Cookies
+
+Every endpoint below is also served under
+`/sessions/{namespace}/{kind}/{name}/{session}/`, where the four segments mean the
+same as in `/enter_cluster`. The session comes from the URL, so no cookie and no
+earlier `/enter_cluster` call is needed, and the URL can be shared as is:
+
+```bash
+curl "http://localhost:8080/sessions/default/rayjob/rayjob-historyserver/$SESSION/api/v0/tasks"
+```
+
+`{session}` must be a session name from `/clusters`, or `live`; `latest` is only
+accepted by `/enter_cluster`. A session named in the URL takes precedence over the
+cookies, and the response leaves the cookies untouched. `/clusters`, `/enter_cluster`
+and `/select_cluster` are not about one session, so under the prefix they answer 404.
+
+> [!NOTE]
+> This covers the API endpoints only. The dashboard pages are still entered through
+> `/enter_cluster` and use the cookies.
+
 ### Dead Cluster Endpoints
 
 ```bash
