@@ -6,6 +6,7 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/aliyunoss/ray"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/azureblob"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/gcs"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/localfs"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/localtest"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/oci"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/s3"
@@ -23,6 +24,7 @@ var writerRegistry = WriterRegistry{
 	"s3":        s3.NewWriter,
 	"gcs":       gcs.NewWriter,
 	"oci":       oci.NewWriter,
+	"localfs":   localfs.NewWriter,
 }
 
 type ReaderRegistry map[string]func(globalData *types.RayHistoryServerConfig, data map[string]any) (storage.StorageReader, error)
@@ -38,4 +40,5 @@ var readerRegistry = ReaderRegistry{
 	"s3":        s3.NewReader,
 	"gcs":       gcs.NewReader,
 	"oci":       oci.NewReader,
+	"localfs":   localfs.NewReader,
 }
