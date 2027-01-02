@@ -16,7 +16,7 @@ import (
 
 const (
 	testRayStartCmd = "ray start --block --address=topo-head-svc.default.svc.cluster.local:6379 --num-cpus=1"
-	testUlimitCmd   = "ulimit -n ${RAY_START_ULIMIT_OPEN_FILES:-65536}; "
+	testUlimitCmd   = "ulimit -Sn ${RAY_START_ULIMIT_OPEN_FILES:-65536} 2>/dev/null || ulimit -Sn $(ulimit -Hn); "
 )
 
 // newLabelRefsCluster returns a RayCluster with a plain worker group, one with empty labelRefs and one with labelRefs
